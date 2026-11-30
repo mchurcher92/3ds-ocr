@@ -15,6 +15,7 @@ from typing import Tuple
 import tkinter as tk
 from tkinter import ttk, messagebox
 
+import psk_store
 from ui_theme import (
     BG_ROOT,
     CYAN,
@@ -37,6 +38,12 @@ else:
 
 ANKI_CONFIG_PATH = os.path.join(APP_DIR, "anki_config.json")
 ANKI_CREDENTIALS_PATH = os.path.join(APP_DIR, "anki_credentials.json")
+_SENSITIVE_CONFIG_KEYS = (
+    "ankiweb_password",
+    "gemini_api_key",
+    "gemini_fallback_api_key",
+    "gemini_fallback_api_keys",
+)
 
 OCR_MODE_OPTIONS = [
     ("Local 4-Engine (Cached)", "local_cached"),
@@ -111,6 +118,8 @@ def save_anki_config(cfg_updates: dict) -> None:
     try:
         with open(ANKI_CONFIG_PATH, "w", encoding="utf-8") as f:
             json.dump(current, f, indent=2, ensure_ascii=False)
+        if any(current.get(k) for k in _SENSITIVE_CONFIG_KEYS):
+            psk_store.apply_restricted_permissions(ANKI_CONFIG_PATH)
         logger.info("Saved Anki config to %s", ANKI_CONFIG_PATH)
     except Exception as exc:
         logger.error("Failed writing %s: %s", ANKI_CONFIG_PATH, exc)
@@ -132,11 +141,22 @@ def _load_anki_credentials() -> Tuple[str, str]:
 
 
 def save_anki_credentials(username: str, password: str) -> None:
+    tmp_path = f"{ANKI_CREDENTIALS_PATH}.{os.getpid()}.tmp"
     try:
-        with open(ANKI_CREDENTIALS_PATH, "w", encoding="utf-8") as f:
+        with open(tmp_path, "w", encoding="utf-8") as f:
             json.dump({"username": username, "password": password}, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        psk_store.apply_restricted_permissions(tmp_path)
+        os.replace(tmp_path, ANKI_CREDENTIALS_PATH)
+        psk_store.apply_restricted_permissions(ANKI_CREDENTIALS_PATH)
         logger.info("Saved AnkiWeb credentials.")
     except Exception as exc:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
         logger.error("Failed saving credentials: %s", exc)
 
 

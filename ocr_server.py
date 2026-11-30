@@ -40,7 +40,6 @@ import urllib.request
 import zipfile
 import zlib
 import functools
-import pickle
 from collections import deque
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 import numpy as np
@@ -50,7 +49,7 @@ import psk_store
 from japanese_word_meta import JapaneseWordMetaAnalyzer
 
 # Server & Protocol Configuration
-HOST = "0.0.0.0"
+HOST = os.environ.get("OCR_HOST", "0.0.0.0").strip() or "0.0.0.0"
 PORT = 8888
 
 if getattr(sys, "frozen", False):
@@ -153,28 +152,35 @@ def secure_write_psk(new_psk: str) -> None:
     with open(tmp_path, "w", encoding="utf-8") as f:
         f.write(new_psk + "\n")
 
-    if sys.platform == "win32":
-        try:
-            username = os.environ.get("USERNAME", "")
-            if username and re.match(r"^[\w\-. ]+$", username):
-                subprocess.run(
-                    ["icacls", tmp_path, "/inheritance:r", "/grant:r", f"{username}:(R,W)"],
-                    capture_output=True,
-                    check=False,
-                )
-        except Exception:
-            pass
-    else:
-        try:
-            os.chmod(tmp_path, 0o600)
-        except Exception:
-            pass
+    psk_store.apply_restricted_permissions(tmp_path)
 
     try:
         os.replace(tmp_path, OCR_PSK_PATH)
     except Exception:
         with open(OCR_PSK_PATH, "w", encoding="utf-8") as f:
             f.write(new_psk + "\n")
+    psk_store.apply_restricted_permissions(OCR_PSK_PATH)
+
+
+def _harden_sensitive_paths() -> None:
+    """Restrict filesystem permissions on credential files, PSK, and Anki sync directory."""
+    for path in (ANKI_CREDENTIALS_PATH, GEMINI_CREDENTIALS_PATH, OCR_PSK_PATH):
+        if os.path.isfile(path):
+            psk_store.apply_restricted_permissions(path)
+    if os.path.isfile(ANKI_CONFIG_PATH):
+        cfg = _load_anki_config()
+        if any(
+            cfg.get(k)
+            for k in (
+                "ankiweb_password",
+                "gemini_api_key",
+                "gemini_fallback_api_key",
+                "gemini_fallback_api_keys",
+            )
+        ):
+            psk_store.apply_restricted_permissions(ANKI_CONFIG_PATH)
+    if os.path.isdir(ANKI_SYNC_DIR):
+        psk_store.apply_restricted_permissions(ANKI_SYNC_DIR, is_dir=True)
 
 
 def load_ocr_psk() -> bytes:
@@ -210,6 +216,8 @@ MAX_PREAUTH_CONNECTIONS = 32
 MAX_PREAUTH_PER_IP = 4
 MAX_AUTH_FAILURES_PER_IP = 3
 AUTH_BAN_DURATION_SEC = 600.0
+MAX_AUTH_FAILURES_PER_PRIVATE_IP = 10
+PRIVATE_AUTH_BAN_DURATION_SEC = 180.0
 SCANNER_BAN_DURATION_SEC = 3600.0
 MIN_OCR_INTERVAL_SEC = 0.45
 MAX_ANKI_CRED_FIELD_LEN = 256
@@ -1222,25 +1230,50 @@ class YomitanDictionaryManager:
             dict_title=dict_title,
         )
 
+    @staticmethod
+    def _write_terms_cache(terms_path: str, terms: set) -> None:
+        """Atomically persist known lookup keys as UTF-8 JSON (never pickle)."""
+        tmp_path = f"{terms_path}.tmp.{os.getpid()}.{threading.get_ident()}"
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(list(terms), f, ensure_ascii=False)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, terms_path)
+        finally:
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+
     def _open_cached_db(self, db_path: str, terms_path: str, dict_title: str, count: int) -> bool:
         """Open an existing cached SQLite database and load known terms set."""
         try:
             conn = sqlite3.connect(f"file:{os.path.abspath(db_path)}?mode=ro", uri=True, check_same_thread=False)
             self._db_conns.append(conn)
+            terms_set = None
             if os.path.isfile(terms_path):
-                with open(terms_path, "rb") as f:
-                    terms_set = pickle.load(f)
-                self.known_terms.update(terms_set)
-            else:
+                try:
+                    with open(terms_path, "r", encoding="utf-8") as f:
+                        loaded = json.load(f)
+                    if isinstance(loaded, list) and all(isinstance(t, str) for t in loaded):
+                        terms_set = set(loaded)
+                    else:
+                        logger.warning("Invalid terms cache format in %s; rebuilding from SQLite.", terms_path)
+                except Exception as exc:
+                    logger.warning("Failed reading terms cache %s (%s); rebuilding from SQLite.", terms_path, exc)
+
+            if terms_set is None:
                 cur = conn.cursor()
                 cur.execute("SELECT DISTINCT lookup_key FROM search_index")
-                terms_set = {r[0] for r in cur.fetchall()}
-                self.known_terms.update(terms_set)
+                terms_set = {r[0] for r in cur.fetchall() if isinstance(r[0], str)}
                 try:
-                    with open(terms_path, "wb") as f:
-                        pickle.dump(terms_set, f, protocol=pickle.HIGHEST_PROTOCOL)
-                except Exception:
-                    pass
+                    self._write_terms_cache(terms_path, terms_set)
+                except Exception as exc:
+                    logger.warning("Failed saving terms cache %s: %s", terms_path, exc)
+
+            self.known_terms.update(terms_set)
             self.loaded_dicts.append((dict_title, count))
             logger.info("Loaded cached Yomitan dictionary '%s' from %s (%d entries).", dict_title, os.path.basename(db_path), count)
             return True
@@ -1332,8 +1365,7 @@ class YomitanDictionaryManager:
             os.replace(temp_db, db_path)
 
             try:
-                with open(terms_path, "wb") as f:
-                    pickle.dump(dict_known, f, protocol=pickle.HIGHEST_PROTOCOL)
+                self._write_terms_cache(terms_path, dict_known)
             except Exception as e:
                 logger.warning("Failed saving terms cache: %s", e)
 
@@ -1371,7 +1403,7 @@ class YomitanDictionaryManager:
         try:
             base_name = os.path.splitext(os.path.basename(zip_path))[0]
             db_path = os.path.join(self.cache_dir, f"{base_name}.db")
-            terms_path = os.path.join(self.cache_dir, f"{base_name}.terms.pkl")
+            terms_path = os.path.join(self.cache_dir, f"{base_name}.terms.json")
             zip_mtime = os.path.getmtime(zip_path)
 
             if self._try_open_cached_db(db_path, terms_path, zip_mtime):
@@ -1410,7 +1442,7 @@ class YomitanDictionaryManager:
         try:
             base_name = os.path.basename(dir_path)
             db_path = os.path.join(self.cache_dir, f"{base_name}.db")
-            terms_path = os.path.join(self.cache_dir, f"{base_name}.terms.pkl")
+            terms_path = os.path.join(self.cache_dir, f"{base_name}.terms.json")
             dir_mtime = os.path.getmtime(idx_path)
 
             if self._try_open_cached_db(db_path, terms_path, dir_mtime):
@@ -8534,6 +8566,7 @@ def resolve_3ds_game_name(title_id: Union[int, str]) -> str:
                                 with _title_cache_lock:
                                     _title_cache_mem[tid_hex] = name
                                     os.makedirs(ANKI_SYNC_DIR, exist_ok=True)
+                                    psk_store.apply_restricted_permissions(ANKI_SYNC_DIR, is_dir=True)
                                     with open(TITLE_CACHE_PATH, "w", encoding="utf-8") as f:
                                         json.dump(_title_cache_mem, f, ensure_ascii=False, indent=2)
                                 return name
@@ -9037,6 +9070,7 @@ class AnkiExporter:
                 return "Anki Error: pip install anki required", None
 
             os.makedirs(sync_dir, exist_ok=True)
+            psk_store.apply_restricted_permissions(sync_dir, is_dir=True)
             col_path = os.path.join(sync_dir, "collection.anki2")
             is_fresh_mirror = not os.path.exists(col_path)
             auth_key = self._auth_cache_key(username, password)
@@ -9236,6 +9270,7 @@ class AnkiExporter:
                 from anki.sync import SyncAuth, SyncOutput
 
                 os.makedirs(sync_dir, exist_ok=True)
+                psk_store.apply_restricted_permissions(sync_dir, is_dir=True)
                 col_path = os.path.join(sync_dir, "collection.anki2")
                 col = Collection(col_path)
 
@@ -9352,6 +9387,8 @@ def _upload_only_media_proxy(upstream_endpoint: str):
 
     upstream = upstream_endpoint.rstrip("/")
     sess = requests.Session()
+    token = secrets.token_urlsafe(24)
+    token_prefix = f"/{token}"
 
     class ProxyHandler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -9372,12 +9409,20 @@ def _upload_only_media_proxy(upstream_endpoint: str):
             self.wfile.write(resp_body)
 
         def do_POST(self) -> None:
+            raw_path = self.path or ""
+            seg = raw_path.lstrip("/").split("/", 1)[0]
             body = _read_http_body(self)
-            path = self.path
-            if path.endswith("/msync/mediaChanges"):
+            if not (raw_path.startswith(token_prefix + "/") and hmac.compare_digest(seg, token)):
+                self.send_response(403)
+                self.send_header("Connection", "close")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            upstream_path = raw_path[len(token_prefix):]
+            if upstream_path.endswith("/msync/mediaChanges"):
                 self._send_zstd_json(b'{"data":[]}')
                 return
-            if path.endswith("/msync/mediaSanity"):
+            if upstream_path.endswith("/msync/mediaSanity"):
                 self._send_zstd_json(b'{"data":"OK"}')
                 return
             fwd_headers = {
@@ -9385,7 +9430,7 @@ def _upload_only_media_proxy(upstream_endpoint: str):
                 for k, v in self.headers.items()
                 if k.lower() not in ("host", "content-length", "connection", "transfer-encoding")
             }
-            r = sess.post(upstream + path, data=body, headers=fwd_headers, timeout=30)
+            r = sess.post(upstream + upstream_path, data=body, headers=fwd_headers, timeout=30)
             resp_body = r.content
             self.send_response(r.status_code)
             for k, v in r.headers.items():
@@ -9407,7 +9452,7 @@ def _upload_only_media_proxy(upstream_endpoint: str):
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()
     try:
-        yield f"http://127.0.0.1:{srv.server_address[1]}/"
+        yield f"http://127.0.0.1:{srv.server_address[1]}{token_prefix}/"
     finally:
         srv.shutdown()
         srv.server_close()
@@ -9672,7 +9717,7 @@ def _is_private_ip(ip: str) -> bool:
 
 
 def _is_ip_banned(ip: str) -> bool:
-    if _is_private_ip(ip):
+    if ip in LOOPBACK_IPS:
         return False
     now = time.monotonic()
     with _auth_lock:
@@ -9695,9 +9740,12 @@ def _is_ip_banned(ip: str) -> bool:
 
 
 def _record_auth_result(ip: str, success: bool) -> None:
-    if _is_private_ip(ip):
+    if ip in LOOPBACK_IPS:
         return
     now = time.monotonic()
+    is_priv = _is_private_ip(ip)
+    max_failures = MAX_AUTH_FAILURES_PER_PRIVATE_IP if is_priv else MAX_AUTH_FAILURES_PER_IP
+    ban_dur = PRIVATE_AUTH_BAN_DURATION_SEC if is_priv else AUTH_BAN_DURATION_SEC
     with _auth_lock:
         if success:
             _auth_failures.pop(ip, None)
@@ -9711,10 +9759,10 @@ def _record_auth_result(ip: str, success: bool) -> None:
         recent = [t for t in fails if (now - t) < AUTH_FAILURE_WINDOW_SEC]
         recent.append(now)
 
-        ban_until = (now + AUTH_BAN_DURATION_SEC) if len(recent) >= MAX_AUTH_FAILURES_PER_IP else 0.0
+        ban_until = (now + ban_dur) if len(recent) >= max_failures else 0.0
         _auth_failures[ip] = (recent, ban_until)
         if ban_until > 0.0:
-            logger.warning("Banned IP %s for %d seconds (%d auth failures in %d-sec window)", ip, int(AUTH_BAN_DURATION_SEC), len(recent), int(AUTH_FAILURE_WINDOW_SEC))
+            logger.warning("Banned IP %s for %d seconds (%d auth failures in %d-sec window)", ip, int(ban_dur), len(recent), int(AUTH_FAILURE_WINDOW_SEC))
 
 
 def authenticate_client(
@@ -11135,6 +11183,7 @@ class ServerManager:
 
 def run_server(host: str = HOST, port: int = PORT) -> None:
     """CLI headless runner."""
+    _harden_sensitive_paths()
     check_update = "--check-update" in sys.argv
     auto_update = "--auto-update" in sys.argv
 

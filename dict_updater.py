@@ -32,6 +32,7 @@ import tarfile
 import threading
 import time
 import unicodedata
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -144,6 +145,20 @@ OPEN_OCR_MODEL_ASSETS: Tuple[DictAssetSpec, ...] = (
 ALL_ASSETS: Tuple[DictAssetSpec, ...] = OPEN_DICT_ASSETS + OPEN_OCR_MODEL_ASSETS
 ASSETS_BY_ID: Dict[str, DictAssetSpec] = {a.asset_id: a for a in ALL_ASSETS}
 
+
+PINNED_DICT_SOURCES: Dict[str, Tuple[str, str, str]] = {
+    # asset_id -> (https_url, expected_sha256, version_label)
+    "kanji_stroke_font": (
+        "https://deb.debian.org/debian/pool/main/f/fonts-kanjistrokeorders/fonts-kanjistrokeorders_4.003~dfsg.orig.tar.gz",
+        "51de75e877f67ba324ff50cf4844016f30f5b6c17ef7ed6df00632901f205e59",
+        "4.003~dfsg",
+    ),
+    "kangxi_radicals": (
+        "https://raw.githubusercontent.com/kanjialive/kanji-data-media/e1e24d39fc43e839948a8c7e99743b0994dedad5/language-data/japanese-radicals.csv",
+        "7c24ce865b286576d4239d5d9d3811c21c4f022afd764472cdde7894bb0df8b0",
+        "e1e24d39 (214 radicals)",
+    ),
+}
 
 PINNED_OCR_MODEL_SOURCES: Dict[str, Tuple[str, str, str]] = {
     # asset_id -> (https_url, expected_sha256, version_label)
@@ -277,10 +292,23 @@ def _require_https(url: str) -> None:
         raise ValueError(f"Refusing non-HTTPS download URL: {url!r}")
 
 
+class _HTTPSOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject HTTP redirects that downgrade or leave HTTPS."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        _require_https(resolved)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_HTTPS_OPENER = urllib.request.build_opener(_HTTPSOnlyRedirectHandler)
+
+
 def _http_get_bytes(url: str, timeout: float = DOWNLOAD_TIMEOUT_SEC) -> bytes:
     _require_https(url)
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with _HTTPS_OPENER.open(req, timeout=timeout) as resp:
+        _require_https(resp.geturl())
         return resp.read()
 
 
@@ -297,7 +325,8 @@ def _download_to_file(
     hasher = hashlib.sha256() if expected_sha256 else None
     downloaded = 0
 
-    with urllib.request.urlopen(req, timeout=DOWNLOAD_TIMEOUT_SEC) as resp:
+    with _HTTPS_OPENER.open(req, timeout=DOWNLOAD_TIMEOUT_SEC) as resp:
+        _require_https(resp.geturl())
         total_hdr = resp.headers.get("Content-Length")
         total = int(total_hdr) if (total_hdr and total_hdr.isdigit()) else 0
         with open(dest_path, "wb") as out:
@@ -331,8 +360,9 @@ def _extract_single_tar_member(
     progress_cb: Optional[ProgressCallback] = None,
     cancel_event: Optional[threading.Event] = None,
     label: str = "Extracting...",
+    max_bytes: int = 512 * 1024 * 1024,
 ) -> None:
-    """Safely extract a single matched file from a tar archive without path traversal."""
+    """Safely extract a single matched file from a tar archive without path traversal or unbounded decompression."""
     tmp_out = f"{dest_path}.{os.getpid()}.{threading.get_ident()}.tmp"
     try:
         with tarfile.open(archive_path, "r:*") as tf:
@@ -346,14 +376,20 @@ def _extract_single_tar_member(
             if target_member is None:
                 raise RuntimeError(f"Expected file not found inside archive: {os.path.basename(archive_path)}")
 
+            is_xz = target_member.name.lower().endswith(".xz")
+            if not is_xz and target_member.size and target_member.size > max_bytes:
+                raise RuntimeError(
+                    f"Archive member size ({target_member.size} bytes) exceeds maximum allowed ({max_bytes} bytes)."
+                )
+
             src_stream = tf.extractfile(target_member)
             if src_stream is None:
                 raise RuntimeError("Failed to open archive member stream.")
 
             total = int(target_member.size or 0)
-            is_xz = target_member.name.lower().endswith(".xz")
             decompressor = lzma.LZMADecompressor() if is_xz else None
             processed = 0
+            written_bytes = 0
             with src_stream, open(tmp_out, "wb") as out:
                 while True:
                     if cancel_event is not None and cancel_event.is_set():
@@ -363,10 +399,26 @@ def _extract_single_tar_member(
                         break
                     processed += len(chunk)
                     if decompressor is not None:
-                        data_out = decompressor.decompress(chunk)
-                        if data_out:
-                            out.write(data_out)
+                        max_len = min(CHUNK_SIZE, max_bytes - written_bytes + 1)
+                        data_out = decompressor.decompress(chunk, max_length=max_len)
+                        while True:
+                            if data_out:
+                                written_bytes += len(data_out)
+                                if written_bytes > max_bytes:
+                                    raise RuntimeError(
+                                        f"Extracted file exceeds maximum allowed size ({max_bytes} bytes)."
+                                    )
+                                out.write(data_out)
+                            if decompressor.needs_input or decompressor.eof:
+                                break
+                            max_len = min(CHUNK_SIZE, max_bytes - written_bytes + 1)
+                            data_out = decompressor.decompress(b"", max_length=max_len)
                     else:
+                        written_bytes += len(chunk)
+                        if written_bytes > max_bytes:
+                            raise RuntimeError(
+                                f"Extracted file exceeds maximum allowed size ({max_bytes} bytes)."
+                            )
                         out.write(chunk)
                     if progress_cb is not None:
                         progress_cb(processed, total, label)
@@ -403,7 +455,9 @@ def _update_jamdict(
         raise RuntimeError("Could not find a downloadable jamdict-data tarball on PyPI.")
 
     dl_url = str(chosen["url"])
-    sha256 = str((chosen.get("digests") or {}).get("sha256", "") or "") or None
+    sha256 = str((chosen.get("digests") or {}).get("sha256", "") or "").strip()
+    if not sha256:
+        raise RuntimeError("PyPI jamdict-data release metadata missing required SHA-256 digest.")
     dict_dir = get_dictionaries_dir(app_dir)
     os.makedirs(dict_dir, exist_ok=True)
     archive_tmp = os.path.join(dict_dir, f"jamdict_data.{os.getpid()}.{threading.get_ident()}.tmp")
@@ -425,6 +479,7 @@ def _update_jamdict(
             progress_cb=progress_cb,
             cancel_event=cancel_event,
             label=f"Extracting jamdict.db (v{version})...",
+            max_bytes=512 * 1024 * 1024,
         )
     finally:
         try:
@@ -441,17 +496,9 @@ def _update_kanji_stroke_font(
     progress_cb: Optional[ProgressCallback] = None,
     cancel_event: Optional[threading.Event] = None,
 ) -> str:
-    base_url = "https://deb.debian.org/debian/pool/main/f/fonts-kanjistrokeorders/"
+    dl_url, expected_sha256, version = PINNED_DICT_SOURCES["kanji_stroke_font"]
     if progress_cb:
-        progress_cb(0, 0, "Checking latest KanjiStrokeOrders release...")
-    html = _http_get_bytes(base_url).decode("utf-8", errors="ignore")
-    matches = sorted(set(re.findall(r'href="(fonts-kanjistrokeorders_[^"]+\.orig\.tar\.[^"]+)"', html)))
-    if not matches:
-        raise RuntimeError("Could not locate KanjiStrokeOrders tarball on Debian mirror.")
-    filename = matches[-1]
-    ver_m = re.search(r"fonts-kanjistrokeorders_([0-9][0-9.\-+a-zA-Z~]*)\.orig\.tar", filename)
-    version = ver_m.group(1) if ver_m else filename
-    dl_url = base_url + filename
+        progress_cb(0, 0, f"Downloading KanjiStrokeOrders ({version})...")
 
     dict_dir = get_dictionaries_dir(app_dir)
     os.makedirs(dict_dir, exist_ok=True)
@@ -465,6 +512,7 @@ def _update_kanji_stroke_font(
             progress_cb=progress_cb,
             cancel_event=cancel_event,
             label=f"Downloading KanjiStrokeOrders ({version})...",
+            expected_sha256=expected_sha256,
         )
         _extract_single_tar_member(
             archive_tmp,
@@ -473,6 +521,7 @@ def _update_kanji_stroke_font(
             progress_cb=progress_cb,
             cancel_event=cancel_event,
             label="Extracting KanjiStrokeOrders.ttf...",
+            max_bytes=64 * 1024 * 1024,
         )
     finally:
         try:
@@ -489,12 +538,19 @@ def _update_kangxi_radicals(
     progress_cb: Optional[ProgressCallback] = None,
     cancel_event: Optional[threading.Event] = None,
 ) -> str:
-    url = "https://raw.githubusercontent.com/kanjialive/kanji-data-media/master/language-data/japanese-radicals.csv"
+    url, expected_sha256, _version = PINNED_DICT_SOURCES["kangxi_radicals"]
     if progress_cb:
         progress_cb(0, 0, "Downloading Kanji alive Kangxi radicals CSV...")
     if cancel_event is not None and cancel_event.is_set():
         raise RuntimeError("Download cancelled by user.")
-    raw = _http_get_bytes(url).decode("utf-8-sig")
+    raw_bytes = _http_get_bytes(url)
+    actual_sha256 = hashlib.sha256(raw_bytes).hexdigest().lower()
+    if actual_sha256 != expected_sha256.lower():
+        raise RuntimeError(
+            f"SHA-256 verification failed for Kangxi radicals CSV "
+            f"(expected {expected_sha256[:12]}..., got {actual_sha256[:12]}...)"
+        )
+    raw = raw_bytes.decode("utf-8-sig")
 
     kangxi_nfkc_to_num: Dict[str, str] = {}
     for i in range(214):

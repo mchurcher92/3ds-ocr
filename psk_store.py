@@ -13,12 +13,16 @@ import copy
 import hashlib
 import hmac
 import json
+import logging
 import os
+import re
 import secrets
 import subprocess
 import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
+
+logger = logging.getLogger("3ds_ocr_psk")
 
 _STORE_LOCK = threading.Lock()
 _CACHE_LOCK = threading.Lock()
@@ -37,21 +41,41 @@ def _now_str() -> str:
     return time.strftime("%Y-%m-%d %H:%M:%S")
 
 
-def _apply_restricted_permissions(path: str) -> None:
+def apply_restricted_permissions(path: str, is_dir: bool = False) -> bool:
+    """Restrict file or directory permissions to the current user and log any failure."""
     try:
         if os.name == "nt":
-            user = os.environ.get("USERNAME", "")
-            if user:
-                subprocess.run(
-                    ["icacls", path, "/inheritance:r", "/grant:r", f"{user}:(R,W)"],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    check=False,
+            user = os.environ.get("USERNAME", "").strip()
+            if not user or not re.match(r"^[\w\-. ]+$", user):
+                logger.warning("Cannot restrict permissions on %s: invalid or missing USERNAME.", path)
+                return False
+            grant = f"{user}:(OI)(CI)(F)" if is_dir else f"{user}:(R,W)"
+            res = subprocess.run(
+                ["icacls", path, "/inheritance:r", "/grant:r", grant],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if res.returncode != 0:
+                detail = (res.stderr or res.stdout or "").strip()
+                logger.warning(
+                    "Failed to restrict permissions on %s (icacls exit %d): %s",
+                    path,
+                    res.returncode,
+                    detail,
                 )
+                return False
+            return True
         else:
-            os.chmod(path, 0o600)
-    except Exception:
-        pass
+            os.chmod(path, 0o700 if is_dir else 0o600)
+            return True
+    except Exception as exc:
+        logger.warning("Failed to restrict permissions on %s: %s", path, exc)
+        return False
+
+
+def _apply_restricted_permissions(path: str) -> None:
+    apply_restricted_permissions(path, is_dir=False)
 
 
 def _atomic_write_json(path: str, data: Dict[str, Any]) -> None:

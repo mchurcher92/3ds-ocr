@@ -10,6 +10,7 @@
 
 #include <3ds/services/ndm.h>
 #include <3ds/services/ac.h>
+#include <3ds/services/sslc.h>
 #include <sys/socket.h>
 #include <sys/iosupport.h>
 #include <netinet/in.h>
@@ -1722,11 +1723,26 @@ namespace CTRPluginFramework
         } entropy;
 
         memset(&entropy, 0, sizeof(entropy));
+        bool got_hw_rng = false;
         if (R_SUCCEEDED(psInit())) {
-            PS_GenerateRandomBytes(entropy.hw_rng, sizeof(entropy.hw_rng));
+            if (R_SUCCEEDED(PS_GenerateRandomBytes(entropy.hw_rng, sizeof(entropy.hw_rng)))) {
+                got_hw_rng = true;
+            }
             psExit();
-        } else {
-            // Software entropy fallback when ps:ps is restricted to system modules
+        }
+        if (!got_hw_rng && R_SUCCEEDED(sslcInit(0))) {
+            if (R_SUCCEEDED(sslcGenerateRandomData(entropy.hw_rng, sizeof(entropy.hw_rng)))) {
+                got_hw_rng = true;
+            }
+            sslcExit();
+        }
+        if (!got_hw_rng) {
+            static bool s_warnedWeakRng = false;
+            if (!s_warnedWeakRng) {
+                s_warnedWeakRng = true;
+                OSD::Notify("Warning: 3DS HW RNG unavailable (weak PFS)", Color::Orange);
+            }
+            // Software entropy fallback when both ps:ps and ssl:C are restricted
             for (size_t i = 0; i < sizeof(entropy.hw_rng); ++i) {
                 entropy.hw_rng[i] = (uint8_t)(svcGetSystemTick() ^ (rand() & 0xFF));
             }
@@ -3836,10 +3852,20 @@ namespace CTRPluginFramework
             outId = TrimWhitespace(std::string(idBuf));
             if (outId.empty()) {
                 u8 rnd[8];
+                bool got_rnd = false;
                 if (R_SUCCEEDED(psInit())) {
-                    PS_GenerateRandomBytes(rnd, sizeof(rnd));
+                    if (R_SUCCEEDED(PS_GenerateRandomBytes(rnd, sizeof(rnd)))) {
+                        got_rnd = true;
+                    }
                     psExit();
-                } else {
+                }
+                if (!got_rnd && R_SUCCEEDED(sslcInit(0))) {
+                    if (R_SUCCEEDED(sslcGenerateRandomData(rnd, sizeof(rnd)))) {
+                        got_rnd = true;
+                    }
+                    sslcExit();
+                }
+                if (!got_rnd) {
                     u64 tk = svcGetSystemTick();
                     memcpy(rnd, &tk, sizeof(rnd));
                 }

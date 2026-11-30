@@ -14,7 +14,7 @@ Write-Host "=== Step 1: Syncing Homebrew-Patched libctrpf Headers & Static Libra
 $BuiltLib = Join-Path $CtrpfLibDir "lib\libctrpf.a"
 if (-not (Test-Path $BuiltLib)) {
     Write-Host "Building CTRPluginFramework_Hb/Library/lib/libctrpf.a..."
-    docker run --rm -v "${ScriptDir}:/workspace" -w /workspace/CTRPluginFramework_Hb/Library pablomk7/libctrpf:0.8.0 sh -c "make clean && make -j8 lib/libctrpf.a"
+    docker run --rm -v "${ScriptDir}:/workspace" -w /workspace/CTRPluginFramework_Hb/Library pablomk7/libctrpf:0.8.0@sha256:9fcb41206d6dbd0e68e76fde51bff5cd8cef16fcc1bdefdf5246a3d6096a83a5 sh -c "make clean && make -j8 lib/libctrpf.a"
     if ($LASTEXITCODE -ne 0) {
         Write-Error "libctrpf build failed with exit code $LASTEXITCODE"
         exit $LASTEXITCODE
@@ -24,7 +24,7 @@ Copy-Item -Path (Join-Path $CtrpfLibDir "include\*") -Destination (Join-Path $Pl
 Copy-Item -Path $BuiltLib -Destination (Join-Path $PluginLibCtrpfDir "lib\libctrpf.a") -Force
 
 Write-Host "=== Step 2: Building N3DS Offline OCR 3GX Plugin ($TargetName) ==="
-docker run --rm -v "${PluginDir}:/build" -w /build pablomk7/libctrpf:0.8.0 sh -c "make clean && make -j8 all"
+docker run --rm -v "${PluginDir}:/build" -w /build pablomk7/libctrpf:0.8.0@sha256:9fcb41206d6dbd0e68e76fde51bff5cd8cef16fcc1bdefdf5246a3d6096a83a5 sh -c "make clean && make -j8 all"
 if ($LASTEXITCODE -ne 0) {
     Write-Error "Plugin build failed with exit code $LASTEXITCODE"
     exit $LASTEXITCODE
