@@ -3520,13 +3520,13 @@ namespace CTRPluginFramework
             yM += 14;
         }
 
-        // Other Components & Sound Clue
+        // Components & Sound Clue
         const int maxBodyY = KANJI_TALL_HEIGHT - 26;
         if ((!kd.components.empty() || !kd.phonetic.empty()) && yM + 22 <= maxBodyY) {
             TallFillRect(tallBuf, 8, yM + 3, 304, 1, 55, 68, 95);
             yM += 7;
             if (!kd.components.empty() && yM + 14 <= maxBodyY) {
-                TallDrawText(tallBuf, fp, fcache, 0, "Other Components:", 10, yM, 120, 195, 255, 312);
+                TallDrawText(tallBuf, fp, fcache, 0, "Components:", 10, yM, 120, 195, 255, 312);
                 yM += 14;
                 for (const auto &ln : TallWrapItems(fp, fcache, 1, kd.components, "  ", 296)) {
                     if (yM + 15 > maxBodyY) break;

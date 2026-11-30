@@ -1436,6 +1436,15 @@ def build_font_pack(out_path: str):
         if lit:
             cps.add(ord(lit[0]))
     con.close()
+    if os.path.isfile(KANJI_COMP_PATH):
+        with open(KANJI_COMP_PATH, "r", encoding="utf-8") as f:
+            for val in json.load(f).values():
+                for c in (val.get("c") or []):
+                    if c:
+                        cps.add(ord(c[0]))
+                p = val.get("p")
+                if isinstance(p, list) and p and p[0]:
+                    cps.add(ord(str(p[0])[0]))
 
     sorted_cps = sorted(cps)
     # Build (key, glyph_blob) for fontId in (0, 1, 2)

@@ -26,7 +26,7 @@ This project uses and optionally downloads the following openly licensed diction
 - **Copyright**: CJKVI Database contributors (2014–2017) & CHISE Project
 - **License**: GNU General Public License v2.0 or later (**GPL-2.0+**, derived from CHISE IDS)
 - **Source**: https://github.com/cjkvi/cjkvi-ids / https://www.chise.org/ids/
-- **Usage**: Radical position metadata (`dictionaries/radical_positions.json`) and non-radical kanji structural decomposition / phonetic sound clue data (`dictionaries/kanji_components.json`, combined with KANJIDIC2 on'yomi readings).
+- **Usage**: Radical position metadata (`dictionaries/radical_positions.json`) and kanji structural decomposition / phonetic sound clue data (`dictionaries/kanji_components.json`, combined with KANJIDIC2 on'yomi readings and KRADFILE parts).
 
 ## 5. Local OCR Models (Downloaded via Setup / Updater)
 

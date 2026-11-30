@@ -1635,13 +1635,16 @@ class WordMetaManager:
             "礻": "spirit",
             "艹": "grass", "⺾": "grass",
             "衤": "clothes",
-            "辶": "walk", "⻌": "walk", "⻍": "walk",
+            "辶": "walk", "⻌": "walk", "⻍": "walk", "辶": "walk",
             "阝": "mound/town", "⻏": "town", "⻖": "mound",
             "飠": "food", "𩙿": "food",
-            "罒": "net", "耂": "old", "⺌": "small",
+            "罒": "net", "耂": "old", "⺹": "old", "⺌": "small",
             "彳": "step", "宀": "roof", "广": "house", "疒": "sickness",
             "凵": "open box", "冂": "upside-down box", "冖": "cover",
-            "勹": "wrap", "彐": "snout", "彑": "snout", "亠": "lid",
+            "勹": "wrap", "彐": "snout", "彑": "snout", "ヨ": "snout", "亠": "lid",
+            "厶": "private", "儿": "human legs",
+            "ノ": "bend", "ハ": "eight", "マ": "katakana ma",
+            "ユ": "katakana yu", "｜": "line",
         }
         meaning = _VARIANT_SHORT_MEANINGS.get(comp_char, "")
         if not meaning and jam is not None:
@@ -1691,6 +1694,7 @@ class WordMetaManager:
             info["components"] = [
                 (ch, self._get_component_short_meaning(ch, jam))
                 for ch in (comp_entry.get("c") or [])
+                if ch and not (0x2460 <= ord(ch) <= 0x24FF or 0x2FF0 <= ord(ch) <= 0x2FFF)
             ]
             phon = comp_entry.get("p")
             if isinstance(phon, list) and len(phon) == 2:
@@ -7962,13 +7966,13 @@ def render_kanji_popup(
         _record_text_hotspots(ln, 12, y_m, font_body, 14)
         y_m += 14
 
-    # Other Components & Sound Clue (below Meanings, bounded above footer bar)
+    # Components & Sound Clue (below Meanings, bounded above footer bar)
     max_body_y = KANJI_TALL_DIM[1] - 26
     if (components or phonetic) and y_m + 22 <= max_body_y:
         draw.line([(8, y_m + 3), (312, y_m + 3)], fill=(55, 68, 95), width=1)
         y_m += 7
         if components and y_m + 14 <= max_body_y:
-            draw.text((10, y_m), "Other Components:", fill=(120, 195, 255), font=font_small)
+            draw.text((10, y_m), "Components:", fill=(120, 195, 255), font=font_small)
             y_m += 14
             comp_items = [f"{ch} ({m})" if m else ch for ch, m in components]
             comp_lines = _wrap_items(comp_items, "  ", font_body, 296)
