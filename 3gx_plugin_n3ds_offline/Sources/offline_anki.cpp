@@ -10,14 +10,18 @@
 
 #ifdef __3DS__
 #include <3ds.h>
+#include <3ds/services/sslc.h>
 #include <arpa/inet.h>
 #include <cerrno>
 #include <fcntl.h>
 #include <mbedtls/ctr_drbg.h>
 #include <mbedtls/entropy.h>
 #include <mbedtls/net_sockets.h>
+#include <mbedtls/platform_util.h>
 #include <mbedtls/sha256.h>
 #include <mbedtls/ssl.h>
+#include <mbedtls/x509_crt.h>
+#include "anki_ca_bundle.hpp"
 #include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -1495,23 +1499,70 @@ static int BioRecv(void *ctx, unsigned char *buf, size_t len) {
     return ret;
 }
 
+static mbedtls_x509_crt s_ankiCaChain;
+static bool s_ankiCaChainLoaded = false;
+
+static bool EnsureAnkiCaChainLoaded(std::string &err) {
+    if (s_ankiCaChainLoaded) return true;
+    mbedtls_x509_crt_init(&s_ankiCaChain);
+    int ret = mbedtls_x509_crt_parse(
+        &s_ankiCaChain,
+        (const unsigned char *)kAnkiWebCaBundlePem,
+        sizeof(kAnkiWebCaBundlePem));
+    if (ret < 0) {
+        mbedtls_x509_crt_free(&s_ankiCaChain);
+        err = "TLS CA bundle load failed";
+        return false;
+    }
+    s_ankiCaChainLoaded = true;
+    return true;
+}
+
 static int Entropy3ds(void *data, unsigned char *output, size_t len, size_t *olen) {
     (void)data;
     static uint32_t ctr = 1;
+    struct {
+        uint8_t   hw_rng[32];
+        uint64_t  t1;
+        uint64_t  t2;
+        uint32_t  ip;
+        uint32_t  ctr;
+        uintptr_t stack_addr;
+    } raw;
     uint8_t seed[32];
-    uint64_t t1 = svcGetSystemTick();
-    uint64_t t2 = osGetTime();
-    uint32_t ip = (uint32_t)gethostid();
-    uint8_t raw[24];
-    std::memcpy(raw, &t1, 8);
-    std::memcpy(raw + 8, &t2, 8);
-    std::memcpy(raw + 16, &ip, 4);
-    std::memcpy(raw + 20, &ctr, 4);
-    ++ctr;
-    mbedtls_sha256(raw, sizeof(raw), seed, 0);
+
+    std::memset(&raw, 0, sizeof(raw));
+    bool got_hw_rng = false;
+    if (R_SUCCEEDED(psInit())) {
+        if (R_SUCCEEDED(PS_GenerateRandomBytes(raw.hw_rng, sizeof(raw.hw_rng)))) {
+            got_hw_rng = true;
+        }
+        psExit();
+    }
+    if (!got_hw_rng && R_SUCCEEDED(sslcInit(0))) {
+        if (R_SUCCEEDED(sslcGenerateRandomData(raw.hw_rng, sizeof(raw.hw_rng)))) {
+            got_hw_rng = true;
+        }
+        sslcExit();
+    }
+    if (!got_hw_rng) {
+        for (size_t i = 0; i < sizeof(raw.hw_rng); ++i) {
+            raw.hw_rng[i] = (uint8_t)(svcGetSystemTick() ^ (std::rand() & 0xFF));
+        }
+    }
+
+    raw.t1 = svcGetSystemTick();
+    raw.t2 = osGetTime();
+    raw.ip = (uint32_t)gethostid();
+    raw.ctr = ++ctr;
+    raw.stack_addr = (uintptr_t)&raw;
+
+    mbedtls_sha256((const unsigned char *)&raw, sizeof(raw), seed, 0);
     size_t take = std::min(len, sizeof(seed));
     std::memcpy(output, seed, take);
     *olen = take;
+    mbedtls_platform_zeroize(&raw, sizeof(raw));
+    mbedtls_platform_zeroize(seed, sizeof(seed));
     return 0;
 }
 
@@ -1530,11 +1581,13 @@ static bool OpenHttpsSession(HttpsSession &sess, const std::string &host, uint16
     static const mbedtls_ecp_group_id kFastCurves[] = {
         MBEDTLS_ECP_DP_CURVE25519,
         MBEDTLS_ECP_DP_SECP256R1,
+        MBEDTLS_ECP_DP_SECP384R1,
         MBEDTLS_ECP_DP_NONE
     };
 
     bool ok = false;
     do {
+        if (!EnsureAnkiCaChainLoaded(err)) break;
         mbedtls_entropy_add_source(&sess.entropy, Entropy3ds, nullptr, 32, MBEDTLS_ENTROPY_SOURCE_STRONG);
         if (mbedtls_ctr_drbg_seed(&sess.ctrDrbg, mbedtls_entropy_func, &sess.entropy,
                                   (const unsigned char *)"3ds_ocr", 7) != 0) {
@@ -1548,7 +1601,8 @@ static bool OpenHttpsSession(HttpsSession &sess, const std::string &host, uint16
             break;
         }
         mbedtls_ssl_conf_curves(&sess.conf, kFastCurves);
-        mbedtls_ssl_conf_authmode(&sess.conf, MBEDTLS_SSL_VERIFY_NONE);
+        mbedtls_ssl_conf_ca_chain(&sess.conf, &s_ankiCaChain, nullptr);
+        mbedtls_ssl_conf_authmode(&sess.conf, MBEDTLS_SSL_VERIFY_REQUIRED);
         mbedtls_ssl_conf_rng(&sess.conf, mbedtls_ctr_drbg_random, &sess.ctrDrbg);
 
         if (mbedtls_ssl_setup(&sess.ssl, &sess.conf) != 0) {
@@ -1566,8 +1620,13 @@ static bool OpenHttpsSession(HttpsSession &sess, const std::string &host, uint16
         int hs = 0;
         while ((hs = mbedtls_ssl_handshake(&sess.ssl)) != 0) {
             if (hs != MBEDTLS_ERR_SSL_WANT_READ && hs != MBEDTLS_ERR_SSL_WANT_WRITE) {
-                char hbuf[32];
-                std::snprintf(hbuf, sizeof(hbuf), "TLS handshake -0x%X", (unsigned)(-hs));
+                char hbuf[48];
+                if (hs == MBEDTLS_ERR_X509_CERT_VERIFY_FAILED) {
+                    uint32_t vres = mbedtls_ssl_get_verify_result(&sess.ssl);
+                    std::snprintf(hbuf, sizeof(hbuf), "TLS cert verify 0x%X", (unsigned)vres);
+                } else {
+                    std::snprintf(hbuf, sizeof(hbuf), "TLS handshake -0x%X", (unsigned)(-hs));
+                }
                 err = hbuf;
                 break;
             }
