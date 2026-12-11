@@ -760,8 +760,140 @@ void DictionaryEngine::Close() {
     sparseKeys_.clear();
     cache_.clear();
     keyCache_.clear();
+    userEntries_.clear();
     numBlocks_ = 0;
     kanjiCount_ = 0;
+}
+
+static std::string TrimAsciiSpaces(const std::string &s) {
+    size_t b = 0;
+    while (b < s.size() && (s[b] == ' ' || s[b] == '\t' || s[b] == '\r')) ++b;
+    size_t e = s.size();
+    while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\r')) --e;
+    return s.substr(b, e - b);
+}
+
+static std::string UnescapeNewlines(const std::string &s) {
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '\\' && i + 1 < s.size() && s[i + 1] == 'n') {
+            out.push_back('\n');
+            ++i;
+        } else {
+            out.push_back(s[i]);
+        }
+    }
+    return out;
+}
+
+size_t DictionaryEngine::LoadUserTsv(const char *tsvPath, uint8_t priority) {
+    if (!tsvPath || !*tsvPath) return 0;
+    OfflineFile f;
+    if (!f.OpenRead(tsvPath)) return 0;
+    uint64_t sz = f.GetSize();
+    if (sz == 0 || sz > 2 * 1024 * 1024) return 0;
+
+    std::string buf((size_t)sz, '\0');
+    if (!f.ReadExact(&buf[0], (size_t)sz)) return 0;
+
+    size_t pos = 0;
+    if (buf.size() >= 3 && (uint8_t)buf[0] == 0xEF && (uint8_t)buf[1] == 0xBB && (uint8_t)buf[2] == 0xBF) {
+        pos = 3;
+    }
+
+    size_t addedRows = 0;
+    const size_t kMaxUserEntries = 8000;
+    while (pos < buf.size() && userEntries_.size() < kMaxUserEntries) {
+        size_t nl = buf.find('\n', pos);
+        std::string line = (nl == std::string::npos) ? buf.substr(pos) : buf.substr(pos, nl - pos);
+        pos = (nl == std::string::npos) ? buf.size() : nl + 1;
+
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        std::string trimmed = TrimAsciiSpaces(line);
+        if (trimmed.empty() || trimmed[0] == '#') continue;
+
+        std::vector<std::string> cols;
+        size_t cpos = 0;
+        for (;;) {
+            size_t tab = line.find('\t', cpos);
+            if (tab == std::string::npos) {
+                cols.push_back(line.substr(cpos));
+                break;
+            }
+            cols.push_back(line.substr(cpos, tab - cpos));
+            cpos = tab + 1;
+        }
+        if (cols.size() < 2) continue;
+
+        std::string surface = TrimAsciiSpaces(cols[0]);
+        std::string reading, posTag = "Custom", gloss;
+        if (cols.size() == 2) {
+            gloss = TrimAsciiSpaces(cols[1]);
+        } else if (cols.size() == 3) {
+            reading = TrimAsciiSpaces(cols[1]);
+            gloss = TrimAsciiSpaces(cols[2]);
+        } else {
+            reading = TrimAsciiSpaces(cols[1]);
+            posTag = TrimAsciiSpaces(cols[2]);
+            if (posTag.empty()) posTag = "Custom";
+            gloss = TrimAsciiSpaces(cols[3]);
+            for (size_t ci = 4; ci < cols.size(); ++ci) {
+                std::string extra = TrimAsciiSpaces(cols[ci]);
+                if (!extra.empty()) {
+                    if (!gloss.empty()) gloss.push_back(' ');
+                    gloss += extra;
+                }
+            }
+        }
+        if (surface.empty() || gloss.empty()) continue;
+        gloss = UnescapeNewlines(gloss);
+
+        UserEntry ue;
+        ue.key = surface;
+        ue.headword = surface;
+        ue.reading = reading;
+        ue.pos = posTag;
+        ue.gloss = gloss;
+        ue.priority = priority;
+        userEntries_.push_back(ue);
+
+        if (!reading.empty() && reading != surface && userEntries_.size() < kMaxUserEntries) {
+            ue.key = reading;
+            userEntries_.push_back(std::move(ue));
+        }
+        ++addedRows;
+    }
+    return addedRows;
+}
+
+size_t DictionaryEngine::LoadUserDictsForTitle(const char *userDictDir, uint64_t titleId) {
+    userEntries_.clear();
+    if (!userDictDir || !*userDictDir) return 0;
+
+    std::string dir(userDictDir);
+    if (!dir.empty() && dir.back() == '/') dir.pop_back();
+
+    if (titleId != 0) {
+        char tidUpper[32], tidLower[32];
+        std::snprintf(tidUpper, sizeof(tidUpper), "%016llX.tsv", (unsigned long long)titleId);
+        std::snprintf(tidLower, sizeof(tidLower), "%016llx.tsv", (unsigned long long)titleId);
+        std::string upPath = dir + "/" + tidUpper;
+        if (LoadUserTsv(upPath.c_str(), 0) == 0) {
+            std::string lowPath = dir + "/" + tidLower;
+            LoadUserTsv(lowPath.c_str(), 0);
+        }
+    }
+
+    std::string globalPath = dir + "/global.tsv";
+    LoadUserTsv(globalPath.c_str(), 1);
+
+    std::stable_sort(userEntries_.begin(), userEntries_.end(),
+        [](const UserEntry &a, const UserEntry &b) {
+            if (a.key != b.key) return a.key < b.key;
+            return a.priority < b.priority;
+        });
+    return userEntries_.size();
 }
 
 bool DictionaryEngine::ReadBlock(uint32_t blockId, const std::vector<uint8_t> *&outData) {
@@ -834,7 +966,33 @@ bool DictionaryEngine::DecodeEntryAt(uint32_t blockId, uint16_t offInBlock, Dict
 }
 
 bool DictionaryEngine::LookupSurface(const std::string &surface, std::vector<DictEntry> &out, int maxResults) {
-    if (!jmdictFile_.IsOpen() || surface.empty() || sparseKeys_.empty()) return false;
+    if (surface.empty() || maxResults <= 0) return false;
+
+    int added = 0;
+    std::vector<std::pair<std::string, std::string>> seenUser;
+    if (!userEntries_.empty()) {
+        auto it = std::lower_bound(userEntries_.begin(), userEntries_.end(), surface,
+            [](const UserEntry &e, const std::string &k) { return e.key < k; });
+        while (it != userEntries_.end() && it->key == surface && added < maxResults) {
+            DictEntry e;
+            e.matchedSurface = surface;
+            e.headword = it->headword;
+            e.reading = it->reading;
+            e.pos = it->pos;
+            e.rankJlpt = "Custom";
+            e.freq = 1;
+            e.wrappedLines = WrapPopupLines(it->gloss, 38);
+            e.found = true;
+            seenUser.push_back(std::make_pair(e.headword, e.reading));
+            out.push_back(std::move(e));
+            ++added;
+            ++it;
+        }
+    }
+
+    if (added >= maxResults || !jmdictFile_.IsOpen() || sparseKeys_.empty()) {
+        return added > 0;
+    }
 
     // Binary search sparseKeys_ for largest index i where sparseKeys_[i].key <= surface
     size_t lo = 0, hi = sparseKeys_.size();
@@ -884,12 +1042,19 @@ bool DictionaryEngine::LookupSurface(const std::string &surface, std::vector<Dic
         if (p + (size_t)cnt * 6 > chunk.size()) break;
 
         if (key == surface) {
-            int added = 0;
             for (uint8_t i = 0; i < cnt && added < maxResults; ++i) {
                 uint32_t bid = RdU32(chunk.data() + p + i * 6);
                 uint16_t off = RdU16(chunk.data() + p + i * 6 + 4);
                 DictEntry e;
                 if (DecodeEntryAt(bid, off, e)) {
+                    bool dup = false;
+                    for (const auto &su : seenUser) {
+                        if (su.first == e.headword && su.second == e.reading) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (dup) continue;
                     e.matchedSurface = surface;
                     out.push_back(std::move(e));
                     ++added;
@@ -900,7 +1065,7 @@ bool DictionaryEngine::LookupSurface(const std::string &surface, std::vector<Dic
         if (key > surface) break;
         p += (size_t)cnt * 6;
     }
-    return false;
+    return added > 0;
 }
 
 bool DictionaryEngine::LookupKanjiDetails(uint32_t cp, KanjiDetails &out) {

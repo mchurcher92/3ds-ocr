@@ -48,6 +48,10 @@ public:
     void Close();
     bool IsOpen() const { return jmdictFile_.IsOpen(); }
 
+    size_t LoadUserTsv(const char *tsvPath, uint8_t priority = 1);
+    size_t LoadUserDictsForTitle(const char *userDictDir, uint64_t titleId);
+    size_t UserEntryCount() const { return userEntries_.size(); }
+
     // Exact surface lookup (returns top matches sorted by frequency/priority)
     bool LookupSurface(const std::string &surface, std::vector<DictEntry> &out, int maxResults = 6);
 
@@ -89,6 +93,16 @@ private:
     uint32_t cacheStamp_{0};
 
     uint32_t kanjiCount_{0};
+
+    struct UserEntry {
+        std::string key;
+        std::string headword;
+        std::string reading;
+        std::string pos;
+        std::string gloss;
+        uint8_t priority{1};
+    };
+    std::vector<UserEntry> userEntries_;
 
     bool ReadBlock(uint32_t blockId, const std::vector<uint8_t> *&outData);
     bool DecodeEntryAt(uint32_t blockId, uint16_t offInBlock, DictEntry &out);

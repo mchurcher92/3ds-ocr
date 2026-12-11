@@ -138,6 +138,18 @@ When a word translation popup is open on-screen, you can inspect any kanji in it
    Then copy the generated `n3ds_offline/sd_pack/luma/ocr_offline/` folder to `/luma/ocr_offline/` on your 3DS SD card (`ocr_det_int8.bin`, `ocr_ppocrv4_int8.bin`, `jmdict_offline.bin`, `kanjidic_offline.bin`, `font_pack.bin`).
 3. Press **`Select`** in-game to open the Plugin Menu and configure **`OCR Mode`** (`[Offline (N3DS On-Board)]` / `[Online (PC Server)]`), **`Anki Upload Mode`**, **`AnkiWeb Login`**, or **`AnkiConnect Host`**. You can also run **`Test Offline Assets & Benchmark`** to verify your SD pack or **`Sync Queued Anki Cards`** to flush any queued cards. *(You can switch **`OCR Mode`** back to Online anytime if you want Gemini/multi-engine server OCR.)*
 
+### Custom / Game-Specific User Dictionaries (Optional)
+You can add your own terms directly on the SD card without rebuilding `jmdict_offline.bin`:
+- **Global (all games):** `/luma/ocr_offline/user_dicts/global.tsv`
+- **Per-game (auto-loaded by Title ID):** `/luma/ocr_offline/user_dicts/<TitleID>.tsv` *(e.g. `00040000001B5100.tsv`; per-game entries take priority over `global.tsv` and JMdict)*
+
+Each line is UTF-8 tab-separated (blank lines and `#` comments are ignored; use `\n` for line breaks in the gloss):
+```tsv
+surface	reading	pos	gloss
+ミアレシティ	みあれしてぃ	Location	Lumiose City
+```
+*(2-column `surface<TAB>gloss` and 3-column `surface<TAB>reading<TAB>gloss` rows are also supported.)*
+
 ---
 
 ## 4. Multi-User Mode & Per-3DS Pairing

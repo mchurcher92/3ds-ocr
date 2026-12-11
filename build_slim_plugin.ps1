@@ -12,7 +12,7 @@ $GDriveTarget = if ($GDriveSlimDir) { Join-Path $GDriveSlimDir $TargetName } els
 
 Write-Host "=== Building 3DS CTRPF Slim Plugin ($TargetName) ==="
 
-docker run --rm -v "${PluginDir}:/build" -w /build pablomk7/libctrpf:0.8.0@sha256:9fcb41206d6dbd0e68e76fde51bff5cd8cef16fcc1bdefdf5246a3d6096a83a5 make clean all
+docker run --rm -v "${ScriptDir}:/workspace" -w /workspace/3gx_plugin_slim pablomk7/libctrpf:0.8.0@sha256:9fcb41206d6dbd0e68e76fde51bff5cd8cef16fcc1bdefdf5246a3d6096a83a5 make clean all
 if ($LASTEXITCODE -ne 0) {
     Write-Error "Docker build failed with exit code $LASTEXITCODE"
     exit $LASTEXITCODE
