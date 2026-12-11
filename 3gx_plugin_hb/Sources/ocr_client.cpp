@@ -50,6 +50,11 @@ namespace CTRPluginFramework
         return OCR_ShouldAbortForSleep();
     }
 
+    bool OCR_ShouldAbortUpdater(void)
+    {
+        return OCR_ShouldAbortForSleep();
+    }
+
     void OCR_OnProcessEvent(Process::Event event)
     {
         if (event == Process::Event::SLEEP_ENTER ||
@@ -1766,6 +1771,17 @@ namespace CTRPluginFramework
             diag += "Warning: 3DS WiFi not connected (0.0.0.0)\n";
         }
 
+        return true;
+    }
+
+    bool OCR_EnsureNetworkReady(std::string &diag)
+    {
+        if (!OCR_EnsureNetwork(diag)) return false;
+        u32 ip = (u32)gethostid();
+        if (ip == 0 || ip == 0xFFFFFFFF || (ip & 0xFF) == 0) {
+            if (diag.empty()) diag = "3DS Wi-Fi is not connected (no IP address).";
+            return false;
+        }
         return true;
     }
 

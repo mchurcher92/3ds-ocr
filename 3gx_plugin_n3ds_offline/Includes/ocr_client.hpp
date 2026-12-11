@@ -21,6 +21,7 @@ namespace CTRPluginFramework
     #define OCR_OFFLINE_KANJI_PATH  "/luma/ocr_offline/kanjidic_offline.bin"
     #define OCR_OFFLINE_FONT_PATH   "/luma/ocr_offline/font_pack.bin"
     #define OCR_OFFLINE_ANKI_PATH   "/luma/ocr_offline/anki_queue.jsonl"
+    #define OCR_OFFLINE_USER_DICT_DIR "/luma/ocr_offline/user_dicts"
     #define OCR_PSK_MAX_LEN         128
     #define OCR_ANKI_MAX_LEN        256
 
@@ -98,6 +99,9 @@ namespace CTRPluginFramework
     void        OCR_Cleanup(void);
     void        OCR_OnProcessEvent(Process::Event event);
     bool        OCR_IsSleeping(void);
+    bool        OCR_EnsureNetworkReady(std::string &diag);
+    bool        OCR_ShouldAbortUpdater(void);
+    void        OCR_ReleaseOfflineAssetsForUpdate(void);
     void        OCR_SuspendNetwork(bool closeSoc = false, bool logEvent = true);
     void        OCR_UnlockNetwork(bool logEvent = true);
     void        OCR_RelockNetworkDeferred(void);

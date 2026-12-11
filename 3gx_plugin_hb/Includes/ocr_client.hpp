@@ -90,6 +90,8 @@ namespace CTRPluginFramework
     void        OCR_Cleanup(void);
     void        OCR_OnProcessEvent(Process::Event event);
     bool        OCR_IsSleeping(void);
+    bool        OCR_EnsureNetworkReady(std::string &diag);
+    bool        OCR_ShouldAbortUpdater(void);
     void        OCR_SuspendNetwork(bool closeSoc = false, bool logEvent = true);
     void        OCR_UnlockNetwork(bool logEvent = true);
     void        OCR_RelockNetworkDeferred(void);

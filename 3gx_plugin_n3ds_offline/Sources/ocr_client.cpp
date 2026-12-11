@@ -55,6 +55,11 @@ namespace CTRPluginFramework
         return OCR_ShouldAbortForSleep();
     }
 
+    bool OCR_ShouldAbortUpdater(void)
+    {
+        return OCR_ShouldAbortForSleep();
+    }
+
     void OCR_OnProcessEvent(Process::Event event)
     {
         if (event == Process::Event::SLEEP_ENTER ||
@@ -1361,6 +1366,10 @@ namespace CTRPluginFramework
         std::string dErr;
         bool hasDict = dict.Open(OCR_OFFLINE_JMDICT_PATH, OCR_OFFLINE_KANJI_PATH, dErr);
         out_msg += "JMdict/Kanji: " + std::string(hasDict ? "OK" : dErr.c_str()) + "\n";
+        if (hasDict) {
+            size_t userCnt = dict.LoadUserDictsForTitle(OCR_OFFLINE_USER_DICT_DIR, Process::GetTitleID());
+            out_msg += "User Dict: " + std::to_string(userCnt) + " keys\n";
+        }
 
         OfflineFont::FontPack fp;
         std::string fErr;
@@ -1535,6 +1544,12 @@ namespace CTRPluginFramework
         OCR_UnlockNetwork();
         WipeStringBuffer(s_ankiPass);
         s_ankiUser.clear();
+        OCR_FreeSessionBuffers();
+    }
+
+    void OCR_ReleaseOfflineAssetsForUpdate(void)
+    {
+        OfflineAnki::ResetCachedSession();
         OCR_FreeSessionBuffers();
     }
 
@@ -2066,6 +2081,17 @@ namespace CTRPluginFramework
             diag += "Warning: 3DS WiFi not connected (0.0.0.0)\n";
         }
 
+        return true;
+    }
+
+    bool OCR_EnsureNetworkReady(std::string &diag)
+    {
+        if (!OCR_EnsureNetwork(diag)) return false;
+        u32 ip = (u32)gethostid();
+        if (ip == 0 || ip == 0xFFFFFFFF || (ip & 0xFF) == 0) {
+            if (diag.empty()) diag = "3DS Wi-Fi is not connected (no IP address).";
+            return false;
+        }
         return true;
     }
 
@@ -4461,6 +4487,7 @@ namespace CTRPluginFramework
                 Process::Play();
                 return;
             }
+            offlineDict.LoadUserDictsForTitle(OCR_OFFLINE_USER_DICT_DIR, Process::GetTitleID());
         } else {
         // Ensure server endpoints and PSK are configured on SD card
         OCR_LoadConfig();

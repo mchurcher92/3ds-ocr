@@ -1,4 +1,5 @@
 #include "ocr_client.hpp"
+#include "plugin_updater.hpp"
 #include "sha256.h"
 #include "quirc.h"
 #include "csvc.h"
@@ -46,6 +47,11 @@ namespace CTRPluginFramework
     }
 
     bool OCR_IsSleeping(void)
+    {
+        return OCR_ShouldAbortForSleep();
+    }
+
+    bool OCR_ShouldAbortUpdater(void)
     {
         return OCR_ShouldAbortForSleep();
     }
@@ -1740,6 +1746,17 @@ namespace CTRPluginFramework
             diag += "Warning: 3DS WiFi not connected (0.0.0.0)\n";
         }
 
+        return true;
+    }
+
+    bool OCR_EnsureNetworkReady(std::string &diag)
+    {
+        if (!OCR_EnsureNetwork(diag)) return false;
+        u32 ip = (u32)gethostid();
+        if (ip == 0 || ip == 0xFFFFFFFF || (ip & 0xFF) == 0) {
+            if (diag.empty()) diag = "3DS Wi-Fi is not connected (no IP address).";
+            return false;
+        }
         return true;
     }
 
@@ -5023,26 +5040,27 @@ namespace CTRPluginFramework
             Sleep(Milliseconds(16));
         }
 
-        enum ItemKind { ITEM_KEY, ITEM_ANKI, ITEM_RESET };
+        enum ItemKind { ITEM_KEY, ITEM_ANKI, ITEM_UPDATE, ITEM_RESET };
         struct MenuItem {
             const char *label;
             u32 *target;
             ItemKind kind;
         };
-        MenuItem items[13] = {
-            { "Activation",     &g_ocrKeys.activation,   ITEM_KEY },
-            { "Slim Menu",      &g_ocrKeys.slimMenu,     ITEM_KEY },
-            { "Lookup / Point", &g_ocrKeys.lookup,       ITEM_KEY },
-            { "Mode Toggle",    &g_ocrKeys.modeToggle,   ITEM_KEY },
-            { "Switch Screen",  &g_ocrKeys.switchScreen, ITEM_KEY },
-            { "Add to Anki",    &g_ocrKeys.addAnki,      ITEM_KEY },
-            { "Prev Entry",     &g_ocrKeys.prevEntry,    ITEM_KEY },
-            { "Next Entry",     &g_ocrKeys.nextEntry,    ITEM_KEY },
-            { "Prev OCR",       &g_ocrKeys.prevOcr,      ITEM_KEY },
-            { "Next OCR",       &g_ocrKeys.nextOcr,      ITEM_KEY },
-            { "Exit Session",   &g_ocrKeys.exitSession,  ITEM_KEY },
-            { "AnkiWeb Login",  nullptr,                 ITEM_ANKI },
-            { "Reset Defaults", nullptr,                 ITEM_RESET }
+        MenuItem items[14] = {
+            { "Activation",        &g_ocrKeys.activation,   ITEM_KEY },
+            { "Slim Menu",         &g_ocrKeys.slimMenu,     ITEM_KEY },
+            { "Lookup / Point",    &g_ocrKeys.lookup,       ITEM_KEY },
+            { "Mode Toggle",       &g_ocrKeys.modeToggle,   ITEM_KEY },
+            { "Switch Screen",     &g_ocrKeys.switchScreen, ITEM_KEY },
+            { "Add to Anki",       &g_ocrKeys.addAnki,      ITEM_KEY },
+            { "Prev Entry",        &g_ocrKeys.prevEntry,    ITEM_KEY },
+            { "Next Entry",        &g_ocrKeys.nextEntry,    ITEM_KEY },
+            { "Prev OCR",          &g_ocrKeys.prevOcr,      ITEM_KEY },
+            { "Next OCR",          &g_ocrKeys.nextOcr,      ITEM_KEY },
+            { "Exit Session",      &g_ocrKeys.exitSession,  ITEM_KEY },
+            { "AnkiWeb Login",     nullptr,                 ITEM_ANKI },
+            { "Check for Updates", nullptr,                 ITEM_UPDATE },
+            { "Reset Defaults",    nullptr,                 ITEM_RESET }
         };
 
         const u32 validMask = Key::A | Key::B | Key::X | Key::Y | Key::L | Key::R |
@@ -5083,15 +5101,39 @@ namespace CTRPluginFramework
                 if (kDown & Key::B) {
                     break;
                 } else if (kDown & Key::DPadUp) {
-                    sel = (sel + 12) % 13;
+                    sel = (sel + 13) % 14;
                     needRedraw = 2;
                 } else if (kDown & Key::DPadDown) {
-                    sel = (sel + 1) % 13;
+                    sel = (sel + 1) % 14;
                     needRedraw = 2;
                 } else if (kDown & Key::A) {
                     if (items[sel].kind == ITEM_RESET) {
                         OCR_ResetKeyBindings();
                         statusTimer = 90;
+                        needRedraw = 2;
+                    } else if (items[sel].kind == ITEM_UPDATE) {
+                        while (!OCR_ShouldAbortForSleep()) {
+                            Controller::Update();
+                            if ((Controller::GetKeysDown(false) & Key::A) == 0) break;
+                            Sleep(Milliseconds(16));
+                        }
+                        if (OCR_ShouldAbortForSleep()) break;
+#ifndef OCR_PLUGIN_VARIANT
+#define OCR_PLUGIN_VARIANT "slim"
+#endif
+                        PluginUpdater::Config updCfg = {
+                            OCR_PLUGIN_VARIANT,
+                            "Japanese OCR (Slim)",
+                            "1.0.0",
+                            false,
+                            nullptr
+                        };
+                        PluginUpdater::CheckForUpdatesInteractive(updCfg);
+                        if (OCR_ShouldAbortForSleep()) break;
+                        for (int b = 0; b < 2; ++b) {
+                            if (hasTopSnap) RestoreRect(OSD::GetTopScreen(), 0, 0, TOP_WIDTH, 240, s_top_565, TOP_WIDTH, 240);
+                            OSD::SwapBuffers();
+                        }
                         needRedraw = 2;
                     } else if (items[sel].kind == ITEM_ANKI) {
                         while (!OCR_ShouldAbortForSleep()) {
@@ -5133,12 +5175,12 @@ namespace CTRPluginFramework
                 bot.DrawRect(0, 0, BOT_WIDTH, 22, Color(34, 42, 64), true);
                 bot.Draw("OCR Settings & Anki Login", 8, 5, Color(255, 230, 115), Color(34, 42, 64));
 
-                for (int i = 0; i < 13; ++i) {
-                    int y = 24 + i * 15;
+                for (int i = 0; i < 14; ++i) {
+                    int y = 22 + i * 14;
                     bool isSel = (i == sel);
                     Color rowBg = isSel ? Color(48, 62, 96) : Color(20, 24, 34);
                     if (isSel) {
-                        bot.DrawRect(4, y - 1, BOT_WIDTH - 8, 14, rowBg, true);
+                        bot.DrawRect(4, y - 1, BOT_WIDTH - 8, 13, rowBg, true);
                     }
                     Color labelCol = isSel ? Color(255, 255, 255) : Color(195, 210, 230);
                     bot.Draw(items[i].label, 10, y + 1, labelCol, rowBg);
@@ -5153,6 +5195,8 @@ namespace CTRPluginFramework
                         if (ankiStr.size() > 21) ankiStr = ankiStr.substr(0, 18) + "...]";
                         Color valCol = isSel ? Color(125, 230, 165) : Color(255, 215, 120);
                         bot.Draw(ankiStr, 130, y + 1, valCol, rowBg);
+                    } else if (items[i].kind == ITEM_UPDATE) {
+                        bot.Draw("[GitHub]", 130, y + 1, Color(130, 210, 255), rowBg);
                     } else {
                         bot.Draw("[Restore All]", 130, y + 1, Color(255, 175, 80), rowBg);
                     }

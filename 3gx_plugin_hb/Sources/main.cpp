@@ -1,6 +1,7 @@
 #include <3ds.h>
 #include <CTRPluginFramework.hpp>
 #include "ocr_client.hpp"
+#include "plugin_updater.hpp"
 
 extern "C" bool HbBootLogIsEnabled(void);
 
@@ -67,6 +68,18 @@ namespace CTRPluginFramework
     static void MenuEntry_OcrInstructions(MenuEntry *entry)
     {
         MessageBox("How to Use OCR", OCR_GetInstructionsText())();
+    }
+
+    static void MenuEntry_CheckUpdates(MenuEntry *entry)
+    {
+        PluginUpdater::Config cfg = {
+            "homebrew",
+            "Japanese OCR (Homebrew)",
+            "1.0.0",
+            false,
+            nullptr
+        };
+        PluginUpdater::CheckForUpdatesInteractive(cfg);
     }
 
     static MenuEntry *s_entryActivation = nullptr;
@@ -246,6 +259,9 @@ namespace CTRPluginFramework
 
         menu += new MenuEntry("OCR Instructions & Controls", nullptr, MenuEntry_OcrInstructions,
             "View hotkeys and controls for in-game Japanese OCR and translation.");
+
+        menu += new MenuEntry("Check for Updates", nullptr, MenuEntry_CheckUpdates,
+            "Check GitHub for plugin and offline resource updates.");
 
         // Settings Folder
         MenuFolder *settingsFolder = new MenuFolder("OCR Settings", "Customize button combinations and controls.");
