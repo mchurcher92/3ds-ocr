@@ -162,6 +162,22 @@ def secure_write_psk(new_psk: str) -> None:
     psk_store.apply_restricted_permissions(OCR_PSK_PATH)
 
 
+_hardened_dirs_lock = threading.Lock()
+_hardened_dirs: set[str] = set()
+
+
+def _ensure_hardened_dir(path: str) -> None:
+    """Create directory if needed and restrict its permissions once per process."""
+    os.makedirs(path, exist_ok=True)
+    norm = os.path.normcase(os.path.abspath(path))
+    with _hardened_dirs_lock:
+        if norm in _hardened_dirs:
+            return
+    if psk_store.apply_restricted_permissions(path, is_dir=True):
+        with _hardened_dirs_lock:
+            _hardened_dirs.add(norm)
+
+
 def _harden_sensitive_paths() -> None:
     """Restrict filesystem permissions on credential files, PSK, and Anki sync directory."""
     for path in (ANKI_CREDENTIALS_PATH, GEMINI_CREDENTIALS_PATH, OCR_PSK_PATH):
@@ -180,7 +196,7 @@ def _harden_sensitive_paths() -> None:
         ):
             psk_store.apply_restricted_permissions(ANKI_CONFIG_PATH)
     if os.path.isdir(ANKI_SYNC_DIR):
-        psk_store.apply_restricted_permissions(ANKI_SYNC_DIR, is_dir=True)
+        _ensure_hardened_dir(ANKI_SYNC_DIR)
 
 
 def load_ocr_psk() -> bytes:
@@ -446,6 +462,7 @@ class DictionaryResult:
     ocr_summary_line: str = ""
     rank_jlpt: str = ""
     _wrapped_lines: Optional[List[str]] = field(default=None, repr=False, compare=False)
+    _conj_step_count: int = field(default=0, repr=False, compare=False)
 
 
 @dataclass
@@ -846,7 +863,55 @@ class JapaneseDeinflector:
             ("来られる", "来る", ["potential/passive"], {"vk"}),
             ("来させる", "来る", ["causative"], {"vk"}),
             ("来い", "来る", ["imperative"], {"vk"}),
+
+            # Adjective ku-form + naru ("become ...") & ku-form + suru ("make ...")
+            ("くなる", "い", ["become (-ku naru)"], {"adj-i"}),
+            ("くなった", "い", ["become (-ku naru)", "past"], {"adj-i"}),
+            ("くなって", "い", ["become (-ku naru)", "te-form"], {"adj-i"}),
+            ("くならない", "い", ["become (-ku naru)", "negative"], {"adj-i"}),
+            ("くならなかった", "い", ["become (-ku naru)", "negative past"], {"adj-i"}),
+            ("くなります", "い", ["become (-ku naru)", "polite"], {"adj-i"}),
+            ("くなりました", "い", ["become (-ku naru)", "polite past"], {"adj-i"}),
+            ("くなりません", "い", ["become (-ku naru)", "polite negative"], {"adj-i"}),
+            ("くなれば", "い", ["become (-ku naru)", "conditional (-eba)"], {"adj-i"}),
+            ("くなったら", "い", ["become (-ku naru)", "conditional (-tara)"], {"adj-i"}),
+            ("くなっている", "い", ["become (-ku naru)", "continuous"], {"adj-i"}),
+            ("くなっていた", "い", ["become (-ku naru)", "continuous", "past"], {"adj-i"}),
+            ("くなってる", "い", ["become (-ku naru)", "continuous"], {"adj-i"}),
+            ("くなってた", "い", ["become (-ku naru)", "continuous", "past"], {"adj-i"}),
+            ("くする", "い", ["make (-ku suru)"], {"adj-i"}),
+            ("くした", "い", ["make (-ku suru)", "past"], {"adj-i"}),
+            ("くして", "い", ["make (-ku suru)", "te-form"], {"adj-i"}),
+            ("くしない", "い", ["make (-ku suru)", "negative"], {"adj-i"}),
+            ("くしなかった", "い", ["make (-ku suru)", "negative past"], {"adj-i"}),
+            ("くします", "い", ["make (-ku suru)", "polite"], {"adj-i"}),
+            ("くしました", "い", ["make (-ku suru)", "polite past"], {"adj-i"}),
+            ("くしません", "い", ["make (-ku suru)", "polite negative"], {"adj-i"}),
         ]
+
+        # Verb masu-stem + auxiliary suffixes (-nikui, -yasui, -zurai, -sugiru)
+        for suf_stem, step_lbl in (
+            ("にくい", "hard to (-nikui)"),
+            ("やすい", "easy to (-yasui)"),
+            ("づらい", "hard to (-zurai)"),
+            ("すぎる", "excessive (-sugiru)"),
+        ):
+            self.rules.extend([
+                (suf_stem, "る", [step_lbl], {"v1"}),
+                ("し" + suf_stem, "す", [step_lbl], {"v5s"}),
+                ("き" + suf_stem, "く", [step_lbl], {"v5k"}),
+                ("ぎ" + suf_stem, "ぐ", [step_lbl], {"v5g"}),
+                ("ち" + suf_stem, "つ", [step_lbl], {"v5t"}),
+                ("い" + suf_stem, "う", [step_lbl], {"v5u"}),
+                ("り" + suf_stem, "る", [step_lbl], {"v5r"}),
+                ("み" + suf_stem, "む", [step_lbl], {"v5m"}),
+                ("び" + suf_stem, "ぶ", [step_lbl], {"v5b"}),
+                ("に" + suf_stem, "ぬ", [step_lbl], {"v5n"}),
+                ("し" + suf_stem, "する", [step_lbl], {"vs-i"}),
+                ("し" + suf_stem, "", ["suru", step_lbl], {"vs"}),
+                ("き" + suf_stem, "くる", [step_lbl], {"vk"}),
+                ("来" + suf_stem, "来る", [step_lbl], {"vk"}),
+            ])
 
     @functools.lru_cache(maxsize=4096)
     def _deinflect_cached(self, word: str) -> Tuple[DeinflectionCandidate, ...]:
@@ -1533,6 +1598,37 @@ class YomitanDictionaryManager:
         return results
 
 
+def _strip_kana_voicing(text: str) -> str:
+    """Strip combining dakuten and handakuten marks from kana for voicing comparison."""
+    return "".join(
+        ch for ch in unicodedata.normalize("NFD", text)
+        if ch not in ("\u3099", "\u309A")
+    )
+
+
+def classify_phonetic_note(p_on: str, on_readings: List[str]) -> str:
+    """Classify how a phonetic sound clue relates to a kanji's Kanjidic2 on'yomi."""
+    if not p_on or not on_readings:
+        return ""
+    cleaned = [r.strip("-") for r in on_readings if r and r.strip("-")]
+    if not cleaned:
+        return ""
+    if p_on in cleaned:
+        return ""
+    p_base = _strip_kana_voicing(p_on)
+    if any(_strip_kana_voicing(r) == p_base for r in cleaned):
+        return "voiced"
+    return "diverged"
+
+
+def format_phonetic_clue(phonetic: Optional[Tuple[str, str]], note: str = "") -> str:
+    """Format a phonetic sound clue tuple with an optional voicing/divergence note."""
+    if not phonetic:
+        return ""
+    base = f"{phonetic[0]} ({phonetic[1]})"
+    return f"{base} ({note})" if note else base
+
+
 class WordMetaManager:
     """Provides frequency ranking and JLPT level lookup for Japanese words and kanji."""
 
@@ -1720,6 +1816,7 @@ class WordMetaManager:
             "meanings": [],
             "components": [],
             "phonetic": None,
+            "phonetic_note": "",
         }
         comp_entry = self._kanji_components.get(kanji_char)
         if comp_entry:
@@ -1793,6 +1890,14 @@ class WordMetaManager:
                                     if krad_c in comps and disp_v != base_char:
                                         matched_variant = disp_v
                                         break
+                                if not matched_variant:
+                                    _RADICAL_KANJI_VARIANTS = {
+                                        (5, ch): "乚"
+                                        for ch in "乱亂乳亀也乚乜乢乣乨乩乴乵乿"
+                                    }
+                                    v = _RADICAL_KANJI_VARIANTS.get((rad_num, kanji_char), "")
+                                    if v and v != base_char:
+                                        matched_variant = v
                                 if matched_variant:
                                     info["rad_char"] = matched_variant
                                     info["rad_base"] = base_char
@@ -1807,6 +1912,7 @@ class WordMetaManager:
                                     info["rad_reading"] = rad_meta[0]
                                     info["rad_meaning"] = rad_meta[1]
                                     _RADICAL_VARIANT_READINGS = {
+                                        (5, "乚"): "つりばり",
                                         (9, "亻"): "にんべん",
                                         (18, "刂"): "りっとう",
                                         (42, "⺌"): "しょうかんむり",
@@ -1991,6 +2097,8 @@ class WordMetaManager:
                     info["nanori"] = [getattr(n, "value", str(n)) for n in getattr(c, "nanori", []) or []]
             except Exception as ex:
                 logger.debug("Kanjidic lookup error for %s: %s", kanji_char, ex)
+        if info["phonetic"] and info["on_readings"]:
+            info["phonetic_note"] = classify_phonetic_note(info["phonetic"][1], info["on_readings"])
         return info
 
     def get_kanji_details(self, kanji_char: str, jam: Any = None) -> DictionaryResult:
@@ -2044,7 +2152,7 @@ class WordMetaManager:
             glosses_out.append(f"Components: {comp_str}")
         phon = info.get("phonetic")
         if phon:
-            glosses_out.append(f"Sound clue: {phon[0]} ({phon[1]})")
+            glosses_out.append(f"Sound clue: {format_phonetic_clue(phon, info.get('phonetic_note', ''))}")
 
         return DictionaryResult(
             headword=kanji_char,
@@ -4742,6 +4850,34 @@ class JapaneseOCRDictionaryPipeline:
                     )
                 )
             )
+            ADJ_SUFFIX_LABELS = {
+                "にくい": "hard to (-nikui)",
+                "やすい": "easy to (-yasui)",
+                "づらい": "hard to (-zurai)",
+                "がたい": "hard to (-gatai)",
+            }
+            is_adj_suffix = (
+                prev is not None
+                and prev.pos1 == "動詞"
+                and pos1 == "接尾辞"
+                and pos2 == "形容詞的"
+                and lemma in ADJ_SUFFIX_LABELS
+            )
+            is_ku_naru_suru = (
+                prev is not None
+                and prev.pos1 in {"形容詞", "動詞", "形状詞", "接尾辞"}
+                and prev.surface.endswith(("く", "なく"))
+                and pos1 == "動詞"
+                and pos2 == "非自立可能"
+                and raw_lemma in {"成る", "為る", "する"}
+            )
+            is_sugiru_subsidiary = (
+                prev is not None
+                and prev.pos1 in {"動詞", "形容詞", "形状詞"}
+                and pos1 == "動詞"
+                and pos2 == "非自立可能"
+                and raw_lemma in {"過ぎる", "すぎる"}
+            )
             is_aux_continuation = (
                 prev is not None
                 and (
@@ -4753,7 +4889,14 @@ class JapaneseOCRDictionaryPipeline:
             )
 
             if prev is not None and (
-                is_suru_continuation or is_te_subsidiary or is_adj_neg or is_conj_particle or is_aux_continuation
+                is_suru_continuation
+                or is_te_subsidiary
+                or is_adj_neg
+                or is_adj_suffix
+                or is_ku_naru_suru
+                or is_sugiru_subsidiary
+                or is_conj_particle
+                or is_aux_continuation
             ):
                 prev.end_idx = end_idx
                 prev.surface = full_text[prev.start_idx : end_idx]
@@ -4787,6 +4930,21 @@ class JapaneseOCRDictionaryPipeline:
                         _append_step(prev.conjugation_steps, "volitional")
                 elif is_adj_neg:
                     _append_step(prev.conjugation_steps, "negative")
+                elif is_adj_suffix:
+                    prev.pos1 = "形容詞"
+                    prev.reading = (prev.reading or "") + kana
+                    _append_step(prev.conjugation_steps, ADJ_SUFFIX_LABELS[lemma])
+                elif is_ku_naru_suru:
+                    prev.pos1 = "動詞"
+                    prev.reading = (prev.reading or "") + kana
+                    _append_step(
+                        prev.conjugation_steps,
+                        "become (-ku naru)" if raw_lemma == "成る" else "make (-ku suru)",
+                    )
+                elif is_sugiru_subsidiary:
+                    prev.pos1 = "動詞"
+                    prev.reading = (prev.reading or "") + kana
+                    _append_step(prev.conjugation_steps, "excessive (-sugiru)")
                 elif is_conj_particle:
                     if lemma == "ば" or surf == "ば":
                         _append_step(prev.conjugation_steps, "conditional (-eba)")
@@ -5938,6 +6096,7 @@ class JapaneseOCRDictionaryPipeline:
                                     word_bboxes=word_bboxes,
                                     found=True,
                                     rank_jlpt=self._word_meta_mgr.get_rank_and_jlpt(headword, reading, entry),
+                                    _conj_step_count=len(active_steps),
                                 )
                             )
 
@@ -6075,6 +6234,7 @@ class JapaneseOCRDictionaryPipeline:
                                 glosses=formatted_glosses,
                                 word_bboxes=word_bboxes,
                                 found=True,
+                                _conj_step_count=len(y_active_steps),
                             )
                         )
 
@@ -6084,11 +6244,12 @@ class JapaneseOCRDictionaryPipeline:
                 f"[{t}]" for t, _ in (self._yomitan_mgr.loaded_dicts if self._yomitan_mgr else ())
             )
 
-            def _result_sort_key(res: DictionaryResult) -> Tuple[int, int, int]:
+            def _result_sort_key(res: DictionaryResult) -> Tuple[int, int, int, int]:
                 is_custom = 1 if ("Custom" in res.pos or "Trainer Name" in res.pos or "Pok" in res.pos) else 0
                 eff_len = len(res.matched_surface)
                 is_not_external = 0 if (yomi_tags and any(tag in res.pos for tag in yomi_tags)) else 1
-                return (is_custom, eff_len, is_not_external)
+                fewer_steps = -getattr(res, "_conj_step_count", 0)
+                return (is_custom, eff_len, is_not_external, fewer_steps)
 
             results.sort(key=_result_sort_key, reverse=True)
             results.extend(name_results)
@@ -6728,7 +6889,6 @@ class JapaneseOCRDictionaryPipeline:
         llm_text = re.sub(r"\s+", " ", " ".join(prepped_lines)).strip()
 
         # 2. Check Gemini REST API if key(s) are configured in `gemini_credentials.json` or `GEMINI_API_KEY`
-        cfg = _load_anki_config()
         gemini_api_keys = _load_gemini_api_keys()
         if use_gemini and gemini_api_keys:
             gemini_model = str(cfg.get("gemini_model", "gemini-3.5-flash-lite") or "gemini-3.5-flash-lite").strip()
@@ -7422,6 +7582,7 @@ def recv_exact(
     return bytes(buf)
 
 
+@functools.lru_cache(maxsize=32)
 def load_cjk_ttf_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
     """Load a Japanese-capable TTF/TTC font across Windows, macOS, and Linux."""
     candidates = [
@@ -7747,6 +7908,29 @@ def render_dictionary_popup(
     return raw_bytes
 
 
+@functools.lru_cache(maxsize=16)
+def _load_ttf_font_cached(path: str, size: int) -> Optional[ImageFont.ImageFont]:
+    if not os.path.isfile(path):
+        return None
+    try:
+        return ImageFont.truetype(path, size=size)
+    except Exception:
+        return None
+
+
+@functools.lru_cache(maxsize=8)
+def _load_rad_fallback_font(size: int) -> Optional[ImageFont.ImageFont]:
+    for path in (
+        r"C:\Windows\Fonts\meiryo.ttc",
+        r"C:\Windows\Fonts\YuGothM.ttc",
+        r"C:\Windows\Fonts\YuGothR.ttc",
+    ):
+        font = _load_ttf_font_cached(path, size)
+        if font is not None:
+            return font
+    return None
+
+
 def render_kanji_popup(
     kanji_char: str,
     target_screen_id: int,
@@ -7773,19 +7957,6 @@ def render_kanji_popup(
     font_hdr = load_cjk_ttf_font(13)
     font_body = load_cjk_ttf_font(12)
     font_small = load_cjk_ttf_font(11)
-
-    def _load_rad_fallback_font(size: int) -> Optional[ImageFont.ImageFont]:
-        for path in (
-            r"C:\Windows\Fonts\meiryo.ttc",
-            r"C:\Windows\Fonts\YuGothM.ttc",
-            r"C:\Windows\Fonts\YuGothR.ttc",
-        ):
-            if os.path.isfile(path):
-                try:
-                    return ImageFont.truetype(path, size=size)
-                except Exception:
-                    pass
-        return None
 
     def _draw_text_with_rad_fallback(
         pos: Tuple[int, int],
@@ -7825,6 +7996,7 @@ def render_kanji_popup(
     rad_char = info.get("rad_char", "")
     components = info.get("components") or []
     phonetic = info.get("phonetic")
+    phonetic_note = info.get("phonetic_note", "")
     rad_base = info.get("rad_base", "")
     rad_reading = info.get("rad_reading", "")
     rad_meaning = info.get("rad_meaning", "")
@@ -7889,13 +8061,8 @@ def render_kanji_popup(
                 )
             pen_x += adv
 
-    # --- Stroke order font (load once, used after body paste) ---
-    stroke_font = None
-    if os.path.isfile(KANJI_STROKE_FONT_PATH):
-        try:
-            stroke_font = ImageFont.truetype(KANJI_STROKE_FONT_PATH, size=106)
-        except Exception:
-            stroke_font = None
+    # --- Stroke order font (cached, used after body paste) ---
+    stroke_font = _load_ttf_font_cached(KANJI_STROKE_FONT_PATH, 106)
     if stroke_font is None:
         stroke_font = load_cjk_ttf_font(84)
 
@@ -8015,14 +8182,13 @@ def render_kanji_popup(
                 _record_text_hotspots(ln, 12, y_m, font_body, 15, rad_font=rad_font_small)
                 y_m += 15
         if phonetic and y_m + 16 <= max_body_y:
-            p_char, p_on = phonetic
             lbl_sc = "Sound Clue: "
             draw.text((10, y_m), lbl_sc, fill=(125, 230, 165), font=font_small)
             try:
                 lbl_w = int(round(font_small.getlength(lbl_sc)))
             except Exception:
                 lbl_w = len(lbl_sc) * 7
-            sc_val = f"{p_char} ({p_on})"
+            sc_val = format_phonetic_clue(phonetic, phonetic_note)
             _draw_text_with_rad_fallback((10 + lbl_w, y_m - 1), sc_val, (255, 230, 115), font_body, rad_font_small)
             _record_text_hotspots(sc_val, 10 + lbl_w, y_m - 1, font_body, 15, rad_font=rad_font_small)
             y_m += 16
@@ -8418,16 +8584,39 @@ _title_cache_lock = threading.Lock()
 _title_cache_mem: Dict[str, str] = {}
 
 
+_anki_config_cache_lock = threading.Lock()
+_anki_config_cache: Tuple[Optional[int], dict] = (-1, {})
+_gemini_keys_cache_lock = threading.Lock()
+_gemini_keys_cache: Tuple[Any, Tuple[str, ...]] = (None, ())
+
+
+def _file_mtime_ns(path: str) -> Optional[int]:
+    try:
+        return os.stat(path).st_mtime_ns
+    except OSError:
+        return None
+
+
 def _load_anki_config() -> dict:
-    if os.path.exists(ANKI_CONFIG_PATH):
+    mtime = _file_mtime_ns(ANKI_CONFIG_PATH)
+    with _anki_config_cache_lock:
+        cached_mtime, cached_data = _anki_config_cache
+        if cached_mtime == mtime:
+            return dict(cached_data)
+
+    data_out: dict = {}
+    if mtime is not None:
         try:
             with open(ANKI_CONFIG_PATH, "r", encoding="utf-8") as f:
                 data = json.load(f)
                 if isinstance(data, dict):
-                    return data
+                    data_out = data
         except Exception as exc:
             logger.warning("Failed to parse %s: %s", ANKI_CONFIG_PATH, exc)
-    return {}
+
+    with _anki_config_cache_lock:
+        globals()["_anki_config_cache"] = (mtime, data_out)
+    return dict(data_out)
 
 
 def _load_anki_credentials() -> Tuple[str, str]:
@@ -8441,8 +8630,8 @@ def _load_anki_credentials() -> Tuple[str, str]:
             with open(ANKI_CREDENTIALS_PATH, "r", encoding="utf-8") as f:
                 c_data = json.load(f)
                 if isinstance(c_data, dict):
-                    u = u or str(c_data.get("ankiweb_username", "") or "").strip()
-                    p = p or str(c_data.get("ankiweb_password", "") or "").strip()
+                    u = u or str(c_data.get("ankiweb_username") or c_data.get("username") or "").strip()
+                    p = p or str(c_data.get("ankiweb_password") or c_data.get("password") or "").strip()
         except Exception as exc:
             logger.warning("Failed to load %s: %s", ANKI_CREDENTIALS_PATH, exc)
     # Fallback to anki_config.json for backwards compatibility
@@ -8455,6 +8644,16 @@ def _load_anki_credentials() -> Tuple[str, str]:
 
 def _load_gemini_api_keys() -> List[str]:
     """Retrieve ordered primary and fallback Gemini API keys from env or gitignored credentials files."""
+    env_pair = (
+        os.environ.get("GEMINI_API_KEY", "").strip(),
+        os.environ.get("GEMINI_FALLBACK_API_KEY", "").strip(),
+    )
+    paths = (GEMINI_CREDENTIALS_PATH, ANKI_CREDENTIALS_PATH, ANKI_CONFIG_PATH)
+    cache_key = (env_pair, tuple((p, _file_mtime_ns(p)) for p in paths))
+    with _gemini_keys_cache_lock:
+        if _gemini_keys_cache[0] == cache_key:
+            return list(_gemini_keys_cache[1])
+
     keys: List[str] = []
 
     def _add(val: object) -> None:
@@ -8462,9 +8661,9 @@ def _load_gemini_api_keys() -> List[str]:
         if s and s not in keys:
             keys.append(s)
 
-    _add(os.environ.get("GEMINI_API_KEY", ""))
-    _add(os.environ.get("GEMINI_FALLBACK_API_KEY", ""))
-    for path in (GEMINI_CREDENTIALS_PATH, ANKI_CREDENTIALS_PATH, ANKI_CONFIG_PATH):
+    _add(env_pair[0])
+    _add(env_pair[1])
+    for path in paths:
         if os.path.exists(path):
             try:
                 with open(path, "r", encoding="utf-8") as f:
@@ -8478,6 +8677,9 @@ def _load_gemini_api_keys() -> List[str]:
                             _add(item)
             except Exception as exc:
                 logger.warning("Failed to load Gemini API key from %s: %s", path, exc)
+
+    with _gemini_keys_cache_lock:
+        globals()["_gemini_keys_cache"] = (cache_key, tuple(keys))
     return keys
 
 
@@ -8565,8 +8767,7 @@ def resolve_3ds_game_name(title_id: Union[int, str]) -> str:
                             if name:
                                 with _title_cache_lock:
                                     _title_cache_mem[tid_hex] = name
-                                    os.makedirs(ANKI_SYNC_DIR, exist_ok=True)
-                                    psk_store.apply_restricted_permissions(ANKI_SYNC_DIR, is_dir=True)
+                                    _ensure_hardened_dir(ANKI_SYNC_DIR)
                                     with open(TITLE_CACHE_PATH, "w", encoding="utf-8") as f:
                                         json.dump(_title_cache_mem, f, ensure_ascii=False, indent=2)
                                 return name
@@ -9069,8 +9270,7 @@ class AnkiExporter:
             except ImportError:
                 return "Anki Error: pip install anki required", None
 
-            os.makedirs(sync_dir, exist_ok=True)
-            psk_store.apply_restricted_permissions(sync_dir, is_dir=True)
+            _ensure_hardened_dir(sync_dir)
             col_path = os.path.join(sync_dir, "collection.anki2")
             is_fresh_mirror = not os.path.exists(col_path)
             auth_key = self._auth_cache_key(username, password)
@@ -9269,8 +9469,7 @@ class AnkiExporter:
                 from anki.collection import Collection
                 from anki.sync import SyncAuth, SyncOutput
 
-                os.makedirs(sync_dir, exist_ok=True)
-                psk_store.apply_restricted_permissions(sync_dir, is_dir=True)
+                _ensure_hardened_dir(sync_dir)
                 col_path = os.path.join(sync_dir, "collection.anki2")
                 col = Collection(col_path)
 

@@ -1300,7 +1300,7 @@ def build_kanjidic(out_path: str):
     t0 = time.time()
     sys.path.insert(0, ROOT_DIR)
     from jamdict import Jamdict
-    from ocr_server import WordMetaManager
+    from ocr_server import WordMetaManager, format_phonetic_clue
 
     jam = Jamdict(JAMDICT_DB_PATH)
     wmm = WordMetaManager()
@@ -1355,7 +1355,7 @@ def build_kanjidic(out_path: str):
         comp_b = "\x1f".join(comp_items).encode("utf-8")[:512]
 
         phon = info.get("phonetic")
-        phon_b = (f"{phon[0]} ({phon[1]})" if phon else "").encode("utf-8")[:127]
+        phon_b = format_phonetic_clue(phon, info.get("phonetic_note", "")).encode("utf-8")[:127]
 
         stroke_z = _rasterize_stroke_120_zlib(ch, stroke_font)
 

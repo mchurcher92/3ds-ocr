@@ -26,7 +26,6 @@ import io
 import json
 import lzma
 import os
-import re
 import sys
 import tarfile
 import threading

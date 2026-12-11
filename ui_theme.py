@@ -524,10 +524,6 @@ class ThemedButton(tk.Frame):
     def _on_leave(self, _e: tk.Event) -> None:
         self._apply_palette(hovering=False)
 
-    def set_variant(self, variant: str) -> None:
-        self._variant = variant
-        self._apply_palette(hovering=False)
-
     def configure(self, cnf=None, **kwargs):
         if cnf:
             kwargs.update(cnf)
@@ -718,9 +714,3 @@ class ModernTabBar(tk.Frame):
         cur["indicator"].configure(bg=ACCENT)  # type: ignore[attr-defined]
         cur["frame"].pack(in_=self.content_parent, fill="both", expand=True)  # type: ignore[attr-defined]
         self._active_key = key
-
-    def tab_keys(self) -> list[str]:
-        return list(self._order)
-
-    def active_key(self) -> Optional[str]:
-        return self._active_key

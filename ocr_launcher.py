@@ -10,7 +10,6 @@ import json
 import os
 import queue
 import re
-import secrets
 import shutil
 import socket
 import subprocess
@@ -82,7 +81,6 @@ else:
 
 DICTIONARIES_DIR = os.path.join(APP_DIR, "dictionaries")
 OCR_SERVER_SCRIPT = os.path.join(APP_DIR, "ocr_server.py")
-OCR_PSK_PATH = os.path.join(APP_DIR, "ocr_psk.txt")
 DUMPS_DIR = os.path.join(APP_DIR, "dumps")
 DEFAULT_PORT = 8888
 MAX_LOG_LINES = 5000
@@ -133,31 +131,6 @@ def get_public_wan_ip() -> str:
         except Exception:
             continue
     return ""
-
-
-def load_ocr_psk() -> str:
-    """Load or generate the 256-bit OCR PSK."""
-    if os.path.isfile(OCR_PSK_PATH):
-        try:
-            with open(OCR_PSK_PATH, "r", encoding="utf-8") as f:
-                key = f.read().strip()
-                if key:
-                    return key
-        except Exception:
-            pass
-    new_psk = secrets.token_urlsafe(32)
-    try:
-        with open(OCR_PSK_PATH, "w", encoding="utf-8") as f:
-            f.write(new_psk + "\n")
-    except Exception:
-        pass
-    return new_psk
-
-
-def save_ocr_psk(psk: str) -> None:
-    """Save PSK to disk."""
-    with open(OCR_PSK_PATH, "w", encoding="utf-8") as f:
-        f.write(psk + "\n")
 
 
 class ScreenPreviewWidget(ttk.Frame):

@@ -134,7 +134,10 @@ def _load_anki_credentials() -> Tuple[str, str]:
         try:
             with open(ANKI_CREDENTIALS_PATH, "r", encoding="utf-8") as f:
                 data = json.load(f)
-                return data.get("username", "").strip(), data.get("password", "").strip()
+                if isinstance(data, dict):
+                    uname = str(data.get("ankiweb_username") or data.get("username") or "").strip()
+                    pwd = str(data.get("ankiweb_password") or data.get("password") or "").strip()
+                    return uname, pwd
         except Exception:
             pass
     return "", ""
@@ -144,7 +147,7 @@ def save_anki_credentials(username: str, password: str) -> None:
     tmp_path = f"{ANKI_CREDENTIALS_PATH}.{os.getpid()}.tmp"
     try:
         with open(tmp_path, "w", encoding="utf-8") as f:
-            json.dump({"username": username, "password": password}, f, indent=2)
+            json.dump({"ankiweb_username": username, "ankiweb_password": password}, f, indent=2)
             f.flush()
             os.fsync(f.fileno())
         psk_store.apply_restricted_permissions(tmp_path)
