@@ -86,8 +86,9 @@ namespace CTRPluginFramework
     static u32  s_socBufferAddr = 0;
     static u32  s_socBufferSize = 0;
     static bool s_socBufferIsHeap = false;
-    static const u32 SOC_BUFFER_SIZE_LARGE = 0x80000; // 512 KB
-    static const u32 SOC_BUFFER_SIZE = 0x48000;       // 288 KB (minimum required by 3DS soc:u service)
+    static const u32 SOC_BUFFER_SIZE_XL    = 0x100000; // 1 MB
+    static const u32 SOC_BUFFER_SIZE_LARGE = 0x80000;  // 512 KB
+    static const u32 SOC_BUFFER_SIZE       = 0x48000;  // 288 KB (minimum required by 3DS soc:u service)
 
     extern "C" {
         extern Handle SOCU_handle;
@@ -1727,7 +1728,10 @@ namespace CTRPluginFramework
                 }
             };
 
-            // Strategies 1-3: Outside plugin heap first (try 512 KB, fall back to 288 KB)
+            // Strategies 1-3: Outside plugin heap first (try 1 MB, then 512 KB, then 288 KB)
+            trySocControlMem(0x07200000, MEMOP_REGION_APP, SOC_BUFFER_SIZE_XL);
+            trySocControlMem(0x074C0000, MEMOP_REGION_SYSTEM, SOC_BUFFER_SIZE_XL);
+            trySocControlMem(0x074C0000, MEMOP_REGION_APP, SOC_BUFFER_SIZE_XL);
             trySocControlMem(0x07200000, MEMOP_REGION_APP, SOC_BUFFER_SIZE_LARGE);
             trySocControlMem(0x074C0000, MEMOP_REGION_SYSTEM, SOC_BUFFER_SIZE_LARGE);
             trySocControlMem(0x074C0000, MEMOP_REGION_APP, SOC_BUFFER_SIZE_LARGE);

@@ -18,6 +18,7 @@
 #include <map>
 #include <memory>
 #include <netdb.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <string>
 #include <sys/socket.h>
@@ -294,44 +295,68 @@ namespace
     static int TcpConnectTimeout(const std::string &host, uint16_t port, int timeoutMs,
                                  bool allowBCancel, std::string &err,
                                  std::atomic<bool> *cancelFlag = nullptr,
-                                 LightLock *socLock = nullptr)
+                                 LightLock *socLock = nullptr,
+                                 const struct sockaddr_in *cachedAddr = nullptr,
+                                 struct sockaddr_in *outResolvedAddr = nullptr)
     {
         auto isCancelled = [&]() -> bool {
             return OCR_ShouldAbortUpdater() ||
                    (cancelFlag && cancelFlag->load(std::memory_order_acquire));
         };
 
-        struct addrinfo hints;
-        std::memset(&hints, 0, sizeof(hints));
-        hints.ai_family = AF_INET;
-        hints.ai_socktype = SOCK_STREAM;
+        int sock = -1;
+        int rc = -1;
+        int savedErr = 0;
 
-        char portBuf[16];
-        std::snprintf(portBuf, sizeof(portBuf), "%u", (unsigned)port);
-        struct addrinfo *res = nullptr;
-        if (socLock) LightLock_Lock(socLock);
-        int gai = getaddrinfo(host.c_str(), portBuf, &hints, &res);
-        if (gai != 0 || !res) {
-            if (res) freeaddrinfo(res);
-            if (socLock) LightLock_Unlock(socLock);
-            err = "DNS lookup failed for " + host;
-            return -1;
-        }
+        if (cachedAddr != nullptr) {
+            if (socLock) LightLock_Lock(socLock);
+            sock = socket(AF_INET, SOCK_STREAM, 0);
+            if (sock < 0) {
+                if (socLock) LightLock_Unlock(socLock);
+                err = "Socket creation failed";
+                return -1;
+            }
+            int flags = fcntl(sock, F_GETFL, 0);
+            if (flags >= 0) fcntl(sock, F_SETFL, flags | O_NONBLOCK);
+            rc = connect(sock, (const struct sockaddr *)cachedAddr, sizeof(*cachedAddr));
+            savedErr = errno;
+        } else {
+            struct addrinfo hints;
+            std::memset(&hints, 0, sizeof(hints));
+            hints.ai_family = AF_INET;
+            hints.ai_socktype = SOCK_STREAM;
 
-        int sock = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
-        if (sock < 0) {
+            char portBuf[16];
+            std::snprintf(portBuf, sizeof(portBuf), "%u", (unsigned)port);
+            struct addrinfo *res = nullptr;
+            if (socLock) LightLock_Lock(socLock);
+            int gai = getaddrinfo(host.c_str(), portBuf, &hints, &res);
+            if (gai != 0 || !res) {
+                if (res) freeaddrinfo(res);
+                if (socLock) LightLock_Unlock(socLock);
+                err = "DNS lookup failed for " + host;
+                return -1;
+            }
+
+            if (outResolvedAddr && res->ai_family == AF_INET && res->ai_addrlen >= sizeof(struct sockaddr_in)) {
+                std::memcpy(outResolvedAddr, res->ai_addr, sizeof(struct sockaddr_in));
+            }
+
+            sock = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+            if (sock < 0) {
+                freeaddrinfo(res);
+                if (socLock) LightLock_Unlock(socLock);
+                err = "Socket creation failed";
+                return -1;
+            }
+
+            int flags = fcntl(sock, F_GETFL, 0);
+            if (flags >= 0) fcntl(sock, F_SETFL, flags | O_NONBLOCK);
+
+            rc = connect(sock, res->ai_addr, res->ai_addrlen);
+            savedErr = errno;
             freeaddrinfo(res);
-            if (socLock) LightLock_Unlock(socLock);
-            err = "Socket creation failed";
-            return -1;
         }
-
-        int flags = fcntl(sock, F_GETFL, 0);
-        if (flags >= 0) fcntl(sock, F_SETFL, flags | O_NONBLOCK);
-
-        int rc = connect(sock, res->ai_addr, res->ai_addrlen);
-        int savedErr = errno;
-        freeaddrinfo(res);
 
         if (rc < 0 && savedErr != EINPROGRESS && savedErr != EWOULDBLOCK && savedErr != EAGAIN) {
             close(sock);
@@ -413,9 +438,12 @@ namespace
             if (socLock) LightLock_Unlock(socLock);
         }
 
-        int rcvBuf = 65536;
+        int rcvBuf = 131072;
         if (socLock) LightLock_Lock(socLock);
-        setsockopt(sock, SOL_SOCKET, SO_RCVBUF, &rcvBuf, sizeof(rcvBuf));
+        if (setsockopt(sock, SOL_SOCKET, SO_RCVBUF, &rcvBuf, sizeof(rcvBuf)) != 0) {
+            rcvBuf = 65536;
+            setsockopt(sock, SOL_SOCKET, SO_RCVBUF, &rcvBuf, sizeof(rcvBuf));
+        }
         if (socLock) LightLock_Unlock(socLock);
         return sock;
     }
@@ -645,9 +673,12 @@ namespace
         mbedtls_ctr_drbg_context ctrDrbg;
         mbedtls_entropy_context entropy;
         mbedtls_x509_crt caChain;
+        struct sockaddr_in resolvedAddr;
+        bool hasResolvedAddr;
         bool initialized;
 
-        TlsClient() : initialized(false) {
+        TlsClient() : hasResolvedAddr(false), initialized(false) {
+            std::memset(&resolvedAddr, 0, sizeof(resolvedAddr));
             bio.sock = -1;
             bio.allowBCancel = false;
             bio.cancelledByUser = false;
@@ -680,17 +711,36 @@ namespace
             }
             bio.rxPos = 0;
             bio.rxLen = 0;
+            hasResolvedAddr = false;
+            std::memset(&resolvedAddr, 0, sizeof(resolvedAddr));
+        }
+
+        bool HasResolvedAddr() const { return hasResolvedAddr; }
+        const struct sockaddr_in &ResolvedAddr() const { return resolvedAddr; }
+
+        bool ExportSession(mbedtls_ssl_session &outSession) const {
+            return initialized && mbedtls_ssl_get_session(&ssl, &outSession) == 0;
         }
 
         bool Connect(const std::string &host, uint16_t port, bool allowBCancel, std::string &err,
-                     std::atomic<bool> *cancelFlag = nullptr, LightLock *socLock = nullptr) {
+                     std::atomic<bool> *cancelFlag = nullptr, LightLock *socLock = nullptr,
+                     const struct sockaddr_in *cachedAddr = nullptr,
+                     const mbedtls_ssl_session *resumeSession = nullptr) {
             Close();
             bio.allowBCancel = allowBCancel;
             bio.cancelledByUser = false;
             bio.cancelFlag = cancelFlag;
             bio.socLock = socLock;
-            int sock = TcpConnectTimeout(host, port, 10000, allowBCancel, err, cancelFlag, socLock);
+            std::memset(&resolvedAddr, 0, sizeof(resolvedAddr));
+            int sock = TcpConnectTimeout(host, port, 10000, allowBCancel, err,
+                                         cancelFlag, socLock, cachedAddr, &resolvedAddr);
             if (sock < 0) return false;
+            if (cachedAddr != nullptr) {
+                resolvedAddr = *cachedAddr;
+                hasResolvedAddr = true;
+            } else if (resolvedAddr.sin_family == AF_INET) {
+                hasResolvedAddr = true;
+            }
             bio.sock = sock;
 
             mbedtls_ssl_init(&ssl);
@@ -768,6 +818,9 @@ namespace
                 return false;
             }
             mbedtls_ssl_set_hostname(&ssl, host.c_str());
+            if (resumeSession != nullptr) {
+                (void)mbedtls_ssl_set_session(&ssl, resumeSession);
+            }
             mbedtls_ssl_set_bio(&ssl, &bio, BioSend, BioRecv, nullptr);
 
             int hs = 0;
@@ -1359,17 +1412,28 @@ namespace
         uint64_t nextToAssign;
         uint64_t nextToWrite;
         std::string workerErr;
+        struct sockaddr_in cachedAddr;
+        bool hasCachedAddr;
+        mbedtls_ssl_session savedSession;
+        bool hasSavedSession;
         MtChunkSlot slots[kMtMaxSlots];
 
         MtDownloadState(uint64_t expSize, uint64_t cSize, size_t nSlots, uint64_t chunks)
             : expectedSize(expSize), chunkSize(cSize), numSlots(nSlots),
-              totalChunks(chunks), nextToAssign(0), nextToWrite(0) {
+              totalChunks(chunks), nextToAssign(0), nextToWrite(0),
+              hasCachedAddr(false), hasSavedSession(false) {
+            std::memset(&cachedAddr, 0, sizeof(cachedAddr));
+            mbedtls_ssl_session_init(&savedSession);
             LightLock_Init(&socLock);
             LightLock_Init(&queueLock);
             LightLock_Init(&errLock);
             for (size_t i = 0; i < numSlots; ++i) {
                 slots[i].buf.resize((size_t)chunkSize);
             }
+        }
+
+        ~MtDownloadState() {
+            mbedtls_ssl_session_free(&savedSession);
         }
     };
 
@@ -1448,7 +1512,9 @@ namespace
                     if (!tls || needReconnect) {
                         tls.reset(new TlsClient());
                         if (!tls->Connect(st->finalPu.host, st->finalPu.port, false, werr,
-                                          &st->cancelFlag, &st->socLock)) {
+                                          &st->cancelFlag, &st->socLock,
+                                          st->hasCachedAddr ? &st->cachedAddr : nullptr,
+                                          st->hasSavedSession ? &st->savedSession : nullptr)) {
                             tls.reset();
                             if (attempt == 0 && !st->cancelFlag.load(std::memory_order_acquire)) {
                                 continue;
@@ -1699,6 +1765,11 @@ namespace
         }
 
         std::string cipher = tls0->ShortCipherName();
+        if (tls0->HasResolvedAddr()) {
+            st->cachedAddr = tls0->ResolvedAddr();
+            st->hasCachedAddr = true;
+        }
+        st->hasSavedSession = tls0->ExportSession(st->savedSession);
 
         int targetWorkers = std::min<int>(maxWorkers, (int)totalChunks);
         MtWorkerArg args[kMtMaxWorkers];
@@ -1761,6 +1832,16 @@ namespace
         u64 lastCancelTick = 0;
         bool ok = true;
 
+        static const int kSpeedSamples = 6;
+        u64 sampleTicks[kSpeedSamples];
+        uint64_t sampleBytes[kSpeedSamples];
+        for (int s = 0; s < kSpeedSamples; ++s) {
+            sampleTicks[s] = startTick;
+            sampleBytes[s] = 0;
+        }
+        int sampleCount = 1;
+        int sampleHead = 0;
+
         while (st->nextToWrite < st->totalChunks) {
             u64 now = osGetTime();
             if (now - lastCancelTick >= 150) {
@@ -1804,11 +1885,18 @@ namespace
             if (now - lastDrawTick >= 400) {
                 lastDrawTick = now;
                 uint64_t totalGot = std::min(st->totalDownloaded.load(std::memory_order_relaxed), expectedSize);
+                int oldIdx = (sampleCount < kSpeedSamples) ? 0 : sampleHead;
+                u64 dt = (now > sampleTicks[oldIdx]) ? (now - sampleTicks[oldIdx]) : 1;
+                uint64_t db = (totalGot >= sampleBytes[oldIdx]) ? (totalGot - sampleBytes[oldIdx]) : 0;
+                sampleTicks[sampleHead] = now;
+                sampleBytes[sampleHead] = totalGot;
+                sampleHead = (sampleHead + 1) % kSpeedSamples;
+                if (sampleCount < kSpeedSamples) sampleCount++;
+
                 int pct = (int)((totalGot * 100ULL) / expectedSize);
                 std::string prog = FormatBytes(totalGot) + " / " + FormatBytes(expectedSize);
-                u64 elapsedMs = (now > startTick) ? (now - startTick) : 1;
-                if (elapsedMs >= 500 && totalGot > 0) {
-                    prog += " (" + FormatBytes((totalGot * 1000ULL) / elapsedMs) + "/s";
+                if (dt >= 400 && totalGot > 0) {
+                    prog += " (" + FormatBytes((db * 1000ULL) / dt) + "/s";
                     if (!cipher.empty()) {
                         prog += ", " + std::to_string(activeWorkers) + "x MT " + cipher;
                     }
