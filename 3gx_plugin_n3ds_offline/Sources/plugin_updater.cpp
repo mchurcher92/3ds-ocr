@@ -8,6 +8,7 @@
 #include <CTRPluginFramework.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cerrno>
 #include <cstdio>
@@ -291,8 +292,15 @@ namespace
     }
 
     static int TcpConnectTimeout(const std::string &host, uint16_t port, int timeoutMs,
-                                 bool allowBCancel, std::string &err)
+                                 bool allowBCancel, std::string &err,
+                                 std::atomic<bool> *cancelFlag = nullptr,
+                                 LightLock *socLock = nullptr)
     {
+        auto isCancelled = [&]() -> bool {
+            return OCR_ShouldAbortUpdater() ||
+                   (cancelFlag && cancelFlag->load(std::memory_order_acquire));
+        };
+
         struct addrinfo hints;
         std::memset(&hints, 0, sizeof(hints));
         hints.ai_family = AF_INET;
@@ -301,17 +309,20 @@ namespace
         char portBuf[16];
         std::snprintf(portBuf, sizeof(portBuf), "%u", (unsigned)port);
         struct addrinfo *res = nullptr;
+        if (socLock) LightLock_Lock(socLock);
         int gai = getaddrinfo(host.c_str(), portBuf, &hints, &res);
         if (gai != 0 || !res) {
-            err = "DNS lookup failed for " + host;
             if (res) freeaddrinfo(res);
+            if (socLock) LightLock_Unlock(socLock);
+            err = "DNS lookup failed for " + host;
             return -1;
         }
 
         int sock = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
         if (sock < 0) {
-            err = "Socket creation failed";
             freeaddrinfo(res);
+            if (socLock) LightLock_Unlock(socLock);
+            err = "Socket creation failed";
             return -1;
         }
 
@@ -319,35 +330,93 @@ namespace
         if (flags >= 0) fcntl(sock, F_SETFL, flags | O_NONBLOCK);
 
         int rc = connect(sock, res->ai_addr, res->ai_addrlen);
+        int savedErr = errno;
         freeaddrinfo(res);
 
-        if (rc < 0 && errno != EINPROGRESS && errno != EWOULDBLOCK && errno != EAGAIN) {
-            err = "TCP connect failed to " + host;
+        if (rc < 0 && savedErr != EINPROGRESS && savedErr != EWOULDBLOCK && savedErr != EAGAIN) {
             close(sock);
+            if (socLock) LightLock_Unlock(socLock);
+            err = "TCP connect failed to " + host;
             return -1;
         }
+        if (socLock) LightLock_Unlock(socLock);
 
         if (rc < 0) {
-            short revents = 0;
-            int sel = PollSliced(sock, POLLOUT, timeoutMs, revents, allowBCancel);
-            if (sel <= 0 || (revents & (POLLERR | POLLHUP | POLLNVAL))) {
-                err = (sel == -3) ? "Cancelled by user" : ("TCP connect timed out: " + host);
-                close(sock);
-                return -1;
-            }
-            int soErr = 0;
-            socklen_t soLen = sizeof(soErr);
-            if (getsockopt(sock, SOL_SOCKET, SO_ERROR, &soErr, &soLen) == 0) {
-                // On Nintendo 3DS soc:u, SO_ERROR retains raw -26 (SOC EINPROGRESS) upon connect completion
-                if (soErr != 0 && soErr != -26 && soErr != EINPROGRESS) {
-                    err = "TCP connect error (" + std::to_string(soErr) + ") to " + host;
+            if (socLock) {
+                u64 startMs = osGetTime();
+                bool connected = false;
+                while ((int)(osGetTime() - startMs) < timeoutMs) {
+                    if (isCancelled()) {
+                        LightLock_Lock(socLock);
+                        close(sock);
+                        LightLock_Unlock(socLock);
+                        err = "Cancelled by user";
+                        return -1;
+                    }
+                    LightLock_Lock(socLock);
+                    struct pollfd pfd;
+                    pfd.fd = sock;
+                    pfd.events = POLLOUT;
+                    pfd.revents = 0;
+                    int r = poll(&pfd, 1, 0);
+                    int pollErr = errno;
+                    if (r > 0) {
+                        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                            close(sock);
+                            LightLock_Unlock(socLock);
+                            err = "TCP connect failed: " + host;
+                            return -1;
+                        }
+                        LightLock_Unlock(socLock);
+                        connected = true;
+                        break;
+                    }
+                    if (r < 0 && pollErr != EINTR) {
+                        close(sock);
+                        LightLock_Unlock(socLock);
+                        err = "TCP connect failed: " + host;
+                        return -1;
+                    }
+                    LightLock_Unlock(socLock);
+                    svcSleepThread(5000000ULL);
+                }
+                if (!connected) {
+                    LightLock_Lock(socLock);
+                    close(sock);
+                    LightLock_Unlock(socLock);
+                    err = "TCP connect timed out: " + host;
+                    return -1;
+                }
+            } else {
+                short revents = 0;
+                int sel = PollSliced(sock, POLLOUT, timeoutMs, revents, allowBCancel);
+                if (sel <= 0 || (revents & (POLLERR | POLLHUP | POLLNVAL))) {
+                    err = (sel == -3) ? "Cancelled by user" : ("TCP connect timed out: " + host);
                     close(sock);
                     return -1;
                 }
             }
+
+            int soErr = 0;
+            socklen_t soLen = sizeof(soErr);
+            if (socLock) LightLock_Lock(socLock);
+            int gs = getsockopt(sock, SOL_SOCKET, SO_ERROR, &soErr, &soLen);
+            if (gs == 0) {
+                // On Nintendo 3DS soc:u, SO_ERROR retains raw -26 (SOC EINPROGRESS) upon connect completion
+                if (soErr != 0 && soErr != -26 && soErr != EINPROGRESS) {
+                    close(sock);
+                    if (socLock) LightLock_Unlock(socLock);
+                    err = "TCP connect error (" + std::to_string(soErr) + ") to " + host;
+                    return -1;
+                }
+            }
+            if (socLock) LightLock_Unlock(socLock);
         }
+
         int rcvBuf = 65536;
+        if (socLock) LightLock_Lock(socLock);
         setsockopt(sock, SOL_SOCKET, SO_RCVBUF, &rcvBuf, sizeof(rcvBuf));
+        if (socLock) LightLock_Unlock(socLock);
         return sock;
     }
 
@@ -356,15 +425,51 @@ namespace
         bool allowBCancel;
         bool cancelledByUser;
         bool nonBlockOnly;
+        std::atomic<bool> *cancelFlag;
+        LightLock *socLock;
         std::vector<uint8_t> rxBuf;
         size_t rxPos;
         size_t rxLen;
     };
 
+    static bool IsCancelled(const BioCtx *bc)
+    {
+        return OCR_ShouldAbortUpdater() ||
+               (bc->cancelFlag && bc->cancelFlag->load(std::memory_order_acquire));
+    }
+
     static int BioSend(void *ctx, const unsigned char *buf, size_t len)
     {
         BioCtx *bc = (BioCtx *)ctx;
         size_t chunk = std::min<size_t>(len, 4096);
+        if (bc->socLock) {
+            LightLock_Lock(bc->socLock);
+            int ret = send(bc->sock, (const char *)buf, chunk, 0);
+            int savedErr = errno;
+            LightLock_Unlock(bc->socLock);
+            if (ret >= 0) return ret;
+            if (savedErr != EAGAIN && savedErr != EWOULDBLOCK) {
+                return MBEDTLS_ERR_NET_SEND_FAILED;
+            }
+            u64 startMs = osGetTime();
+            while ((int)(osGetTime() - startMs) < kIoTimeoutMs) {
+                if (IsCancelled(bc)) {
+                    bc->cancelledByUser = true;
+                    return MBEDTLS_ERR_NET_SEND_FAILED;
+                }
+                svcSleepThread(2000000ULL);
+                LightLock_Lock(bc->socLock);
+                ret = send(bc->sock, (const char *)buf, chunk, 0);
+                savedErr = errno;
+                LightLock_Unlock(bc->socLock);
+                if (ret >= 0) return ret;
+                if (savedErr != EAGAIN && savedErr != EWOULDBLOCK) {
+                    return MBEDTLS_ERR_NET_SEND_FAILED;
+                }
+            }
+            return MBEDTLS_ERR_SSL_TIMEOUT;
+        }
+
         int ret = send(bc->sock, (const char *)buf, chunk, 0);
         if (ret >= 0) return ret;
         if (errno != EAGAIN && errno != EWOULDBLOCK) {
@@ -402,23 +507,59 @@ namespace
         if (bc->rxBuf.empty()) {
             bc->rxBuf.resize(32768);
         }
-        int ret = recv(bc->sock, (char *)bc->rxBuf.data(), bc->rxBuf.size(), 0);
-        if (ret < 0) {
-            if (errno != EAGAIN && errno != EWOULDBLOCK) {
-                return MBEDTLS_ERR_NET_RECV_FAILED;
+
+        int ret = -1;
+        if (bc->socLock) {
+            LightLock_Lock(bc->socLock);
+            ret = recv(bc->sock, (char *)bc->rxBuf.data(), bc->rxBuf.size(), 0);
+            int savedErr = errno;
+            LightLock_Unlock(bc->socLock);
+            if (ret < 0) {
+                if (savedErr != EAGAIN && savedErr != EWOULDBLOCK) {
+                    return MBEDTLS_ERR_NET_RECV_FAILED;
+                }
+                if (bc->nonBlockOnly) {
+                    return MBEDTLS_ERR_SSL_WANT_READ;
+                }
+                u64 startMs = osGetTime();
+                while ((int)(osGetTime() - startMs) < kIoTimeoutMs) {
+                    if (IsCancelled(bc)) {
+                        bc->cancelledByUser = true;
+                        return MBEDTLS_ERR_NET_RECV_FAILED;
+                    }
+                    svcSleepThread(2000000ULL);
+                    LightLock_Lock(bc->socLock);
+                    ret = recv(bc->sock, (char *)bc->rxBuf.data(), bc->rxBuf.size(), 0);
+                    savedErr = errno;
+                    LightLock_Unlock(bc->socLock);
+                    if (ret >= 0) break;
+                    if (savedErr != EAGAIN && savedErr != EWOULDBLOCK) {
+                        return MBEDTLS_ERR_NET_RECV_FAILED;
+                    }
+                }
+                if (ret < 0) {
+                    return MBEDTLS_ERR_SSL_TIMEOUT;
+                }
             }
-            if (bc->nonBlockOnly) {
-                return MBEDTLS_ERR_SSL_WANT_READ;
-            }
-            short revents = 0;
-            int sel = PollSliced(bc->sock, POLLIN, kIoTimeoutMs, revents, bc->allowBCancel);
-            if (sel == -3) { bc->cancelledByUser = true; return MBEDTLS_ERR_NET_RECV_FAILED; }
-            if (sel == 0) return MBEDTLS_ERR_SSL_TIMEOUT;
-            if (sel < 0) return MBEDTLS_ERR_NET_RECV_FAILED;
+        } else {
             ret = recv(bc->sock, (char *)bc->rxBuf.data(), bc->rxBuf.size(), 0);
             if (ret < 0) {
-                if (errno == EAGAIN || errno == EWOULDBLOCK) return MBEDTLS_ERR_SSL_WANT_READ;
-                return MBEDTLS_ERR_NET_RECV_FAILED;
+                if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                    return MBEDTLS_ERR_NET_RECV_FAILED;
+                }
+                if (bc->nonBlockOnly) {
+                    return MBEDTLS_ERR_SSL_WANT_READ;
+                }
+                short revents = 0;
+                int sel = PollSliced(bc->sock, POLLIN, kIoTimeoutMs, revents, bc->allowBCancel);
+                if (sel == -3) { bc->cancelledByUser = true; return MBEDTLS_ERR_NET_RECV_FAILED; }
+                if (sel == 0) return MBEDTLS_ERR_SSL_TIMEOUT;
+                if (sel < 0) return MBEDTLS_ERR_NET_RECV_FAILED;
+                ret = recv(bc->sock, (char *)bc->rxBuf.data(), bc->rxBuf.size(), 0);
+                if (ret < 0) {
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) return MBEDTLS_ERR_SSL_WANT_READ;
+                    return MBEDTLS_ERR_NET_RECV_FAILED;
+                }
             }
         }
         if (ret == 0) return 0;
@@ -436,9 +577,21 @@ namespace
         return (int)take;
     }
 
+    static LightLock s_entropyLock;
+    static bool s_entropyLockInited = false;
+
+    static void EnsureUpdaterLocks()
+    {
+        if (!s_entropyLockInited) {
+            LightLock_Init(&s_entropyLock);
+            s_entropyLockInited = true;
+        }
+    }
+
     static int Entropy3ds(void *data, unsigned char *output, size_t len, size_t *olen)
     {
         (void)data;
+        EnsureUpdaterLocks();
         static uint32_t ctr = 1;
         struct {
             uint8_t   hw_rng[32];
@@ -452,6 +605,7 @@ namespace
 
         std::memset(&raw, 0, sizeof(raw));
         bool got_hw_rng = false;
+        LightLock_Lock(&s_entropyLock);
         if (R_SUCCEEDED(psInit())) {
             if (R_SUCCEEDED(PS_GenerateRandomBytes(raw.hw_rng, sizeof(raw.hw_rng)))) {
                 got_hw_rng = true;
@@ -464,6 +618,8 @@ namespace
             }
             sslcExit();
         }
+        raw.ctr = ++ctr;
+        LightLock_Unlock(&s_entropyLock);
         if (!got_hw_rng) {
             return MBEDTLS_ERR_ENTROPY_SOURCE_FAILED;
         }
@@ -471,7 +627,6 @@ namespace
         raw.t1 = svcGetSystemTick();
         raw.t2 = osGetTime();
         raw.ip = (uint32_t)gethostid();
-        raw.ctr = ++ctr;
         raw.stack_addr = (uintptr_t)&raw;
 
         mbedtls_sha256((const unsigned char *)&raw, sizeof(raw), seed, 0);
@@ -497,6 +652,8 @@ namespace
             bio.allowBCancel = false;
             bio.cancelledByUser = false;
             bio.nonBlockOnly = false;
+            bio.cancelFlag = nullptr;
+            bio.socLock = nullptr;
             bio.rxPos = 0;
             bio.rxLen = 0;
         }
@@ -505,7 +662,9 @@ namespace
 
         void Close() {
             if (initialized) {
-                mbedtls_ssl_close_notify(&ssl);
+                if (!IsCancelled(&bio)) {
+                    mbedtls_ssl_close_notify(&ssl);
+                }
                 mbedtls_ssl_free(&ssl);
                 mbedtls_ssl_config_free(&conf);
                 mbedtls_ctr_drbg_free(&ctrDrbg);
@@ -514,18 +673,23 @@ namespace
                 initialized = false;
             }
             if (bio.sock >= 0) {
+                if (bio.socLock) LightLock_Lock(bio.socLock);
                 close(bio.sock);
+                if (bio.socLock) LightLock_Unlock(bio.socLock);
                 bio.sock = -1;
             }
             bio.rxPos = 0;
             bio.rxLen = 0;
         }
 
-        bool Connect(const std::string &host, uint16_t port, bool allowBCancel, std::string &err) {
+        bool Connect(const std::string &host, uint16_t port, bool allowBCancel, std::string &err,
+                     std::atomic<bool> *cancelFlag = nullptr, LightLock *socLock = nullptr) {
             Close();
             bio.allowBCancel = allowBCancel;
             bio.cancelledByUser = false;
-            int sock = TcpConnectTimeout(host, port, 10000, allowBCancel, err);
+            bio.cancelFlag = cancelFlag;
+            bio.socLock = socLock;
+            int sock = TcpConnectTimeout(host, port, 10000, allowBCancel, err, cancelFlag, socLock);
             if (sock < 0) return false;
             bio.sock = sock;
 
@@ -673,6 +837,12 @@ namespace
 
         void SetNonBlockOnly(bool nb) { bio.nonBlockOnly = nb; }
 
+        void SetBioSync(std::atomic<bool> *cancelFlag, LightLock *socLock) {
+            bio.cancelFlag = cancelFlag;
+            bio.socLock = socLock;
+            bio.allowBCancel = false;
+        }
+
         std::string ShortCipherName() const {
             if (!initialized) return "";
             const char *cs = mbedtls_ssl_get_ciphersuite(&ssl);
@@ -747,6 +917,7 @@ namespace
     struct HttpHeaderInfo {
         int statusCode;
         bool chunked;
+        bool connectionClose;
         int64_t contentLength;
         int64_t contentRangeTotal;
         std::string location;
@@ -756,6 +927,7 @@ namespace
     {
         info.statusCode = 0;
         info.chunked = false;
+        info.connectionClose = false;
         info.contentLength = -1;
         info.contentRangeTotal = -1;
         info.location.clear();
@@ -792,6 +964,10 @@ namespace
                 } else if (k == "transfer-encoding") {
                     if (ToLowerAscii(v).find("chunked") != std::string::npos) {
                         info.chunked = true;
+                    }
+                } else if (k == "connection") {
+                    if (ToLowerAscii(v).find("close") != std::string::npos) {
+                        info.connectionClose = true;
                     }
                 }
             }
@@ -1033,7 +1209,8 @@ namespace
                                       HttpHeaderInfo &outHdr,
                                       std::string &outLeftover,
                                       std::string &outFinalUrl,
-                                      std::string &err)
+                                      std::string &err,
+                                      bool keepAlive = false)
     {
         std::string curUrl = initialUrl;
         int maxHops = followRedirects ? kMaxRedirects : 0;
@@ -1056,7 +1233,7 @@ namespace
                               "Accept: */*\r\n"
                               "Accept-Encoding: identity\r\n"
                               "Range: bytes=" + std::to_string(rangeStart) + "-" + std::to_string(rangeEnd) + "\r\n"
-                              "Connection: close\r\n\r\n";
+                              "Connection: " + std::string(keepAlive ? "keep-alive" : "close") + "\r\n\r\n";
             if (!tls->WriteAll(req.data(), req.size(), err)) {
                 return false;
             }
@@ -1117,23 +1294,283 @@ namespace
         return false;
     }
 
+    static void ProbePingEntry(void *arg)
+    {
+        std::atomic<bool> *pong = (std::atomic<bool> *)arg;
+        pong->store(true, std::memory_order_release);
+    }
+
+    static bool ProbeCoreSchedulable(int core)
+    {
+        if (core == 0 || core == 2) return true;
+        if (core < 0 || core >= 4) return false;
+        static std::atomic<int> s_probeState[4];
+        int st = s_probeState[core].load(std::memory_order_acquire);
+        if (st != 0) return st > 0;
+
+        std::atomic<bool> *pong = new std::atomic<bool>(false);
+        ThreadEx *probe = new ThreadEx(ProbePingEntry, 4096, 0x32, core);
+        if (R_FAILED(probe->Start(pong))) {
+            delete probe;
+            delete pong;
+            s_probeState[core].store(-1, std::memory_order_release);
+            return false;
+        }
+        for (int i = 0; i < 10; ++i) {
+            if (pong->load(std::memory_order_acquire)) {
+                probe->Join(true);
+                delete probe;
+                delete pong;
+                s_probeState[core].store(1, std::memory_order_release);
+                return true;
+            }
+            svcSleepThread(5000000ULL);
+        }
+        s_probeState[core].store(-1, std::memory_order_release);
+        return false;
+    }
+
+    static const uint64_t kMtChunkSize = 262144ULL;
+    static const size_t   kMtNumSlots  = 4;
+
+    struct MtChunkSlot {
+        std::vector<uint8_t> buf;
+        size_t len;
+        uint64_t chunkIdx;
+        std::atomic<int> state; // 0=FREE, 1=DOWNLOADING, 2=READY
+
+        MtChunkSlot() : buf(kMtChunkSize), len(0), chunkIdx(0), state(0) {}
+    };
+
+    struct MtDownloadState {
+        LightLock socLock;
+        LightLock queueLock;
+        LightLock errLock;
+        std::atomic<bool> cancelFlag{false};
+        std::atomic<bool> errorFlag{false};
+        std::atomic<uint64_t> totalDownloaded{0};
+        ParsedUrl finalPu;
+        uint64_t expectedSize;
+        uint64_t totalChunks;
+        uint64_t nextToAssign;
+        uint64_t nextToWrite;
+        std::string workerErr;
+        MtChunkSlot slots[kMtNumSlots];
+
+        MtDownloadState(uint64_t expSize, uint64_t chunks)
+            : expectedSize(expSize), totalChunks(chunks), nextToAssign(0), nextToWrite(0) {
+            LightLock_Init(&socLock);
+            LightLock_Init(&queueLock);
+            LightLock_Init(&errLock);
+        }
+    };
+
+    struct MtWorkerArg {
+        MtDownloadState *st;
+        std::unique_ptr<TlsClient> initTls;
+        std::string initLeftover;
+        bool initNeedReconnect;
+        bool hasInitChunk;
+        uint64_t initChunkIdx;
+
+        MtWorkerArg()
+            : st(nullptr), initNeedReconnect(false), hasInitChunk(false), initChunkIdx(0) {}
+    };
+
+    static void MtSetWorkerError(MtDownloadState *st, const std::string &werr)
+    {
+        if (st->cancelFlag.load(std::memory_order_acquire)) return;
+        LightLock_Lock(&st->errLock);
+        if (st->workerErr.empty()) {
+            st->workerErr = werr.empty() ? "Download worker failed" : werr;
+        }
+        LightLock_Unlock(&st->errLock);
+        st->errorFlag.store(true, std::memory_order_release);
+    }
+
+    static void MtRangeWorkerEntry(void *arg)
+    {
+        MtWorkerArg *wa = (MtWorkerArg *)arg;
+        MtDownloadState *st = wa->st;
+        std::unique_ptr<TlsClient> tls = std::move(wa->initTls);
+        std::string leftover = std::move(wa->initLeftover);
+        bool needReconnect = wa->initNeedReconnect;
+        bool usePreassigned = wa->hasInitChunk;
+        uint64_t preChunkIdx = wa->initChunkIdx;
+        std::vector<uint8_t> hdrIoBuf(8192);
+
+        while (!st->cancelFlag.load(std::memory_order_acquire) &&
+               !st->errorFlag.load(std::memory_order_acquire)) {
+            uint64_t chunkIdx = 0;
+            bool isPreassigned = false;
+
+            if (usePreassigned) {
+                chunkIdx = preChunkIdx;
+                usePreassigned = false;
+                isPreassigned = true;
+            } else {
+                LightLock_Lock(&st->queueLock);
+                if (st->nextToAssign >= st->totalChunks) {
+                    LightLock_Unlock(&st->queueLock);
+                    break;
+                }
+                if (st->nextToAssign - st->nextToWrite >= kMtNumSlots) {
+                    LightLock_Unlock(&st->queueLock);
+                    svcSleepThread(2000000ULL);
+                    continue;
+                }
+                chunkIdx = st->nextToAssign++;
+                st->slots[chunkIdx % kMtNumSlots].state.store(1, std::memory_order_release);
+                LightLock_Unlock(&st->queueLock);
+            }
+
+            uint64_t chunkStart = chunkIdx * kMtChunkSize;
+            uint64_t chunkEnd = std::min<uint64_t>(st->expectedSize - 1, chunkStart + kMtChunkSize - 1);
+            size_t chunkLen = (size_t)(chunkEnd - chunkStart + 1);
+            MtChunkSlot &slot = st->slots[chunkIdx % kMtNumSlots];
+
+            std::string werr;
+            if (!isPreassigned) {
+                bool gotHeaders = false;
+                for (int attempt = 0; attempt < 2; ++attempt) {
+                    if (st->cancelFlag.load(std::memory_order_acquire) ||
+                        st->errorFlag.load(std::memory_order_acquire)) {
+                        return;
+                    }
+                    if (!tls || needReconnect) {
+                        tls.reset(new TlsClient());
+                        if (!tls->Connect(st->finalPu.host, st->finalPu.port, false, werr,
+                                          &st->cancelFlag, &st->socLock)) {
+                            tls.reset();
+                            if (attempt == 0 && !st->cancelFlag.load(std::memory_order_acquire)) {
+                                continue;
+                            }
+                            break;
+                        }
+                        needReconnect = false;
+                    }
+
+                    std::string req = "GET " + st->finalPu.path + " HTTP/1.1\r\n"
+                                      "Host: " + st->finalPu.host + "\r\n"
+                                      "User-Agent: 3ds-ocr-plugin/1.0\r\n"
+                                      "Accept: */*\r\n"
+                                      "Accept-Encoding: identity\r\n"
+                                      "Range: bytes=" + std::to_string(chunkStart) + "-" + std::to_string(chunkEnd) + "\r\n"
+                                      "Connection: keep-alive\r\n\r\n";
+                    if (!tls->WriteAll(req.data(), req.size(), werr)) {
+                        tls.reset();
+                        if (attempt == 0 && !st->cancelFlag.load(std::memory_order_acquire)) {
+                            continue;
+                        }
+                        break;
+                    }
+
+                    std::string hdrBuf;
+                    hdrBuf.reserve(2048);
+                    size_t hdrEnd = std::string::npos;
+                    bool hdrOk = true;
+                    while (hdrEnd == std::string::npos) {
+                        int r = tls->ReadSome(hdrIoBuf.data(), hdrIoBuf.size(), werr);
+                        if (r <= 0) {
+                            if (r == 0) werr = "Unexpected EOF in HTTP headers";
+                            hdrOk = false;
+                            break;
+                        }
+                        hdrBuf.append((const char *)hdrIoBuf.data(), (size_t)r);
+                        hdrEnd = hdrBuf.find("\r\n\r\n");
+                        if (hdrBuf.size() > 32768 && hdrEnd == std::string::npos) {
+                            werr = "HTTP headers too large";
+                            hdrOk = false;
+                            break;
+                        }
+                    }
+                    if (!hdrOk) {
+                        tls.reset();
+                        if (attempt == 0 && !st->cancelFlag.load(std::memory_order_acquire)) {
+                            continue;
+                        }
+                        break;
+                    }
+
+                    HttpHeaderInfo hinfo;
+                    if (!ParseHttpHeaders(hdrBuf.substr(0, hdrEnd), hinfo)) {
+                        werr = "Malformed HTTP response";
+                        tls.reset();
+                        break;
+                    }
+                    if (hinfo.statusCode != 206) {
+                        char ebuf[48];
+                        std::snprintf(ebuf, sizeof(ebuf), "GitHub HTTP %d", hinfo.statusCode);
+                        werr = ebuf;
+                        tls.reset();
+                        break;
+                    }
+                    if (hinfo.contentLength >= 0 && (uint64_t)hinfo.contentLength != chunkLen) {
+                        werr = "Unexpected Range chunk size";
+                        tls.reset();
+                        break;
+                    }
+                    needReconnect = hinfo.connectionClose;
+                    leftover = hdrBuf.substr(hdrEnd + 4);
+                    gotHeaders = true;
+                    break;
+                }
+                if (!gotHeaders) {
+                    MtSetWorkerError(st, werr);
+                    return;
+                }
+            }
+
+            size_t got = 0;
+            if (!leftover.empty()) {
+                size_t take = std::min(leftover.size(), chunkLen);
+                std::memcpy(slot.buf.data(), leftover.data(), take);
+                got += take;
+                st->totalDownloaded.fetch_add((uint64_t)take, std::memory_order_relaxed);
+                leftover.clear();
+            }
+
+            while (got < chunkLen) {
+                if (st->cancelFlag.load(std::memory_order_acquire) ||
+                    st->errorFlag.load(std::memory_order_acquire)) {
+                    return;
+                }
+                size_t wantRead = std::min<size_t>(16384, chunkLen - got);
+                int r = tls->ReadSome(slot.buf.data() + got, wantRead, werr);
+                if (r <= 0) {
+                    if (r == 0) werr = "Incomplete range chunk";
+                    MtSetWorkerError(st, werr);
+                    return;
+                }
+                got += (size_t)r;
+                st->totalDownloaded.fetch_add((uint64_t)r, std::memory_order_relaxed);
+            }
+
+            if (needReconnect) {
+                tls.reset();
+                needReconnect = false;
+            }
+
+            slot.len = chunkLen;
+            slot.chunkIdx = chunkIdx;
+            slot.state.store(2, std::memory_order_release);
+        }
+    }
+
     static bool HttpsDownloadMultiRange(const std::string &url, const std::string &tmpPath,
                                         uint64_t expectedSize, const std::string &label,
                                         std::string &outSha256Hex, std::string &err)
     {
         outSha256Hex.clear();
-        static const int kParts = 2;
-        uint64_t chunk = expectedSize / kParts;
-        uint64_t starts[kParts] = {0, chunk};
-        uint64_t ends[kParts]   = {chunk - 1, expectedSize - 1};
-        uint64_t want[kParts]   = {ends[0] - starts[0] + 1, ends[1] - starts[1] + 1};
+        EnsureUpdaterLocks();
 
-        DrawStatusScreen("Downloading Update", label, "Connecting (2x streams)...", 0, true);
+        DrawStatusScreen("Downloading Update", label, "Connecting (2x MT)...", 0, true);
 
+        uint64_t firstEnd = std::min<uint64_t>(expectedSize - 1, kMtChunkSize - 1);
         std::unique_ptr<TlsClient> tls0;
         HttpHeaderInfo hdr0;
         std::string leftover0, finalUrl;
-        if (!OpenHttpsRangeRequest(url, starts[0], ends[0], true, tls0, hdr0, leftover0, finalUrl, err)) {
+        if (!OpenHttpsRangeRequest(url, 0, firstEnd, true, tls0, hdr0, leftover0, finalUrl, err, true)) {
             return false;
         }
 
@@ -1228,250 +1665,182 @@ namespace
             return true;
         }
 
-        // 206 Partial Content: set up 3 parallel range workers
         if (hdr0.contentRangeTotal > 0 && (uint64_t)hdr0.contentRangeTotal != expectedSize) {
             err = "Unexpected Content-Range total";
             return false;
         }
 
-        struct Worker {
-            std::unique_ptr<TlsClient> tls;
-            File file;
-            std::string path;
-            std::vector<uint8_t> wbuf;
-            uint64_t got;
-            uint64_t wantBytes;
-            bool done;
-        };
+        uint64_t totalChunks = (expectedSize + kMtChunkSize - 1) / kMtChunkSize;
+        std::unique_ptr<MtDownloadState> st(new MtDownloadState(expectedSize, totalChunks));
+        if (!ParseHttpsUrl(finalUrl, st->finalPu)) {
+            err = "Invalid final HTTPS URL";
+            return false;
+        }
 
-        Worker w[kParts];
-        w[0].tls = std::move(tls0);
-        w[0].path = tmpPath;
-        w[0].wantBytes = want[0];
-        w[0].got = 0;
-        w[0].done = false;
-        w[0].wbuf.reserve(262144);
+        File outFile;
+        if (File::Open(outFile, tmpPath, File::WRITE | File::CREATE | File::TRUNCATE) != File::SUCCESS) {
+            err = "Cannot create " + tmpPath;
+            return false;
+        }
 
-        std::string leftovers[kParts];
-        leftovers[0] = std::move(leftover0);
+        std::string cipher = tls0->ShortCipherName();
 
-        auto cleanupWorkers = [&]() {
-            for (int i = 0; i < kParts; ++i) {
-                w[i].file.Close();
-                if (!w[i].path.empty()) File::Remove(w[i].path);
-            }
-        };
-
-        for (int i = 1; i < kParts; ++i) {
-            w[i].path = tmpPath + ".p" + std::to_string(i);
-            w[i].wantBytes = want[i];
-            w[i].got = 0;
-            w[i].done = false;
-            w[i].wbuf.reserve(262144);
-
-            HttpHeaderInfo hdrI;
-            std::string dummyUrl;
-            if (!OpenHttpsRangeRequest(finalUrl, starts[i], ends[i], false, w[i].tls, hdrI, leftovers[i], dummyUrl, err)) {
-                cleanupWorkers();
-                return false;
-            }
-            if (hdrI.statusCode != 206) {
-                err = "Range request rejected on stream " + std::to_string(i);
-                cleanupWorkers();
-                return false;
+        std::unique_ptr<TlsClient> tls1;
+        HttpHeaderInfo hdr1;
+        std::string leftover1;
+        bool hasWorker1 = false;
+        if (totalChunks >= 2) {
+            uint64_t s1 = kMtChunkSize;
+            uint64_t e1 = std::min<uint64_t>(expectedSize - 1, 2ULL * kMtChunkSize - 1);
+            std::string dummyUrl, w1Err;
+            if (OpenHttpsRangeRequest(finalUrl, s1, e1, false, tls1, hdr1, leftover1, dummyUrl, w1Err, true) &&
+                hdr1.statusCode == 206) {
+                hasWorker1 = true;
+            } else {
+                tls1.reset();
             }
         }
 
-        for (int i = 0; i < kParts; ++i) {
-            if (File::Open(w[i].file, w[i].path, File::WRITE | File::CREATE | File::TRUNCATE) != File::SUCCESS) {
-                err = "Cannot create " + w[i].path;
-                cleanupWorkers();
-                return false;
+        MtWorkerArg args[2];
+        args[0].st = st.get();
+        tls0->SetBioSync(&st->cancelFlag, &st->socLock);
+        args[0].initTls = std::move(tls0);
+        args[0].initLeftover = std::move(leftover0);
+        args[0].initNeedReconnect = hdr0.connectionClose;
+        args[0].hasInitChunk = true;
+        args[0].initChunkIdx = 0;
+        st->slots[0].state.store(1, std::memory_order_release);
+        st->nextToAssign = 1;
+
+        if (hasWorker1) {
+            args[1].st = st.get();
+            tls1->SetBioSync(&st->cancelFlag, &st->socLock);
+            args[1].initTls = std::move(tls1);
+            args[1].initLeftover = std::move(leftover1);
+            args[1].initNeedReconnect = hdr1.connectionClose;
+            args[1].hasInitChunk = true;
+            args[1].initChunkIdx = 1;
+            st->slots[1].state.store(1, std::memory_order_release);
+            st->nextToAssign = 2;
+        }
+
+        bool isN3ds = false;
+        APT_CheckNew3DS(&isN3ds);
+        int core0 = isN3ds ? 2 : -1;
+        int core1 = isN3ds ? (ProbeCoreSchedulable(3) ? 3 : 0) : -1;
+
+        ThreadEx *threads[2] = {nullptr, nullptr};
+        int activeWorkers = 0;
+
+        threads[0] = new ThreadEx(MtRangeWorkerEntry, 32768, 0x30, core0);
+        if (R_FAILED(threads[0]->Start(&args[0]))) {
+            delete threads[0];
+            threads[0] = nullptr;
+            outFile.Close();
+            File::Remove(tmpPath);
+            err = "Failed to start download thread";
+            return false;
+        }
+        activeWorkers = 1;
+
+        if (hasWorker1) {
+            threads[1] = new ThreadEx(MtRangeWorkerEntry, 32768, 0x31, core1);
+            if (R_FAILED(threads[1]->Start(&args[1]))) {
+                delete threads[1];
+                threads[1] = nullptr;
+                st->slots[1].state.store(0, std::memory_order_release);
+                st->nextToAssign = 1;
+                args[1].initTls.reset();
+            } else {
+                activeWorkers = 2;
             }
-            w[i].tls->SetNonBlockOnly(true);
         }
 
         mbedtls_sha256_context shaCtx;
         mbedtls_sha256_init(&shaCtx);
         mbedtls_sha256_starts_ret(&shaCtx, 0);
 
-        auto flushWorker = [&](int idx) -> bool {
-            if (w[idx].wbuf.empty()) return true;
-            if (w[idx].file.Write(w[idx].wbuf.data(), (u32)w[idx].wbuf.size()) != File::SUCCESS) {
-                err = "SD card write failed";
-                return false;
-            }
-            w[idx].wbuf.clear();
-            return true;
-        };
-
-        auto consumeWorkerData = [&](int idx, const uint8_t *d, size_t n) -> bool {
-            if (n == 0) return true;
-            uint64_t rem = w[idx].wantBytes - w[idx].got;
-            if (n > rem) n = (size_t)rem;
-            if (n == 0) return true;
-            if (w[idx].wbuf.size() + n > 262144) {
-                if (!flushWorker(idx)) return false;
-            }
-            w[idx].wbuf.insert(w[idx].wbuf.end(), d, d + n);
-            if (idx == 0) {
-                mbedtls_sha256_update_ret(&shaCtx, d, n);
-            }
-            w[idx].got += n;
-            if (w[idx].got >= w[idx].wantBytes) {
-                w[idx].done = true;
-            }
-            return true;
-        };
-
-        for (int i = 0; i < kParts; ++i) {
-            if (!leftovers[i].empty()) {
-                if (!consumeWorkerData(i, (const uint8_t *)leftovers[i].data(), leftovers[i].size())) {
-                    mbedtls_sha256_free(&shaCtx);
-                    cleanupWorkers();
-                    return false;
-                }
-                leftovers[i].clear();
-            }
-        }
-
-        std::string cipher = w[0].tls->ShortCipherName();
         u64 startTick = osGetTime();
         u64 lastDrawTick = 0;
         u64 lastCancelTick = 0;
-        std::vector<uint8_t> ioBuf(16384);
+        bool ok = true;
 
-        while (true) {
+        while (st->nextToWrite < st->totalChunks) {
             u64 now = osGetTime();
             if (now - lastCancelTick >= 150) {
                 lastCancelTick = now;
                 Controller::Update();
-                if (Controller::GetKeysPressed() & Key::B) {
-                    mbedtls_sha256_free(&shaCtx);
-                    cleanupWorkers();
+                if (OCR_ShouldAbortUpdater() || (Controller::GetKeysPressed() & Key::B)) {
                     err = "Cancelled by user";
-                    return false;
+                    st->cancelFlag.store(true, std::memory_order_release);
+                    ok = false;
+                    break;
                 }
             }
 
-            bool allDone = true;
-            bool anyBuffered = false;
-            for (int i = 0; i < kParts; ++i) {
-                if (!w[i].done) {
-                    allDone = false;
-                    if (w[i].tls->HasBufferedData()) anyBuffered = true;
+            size_t writeSlotIdx = (size_t)(st->nextToWrite % kMtNumSlots);
+            if (st->slots[writeSlotIdx].state.load(std::memory_order_acquire) == 2) {
+                MtChunkSlot &slot = st->slots[writeSlotIdx];
+                if (outFile.Write(slot.buf.data(), (u32)slot.len) != File::SUCCESS) {
+                    err = "SD card write failed";
+                    st->cancelFlag.store(true, std::memory_order_release);
+                    ok = false;
+                    break;
                 }
-            }
-            if (allDone) break;
-
-            if (!anyBuffered) {
-                struct pollfd pfds[kParts];
-                int pmap[kParts];
-                int nfds = 0;
-                for (int i = 0; i < kParts; ++i) {
-                    if (!w[i].done) {
-                        pfds[nfds].fd = w[i].tls->Sock();
-                        pfds[nfds].events = POLLIN;
-                        pfds[nfds].revents = 0;
-                        pmap[nfds] = i;
-                        ++nfds;
-                    }
-                }
-                if (nfds > 0) {
-                    int pr = poll(pfds, nfds, 80);
-                    if (pr < 0 && errno != EINTR) {
-                        mbedtls_sha256_free(&shaCtx);
-                        cleanupWorkers();
-                        err = "Network poll error";
-                        return false;
-                    }
-                }
-            }
-
-            for (int i = 0; i < kParts; ++i) {
-                while (!w[i].done) {
-                    int r = w[i].tls->ReadSomeNonBlock(ioBuf.data(), ioBuf.size(), err);
-                    if (r == -2) break; // WANT_READ / WANT_WRITE
-                    if (r < 0) {
-                        mbedtls_sha256_free(&shaCtx);
-                        cleanupWorkers();
-                        return false;
-                    }
-                    if (r == 0) {
-                        if (w[i].got < w[i].wantBytes) {
-                            mbedtls_sha256_free(&shaCtx);
-                            cleanupWorkers();
-                            err = "Incomplete range stream " + std::to_string(i);
-                            return false;
-                        }
-                        w[i].done = true;
-                        break;
-                    }
-                    if (!consumeWorkerData(i, ioBuf.data(), (size_t)r)) {
-                        mbedtls_sha256_free(&shaCtx);
-                        cleanupWorkers();
-                        return false;
-                    }
-                }
+                mbedtls_sha256_update_ret(&shaCtx, slot.buf.data(), slot.len);
+                LightLock_Lock(&st->queueLock);
+                slot.state.store(0, std::memory_order_release);
+                st->nextToWrite++;
+                LightLock_Unlock(&st->queueLock);
+            } else if (st->errorFlag.load(std::memory_order_acquire)) {
+                st->cancelFlag.store(true, std::memory_order_release);
+                LightLock_Lock(&st->errLock);
+                err = st->workerErr;
+                LightLock_Unlock(&st->errLock);
+                if (err.empty()) err = "Download failed";
+                ok = false;
+                break;
+            } else {
+                svcSleepThread(2000000ULL);
             }
 
             now = osGetTime();
             if (now - lastDrawTick >= 400) {
                 lastDrawTick = now;
-                uint64_t totalGot = w[0].got + w[1].got;
+                uint64_t totalGot = std::min(st->totalDownloaded.load(std::memory_order_relaxed), expectedSize);
                 int pct = (int)((totalGot * 100ULL) / expectedSize);
                 std::string prog = FormatBytes(totalGot) + " / " + FormatBytes(expectedSize);
                 u64 elapsedMs = (now > startTick) ? (now - startTick) : 1;
                 if (elapsedMs >= 500 && totalGot > 0) {
                     prog += " (" + FormatBytes((totalGot * 1000ULL) / elapsedMs) + "/s";
-                    if (!cipher.empty()) prog += ", 2x " + cipher;
+                    if (!cipher.empty()) {
+                        prog += ", " + std::to_string(activeWorkers) + "x MT " + cipher;
+                    }
                     prog += ")";
                 }
                 DrawStatusScreen("Downloading Update", label, prog, pct, true);
             }
         }
 
-        for (int i = 0; i < kParts; ++i) {
-            if (!flushWorker(i)) {
-                mbedtls_sha256_free(&shaCtx);
-                cleanupWorkers();
-                return false;
+        st->cancelFlag.store(true, std::memory_order_release);
+        for (int i = 0; i < 2; ++i) {
+            if (threads[i]) {
+                threads[i]->Join(true);
+                delete threads[i];
+                threads[i] = nullptr;
             }
-            w[i].tls.reset();
-        }
-        w[1].file.Close();
-
-        // Stitch .p1 and .p2 onto tmpPath while hashing them into shaCtx
-        DrawStatusScreen("Verifying Update", label, "Combining & hashing...", 99, false);
-        std::vector<uint8_t> stitchBuf(131072);
-        for (int i = 1; i < kParts; ++i) {
-            File partFile;
-            if (File::Open(partFile, w[i].path, File::READ) != File::SUCCESS) {
-                mbedtls_sha256_free(&shaCtx);
-                cleanupWorkers();
-                err = "Failed reading downloaded part";
-                return false;
-            }
-            uint64_t rem = w[i].wantBytes;
-            while (rem > 0) {
-                u32 take = (u32)std::min<uint64_t>(rem, stitchBuf.size());
-                if (partFile.Read(stitchBuf.data(), take) != File::SUCCESS ||
-                    w[0].file.Write(stitchBuf.data(), take) != File::SUCCESS) {
-                    partFile.Close();
-                    mbedtls_sha256_free(&shaCtx);
-                    cleanupWorkers();
-                    err = "Failed combining downloaded parts";
-                    return false;
-                }
-                mbedtls_sha256_update_ret(&shaCtx, stitchBuf.data(), take);
-                rem -= take;
-            }
-            partFile.Close();
-            File::Remove(w[i].path);
         }
 
-        w[0].file.Flush();
-        w[0].file.Close();
+        if (ok) {
+            outFile.Flush();
+        }
+        outFile.Close();
+
+        if (!ok) {
+            mbedtls_sha256_free(&shaCtx);
+            File::Remove(tmpPath);
+            return false;
+        }
 
         uint8_t digest[SHA256_DIGEST_SIZE];
         mbedtls_sha256_finish_ret(&shaCtx, digest);
