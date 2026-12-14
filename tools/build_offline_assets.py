@@ -18,6 +18,7 @@ import sys
 import time
 import zlib
 from collections import defaultdict
+from typing import Optional
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
@@ -1333,6 +1334,8 @@ def build_kanjidic(out_path: str):
 
     # Also include any component/radical variants in kanji_components.json (e.g. ⻌, ⺌)
     extra_chars = set(chars)
+    extra_chars.add("\u2ecc")  # ⻌ (1-dot Joyo shinnyou)
+    extra_chars.add("\u2e8c")  # ⺌ (small variant)
     if os.path.exists(KANJI_COMP_PATH):
         with open(KANJI_COMP_PATH, "r", encoding="utf-8") as f:
             kc = json.load(f)
@@ -1365,10 +1368,10 @@ def build_kanjidic(out_path: str):
         rad_read_b = (info.get("rad_reading") or "").encode("utf-8")[:63]
         rad_mean_b = (info.get("rad_meaning") or "").encode("utf-8")[:63]
 
-        on_b = "・".join((info.get("on_readings") or [])[:8]).encode("utf-8")[:255]
-        kun_b = "・".join((info.get("kun_readings") or [])[:8]).encode("utf-8")[:255]
-        nanori_b = "・".join((info.get("nanori") or [])[:6]).encode("utf-8")[:255]
-        mean_b = ", ".join((info.get("meanings") or [])[:12]).encode("utf-8")[:1024]
+        on_b = "・".join(info.get("on_readings") or []).encode("utf-8")[:255]
+        kun_b = "・".join(info.get("kun_readings") or []).encode("utf-8")[:255]
+        nanori_b = "・".join(info.get("nanori") or []).encode("utf-8")[:255]
+        mean_b = ", ".join(info.get("meanings") or []).encode("utf-8")[:1024]
 
         comp_items = [f"{c} ({m})" if m else c for c, m in (info.get("components") or [])]
         comp_b = "\x1f".join(comp_items).encode("utf-8")[:512]
