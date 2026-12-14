@@ -2708,26 +2708,48 @@ bool ModelBuffer::Alloc(size_t bytes, uint32_t hintVaddr)
     if (bytes == 0) return true;
     const size_t aligned = (bytes + 0xFFF) & ~size_t(0xFFF);
 #ifdef __3DS__
-    u32 out = 0;
-    if (R_SUCCEEDED(svcControlMemoryUnsafe(&out, hintVaddr, aligned,
-            (MemOp)(MEMOP_REGION_SYSTEM | MEMOP_ALLOC),
-            (MemPerm)(MEMPERM_READ | MEMPERM_WRITE))) && out != 0) {
-        ptr = (uint8_t *)out;
-        sz = bytes;
-        allocSz = aligned;
-        isSvc = true;
-        return true;
+    auto tryAllocAt = [&](u32 va) -> bool {
+        u32 out = 0;
+        if (R_SUCCEEDED(svcControlMemoryUnsafe(&out, va, aligned,
+                (MemOp)(MEMOP_REGION_SYSTEM | MEMOP_ALLOC),
+                (MemPerm)(MEMPERM_READ | MEMPERM_WRITE))) && out != 0) {
+            ptr = (uint8_t *)out;
+            sz = bytes;
+            allocSz = aligned;
+            isSvc = true;
+            return true;
+        }
+        out = 0;
+        if (R_SUCCEEDED(svcControlMemoryUnsafe(&out, va, aligned,
+                (MemOp)(MEMOP_REGION_APP | MEMOP_ALLOC),
+                (MemPerm)(MEMPERM_READ | MEMPERM_WRITE))) && out != 0) {
+            ptr = (uint8_t *)out;
+            sz = bytes;
+            allocSz = aligned;
+            isSvc = true;
+            return true;
+        }
+        return false;
+    };
+
+    if (hintVaddr != 0 && tryAllocAt(hintVaddr)) return true;
+
+    u32 scanAddr = 0x07460000;
+    while (scanAddr < 0x07F00000) {
+        MemInfo mi;
+        PageInfo pi;
+        if (R_FAILED(svcQueryMemory(&mi, &pi, scanAddr))) break;
+        if (mi.state == MEMSTATE_FREE && mi.size >= aligned) {
+            u32 cand = (mi.base_addr < scanAddr) ? scanAddr : mi.base_addr;
+            if (cand + aligned <= mi.base_addr + mi.size && tryAllocAt(cand)) {
+                return true;
+            }
+        }
+        u32 next = mi.base_addr + mi.size;
+        if (next <= scanAddr) break;
+        scanAddr = next;
     }
-    out = 0;
-    if (R_SUCCEEDED(svcControlMemoryUnsafe(&out, hintVaddr, aligned,
-            (MemOp)(MEMOP_REGION_APP | MEMOP_ALLOC),
-            (MemPerm)(MEMPERM_READ | MEMPERM_WRITE))) && out != 0) {
-        ptr = (uint8_t *)out;
-        sz = bytes;
-        allocSz = aligned;
-        isSvc = true;
-        return true;
-    }
+
     void *m = memalign(0x1000, aligned);
     if (m) {
         ptr = (uint8_t *)m;
@@ -2784,7 +2806,7 @@ bool LoadModel(const char *modelPath, LoadedModel &outModel, std::string &err)
         return false;
     }
 
-    if (!outModel.modelBuf.Alloc((size_t)fsz, 0x07900000)) {
+    if (!outModel.modelBuf.Alloc((size_t)fsz, 0x07600000)) {
         f.Close();
         err = "Out of memory loading OCR model";
         return false;
@@ -3801,7 +3823,7 @@ bool LoadDetModel(const char *detModelPath, LoadedDetModel &outModel, std::strin
         err = "Invalid det model size";
         return false;
     }
-    if (!outModel.modelBuf.Alloc((size_t)fsz, 0x07C00000)) {
+    if (!outModel.modelBuf.Alloc((size_t)fsz, 0x07480000)) {
         err = "Out of memory loading Det model";
         return false;
     }

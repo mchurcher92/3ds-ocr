@@ -4485,6 +4485,7 @@ namespace CTRPluginFramework
         };
 
         std::vector<OfflineOcr::TextBox> screenBoxes[2];
+        std::string bgErr;
         bool detOk = detectScreen(SCREEN_ID_TOP, screenBoxes[0]) &&
                      detectScreen(SCREEN_ID_BOTTOM, screenBoxes[1]);
         // Release the 1.23 MB detection weight buffer and DBNet scratch pool before recognition allocates RecScratch
@@ -4494,6 +4495,7 @@ namespace CTRPluginFramework
         if (detOk && bg->model && !bg->model->loaded && !bg->cancel.load(std::memory_order_acquire)) {
             std::string mErr;
             if (!OfflineOcr::LoadModel(OCR_OFFLINE_MODEL_PATH, *bg->model, mErr)) {
+                bgErr = mErr.empty() ? "Model load failed" : mErr;
                 detOk = false;
             }
         }
@@ -4527,6 +4529,9 @@ namespace CTRPluginFramework
                     OfflineAnki::PrewarmAnkiWeb(ucfg, &bg->cancel);
                 }
             }
+        } else if (!detOk && !bg->cancel.load(std::memory_order_acquire)) {
+            bg->profToast = "Full OCR Error: " + (bgErr.empty() ? "Failed" : bgErr);
+            bg->phase.store(3, std::memory_order_release);
         }
         bg->paused.store(true, std::memory_order_release);
         bg->done.store(true, std::memory_order_release);
