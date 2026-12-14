@@ -455,9 +455,23 @@ namespace
         bool nonBlockOnly;
         std::atomic<bool> *cancelFlag;
         LightLock *socLock;
-        std::vector<uint8_t> rxBuf;
+        uint8_t *rxBuf;
+        size_t rxCap;
         size_t rxPos;
         size_t rxLen;
+
+        BioCtx()
+            : sock(-1), allowBCancel(false), cancelledByUser(false),
+              nonBlockOnly(false), cancelFlag(nullptr), socLock(nullptr),
+              rxBuf(nullptr), rxCap(0), rxPos(0), rxLen(0) {}
+
+        ~BioCtx() {
+            if (rxBuf) {
+                std::free(rxBuf);
+                rxBuf = nullptr;
+            }
+            rxCap = 0;
+        }
     };
 
     static bool IsCancelled(const BioCtx *bc)
@@ -523,7 +537,7 @@ namespace
         if (bc->rxPos < bc->rxLen) {
             size_t avail = bc->rxLen - bc->rxPos;
             size_t take = std::min(len, avail);
-            std::memcpy(buf, bc->rxBuf.data() + bc->rxPos, take);
+            std::memcpy(buf, bc->rxBuf + bc->rxPos, take);
             bc->rxPos += take;
             if (bc->rxPos == bc->rxLen) {
                 bc->rxPos = 0;
@@ -532,14 +546,24 @@ namespace
             return (int)take;
         }
 
-        if (bc->rxBuf.empty()) {
-            bc->rxBuf.resize(65536);
+        if (!bc->rxBuf) {
+            static const size_t kRxSizes[3] = {65536, 32768, 16384};
+            for (int ri = 0; ri < 3; ++ri) {
+                bc->rxBuf = (uint8_t *)std::malloc(kRxSizes[ri]);
+                if (bc->rxBuf) {
+                    bc->rxCap = kRxSizes[ri];
+                    break;
+                }
+            }
+            if (!bc->rxBuf) {
+                return MBEDTLS_ERR_NET_RECV_FAILED;
+            }
         }
 
         int ret = -1;
         if (bc->socLock) {
             LightLock_Lock(bc->socLock);
-            ret = recv(bc->sock, (char *)bc->rxBuf.data(), bc->rxBuf.size(), 0);
+            ret = recv(bc->sock, (char *)bc->rxBuf, bc->rxCap, 0);
             int savedErr = errno;
             LightLock_Unlock(bc->socLock);
             if (ret < 0) {
@@ -557,7 +581,7 @@ namespace
                     }
                     svcSleepThread(500000ULL);
                     LightLock_Lock(bc->socLock);
-                    ret = recv(bc->sock, (char *)bc->rxBuf.data(), bc->rxBuf.size(), 0);
+                    ret = recv(bc->sock, (char *)bc->rxBuf, bc->rxCap, 0);
                     savedErr = errno;
                     LightLock_Unlock(bc->socLock);
                     if (ret >= 0) break;
@@ -570,7 +594,7 @@ namespace
                 }
             }
         } else {
-            ret = recv(bc->sock, (char *)bc->rxBuf.data(), bc->rxBuf.size(), 0);
+            ret = recv(bc->sock, (char *)bc->rxBuf, bc->rxCap, 0);
             if (ret < 0) {
                 if (errno != EAGAIN && errno != EWOULDBLOCK) {
                     return MBEDTLS_ERR_NET_RECV_FAILED;
@@ -583,7 +607,7 @@ namespace
                 if (sel == -3) { bc->cancelledByUser = true; return MBEDTLS_ERR_NET_RECV_FAILED; }
                 if (sel == 0) return MBEDTLS_ERR_SSL_TIMEOUT;
                 if (sel < 0) return MBEDTLS_ERR_NET_RECV_FAILED;
-                ret = recv(bc->sock, (char *)bc->rxBuf.data(), bc->rxBuf.size(), 0);
+                ret = recv(bc->sock, (char *)bc->rxBuf, bc->rxCap, 0);
                 if (ret < 0) {
                     if (errno == EAGAIN || errno == EWOULDBLOCK) return MBEDTLS_ERR_SSL_WANT_READ;
                     return MBEDTLS_ERR_NET_RECV_FAILED;
@@ -594,7 +618,7 @@ namespace
 
         size_t got = (size_t)ret;
         size_t take = std::min(len, got);
-        std::memcpy(buf, bc->rxBuf.data(), take);
+        std::memcpy(buf, bc->rxBuf, take);
         if (take < got) {
             bc->rxPos = take;
             bc->rxLen = got;
@@ -1392,6 +1416,7 @@ namespace
 #endif
 
     static const uint64_t kMtChunkSize1MB   = 1048576ULL;
+    static const uint64_t kMtChunkSize768KB = 786432ULL;
     static const uint64_t kMtChunkSize512KB = 524288ULL;
     static const uint64_t kMtChunkSize256KB = 262144ULL;
     static const size_t   kMtMaxSlots       = 6;
@@ -1474,7 +1499,7 @@ namespace
                     return false;
                 }
             }
-            void *headroom = std::malloc(524288);
+            void *headroom = std::malloc(1572864);
             if (!headroom) {
                 FreeRing();
                 return false;
@@ -1697,6 +1722,8 @@ namespace
         if (isN3ds) {
             if (st->AllocateRing(kMtChunkSize1MB, 6)) {
                 ringTag = "[6x1MB]";
+            } else if (st->AllocateRing(kMtChunkSize768KB, 6)) {
+                ringTag = "[6x768KB]";
             } else if (st->AllocateRing(kMtChunkSize512KB, 6)) {
                 ringTag = "[6x512KB]";
             } else if (st->AllocateRing(kMtChunkSize256KB, 4)) {
