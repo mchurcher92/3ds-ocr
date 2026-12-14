@@ -101,8 +101,11 @@ $(OUTPUT).elf : $(HOST_OBJS)
 $(TOPDIR)/ocr_payload.elf: $(OUTPUT).elf $(PAYLOAD_OBJS) $(TOPDIR)/payload.ld
 	@echo linking $(notdir $@)
 	@PBASE=0x$$(arm-none-eabi-nm $(OUTPUT).elf | awk '$$3 == "__payload_arena_start" {print $$1}'); \
-	if [ "$$PBASE" = "0x" ]; then echo "ERROR: __payload_arena_start not found"; exit 1; fi; \
-	echo "Payload arena base: $$PBASE"; \
+	PEND=0x$$(arm-none-eabi-nm $(OUTPUT).elf | awk '$$3 == "__payload_arena_end" {print $$1}'); \
+	if [ "$$PBASE" = "0x" ] || [ "$$PEND" = "0x" ]; then echo "ERROR: __payload_arena symbols not found"; exit 1; fi; \
+	ASIZE=$$(( $$PEND - $$PBASE )); \
+	echo "Payload arena base: $$PBASE (size: $$ASIZE bytes)"; \
+	if [ $$ASIZE -ne 1572864 ]; then echo "ERROR: Arena size $$ASIZE != 1572864!"; exit 1; fi; \
 	$(LD) -T $(TOPDIR)/payload.ld -Wl,--defsym=PAYLOAD_BASE=$$PBASE $(ARCH) -Os -nostartfiles \
 		-Wl,--gc-sections,--strip-discarded,--strip-debug \
 		-Wl,--just-symbols=$(OUTPUT).elf $(PAYLOAD_OBJS) $(LIBPATHS) -lstdc++ -lm -lc -lgcc -o $@
