@@ -355,6 +355,9 @@ namespace
         int sock;
         bool allowBCancel;
         bool cancelledByUser;
+        std::vector<uint8_t> rxBuf;
+        size_t rxPos;
+        size_t rxLen;
     };
 
     static int BioSend(void *ctx, const unsigned char *buf, size_t len)
@@ -382,22 +385,51 @@ namespace
     static int BioRecv(void *ctx, unsigned char *buf, size_t len)
     {
         BioCtx *bc = (BioCtx *)ctx;
-        int ret = recv(bc->sock, (char *)buf, len, 0);
-        if (ret >= 0) return ret;
-        if (errno != EAGAIN && errno != EWOULDBLOCK) {
-            return MBEDTLS_ERR_NET_RECV_FAILED;
+        if (len == 0) return 0;
+        if (bc->rxPos < bc->rxLen) {
+            size_t avail = bc->rxLen - bc->rxPos;
+            size_t take = std::min(len, avail);
+            std::memcpy(buf, bc->rxBuf.data() + bc->rxPos, take);
+            bc->rxPos += take;
+            if (bc->rxPos == bc->rxLen) {
+                bc->rxPos = 0;
+                bc->rxLen = 0;
+            }
+            return (int)take;
         }
-        short revents = 0;
-        int sel = PollSliced(bc->sock, POLLIN, kIoTimeoutMs, revents, bc->allowBCancel);
-        if (sel == -3) { bc->cancelledByUser = true; return MBEDTLS_ERR_NET_RECV_FAILED; }
-        if (sel == 0) return MBEDTLS_ERR_SSL_TIMEOUT;
-        if (sel < 0) return MBEDTLS_ERR_NET_RECV_FAILED;
-        ret = recv(bc->sock, (char *)buf, len, 0);
+
+        if (bc->rxBuf.empty()) {
+            bc->rxBuf.resize(32768);
+        }
+        int ret = recv(bc->sock, (char *)bc->rxBuf.data(), bc->rxBuf.size(), 0);
         if (ret < 0) {
-            if (errno == EAGAIN || errno == EWOULDBLOCK) return MBEDTLS_ERR_SSL_WANT_READ;
-            return MBEDTLS_ERR_NET_RECV_FAILED;
+            if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                return MBEDTLS_ERR_NET_RECV_FAILED;
+            }
+            short revents = 0;
+            int sel = PollSliced(bc->sock, POLLIN, kIoTimeoutMs, revents, bc->allowBCancel);
+            if (sel == -3) { bc->cancelledByUser = true; return MBEDTLS_ERR_NET_RECV_FAILED; }
+            if (sel == 0) return MBEDTLS_ERR_SSL_TIMEOUT;
+            if (sel < 0) return MBEDTLS_ERR_NET_RECV_FAILED;
+            ret = recv(bc->sock, (char *)bc->rxBuf.data(), bc->rxBuf.size(), 0);
+            if (ret < 0) {
+                if (errno == EAGAIN || errno == EWOULDBLOCK) return MBEDTLS_ERR_SSL_WANT_READ;
+                return MBEDTLS_ERR_NET_RECV_FAILED;
+            }
         }
-        return ret;
+        if (ret == 0) return 0;
+
+        size_t got = (size_t)ret;
+        size_t take = std::min(len, got);
+        std::memcpy(buf, bc->rxBuf.data(), take);
+        if (take < got) {
+            bc->rxPos = take;
+            bc->rxLen = got;
+        } else {
+            bc->rxPos = 0;
+            bc->rxLen = 0;
+        }
+        return (int)take;
     }
 
     static int Entropy3ds(void *data, unsigned char *output, size_t len, size_t *olen)
@@ -460,6 +492,8 @@ namespace
             bio.sock = -1;
             bio.allowBCancel = false;
             bio.cancelledByUser = false;
+            bio.rxPos = 0;
+            bio.rxLen = 0;
         }
 
         ~TlsClient() { Close(); }
@@ -478,6 +512,8 @@ namespace
                 close(bio.sock);
                 bio.sock = -1;
             }
+            bio.rxPos = 0;
+            bio.rxLen = 0;
         }
 
         bool Connect(const std::string &host, uint16_t port, bool allowBCancel, std::string &err) {
@@ -959,9 +995,11 @@ namespace
             return false;
         }
 
-        sha256_ctx_t shaCtx;
-        sha256_init(&shaCtx);
+        mbedtls_sha256_context shaCtx;
+        mbedtls_sha256_init(&shaCtx);
+        mbedtls_sha256_starts_ret(&shaCtx, 0);
         uint64_t downloaded = 0;
+        u64 startTick = osGetTime();
         u64 lastDrawTick = 0;
         u64 lastCancelTick = 0;
         bool writeFailed = false;
@@ -1008,7 +1046,8 @@ namespace
                     } else {
                         writeBuf.insert(writeBuf.end(), data, data + len);
                     }
-                    sha256_update(&shaCtx, data, len);
+                    mbedtls_sha256_update_ret(&shaCtx, data, len);
+                    if (downloaded == 0) startTick = now;
                     downloaded += len;
                 }
                 uint64_t total = (hdrLen > 0) ? (uint64_t)hdrLen : expectedSize;
@@ -1017,6 +1056,11 @@ namespace
                     int pct = (total > 0) ? (int)((downloaded * 100ULL) / total) : -1;
                     std::string prog = FormatBytes(downloaded);
                     if (total > 0) prog += " / " + FormatBytes(total);
+                    u64 elapsedMs = (now > startTick) ? (now - startTick) : 1;
+                    if (elapsedMs >= 500 && downloaded > 0) {
+                        uint64_t bps = (downloaded * 1000ULL) / elapsedMs;
+                        prog += " (" + FormatBytes(bps) + "/s)";
+                    }
                     DrawStatusScreen("Downloading Update", label, prog, pct, true);
                 }
                 return true;
@@ -1029,20 +1073,24 @@ namespace
         outFile.Flush();
         outFile.Close();
         if (cancelled) {
+            mbedtls_sha256_free(&shaCtx);
             err = "Cancelled by user";
             File::Remove(tmpPath);
             return false;
         }
         if (writeFailed) {
+            mbedtls_sha256_free(&shaCtx);
             err = "SD card write failed (disk full?)";
             File::Remove(tmpPath);
             return false;
         }
         if (!ok) {
+            mbedtls_sha256_free(&shaCtx);
             File::Remove(tmpPath);
             return false;
         }
         if (expectedSize > 0 && downloaded != expectedSize) {
+            mbedtls_sha256_free(&shaCtx);
             err = "Downloaded size mismatch (" + std::to_string(downloaded) +
                   " vs expected " + std::to_string(expectedSize) + ")";
             File::Remove(tmpPath);
@@ -1050,7 +1098,8 @@ namespace
         }
 
         uint8_t digest[SHA256_DIGEST_SIZE];
-        sha256_final(&shaCtx, digest);
+        mbedtls_sha256_finish_ret(&shaCtx, digest);
+        mbedtls_sha256_free(&shaCtx);
         static const char kHex[] = "0123456789abcdef";
         outSha256Hex.reserve(SHA256_DIGEST_SIZE * 2);
         for (size_t i = 0; i < SHA256_DIGEST_SIZE; ++i) {
@@ -1729,50 +1778,125 @@ namespace
         std::map<std::string, std::string> state = LoadUpdateState();
         std::string installedTag = state["plugin_tag"];
 
-        std::vector<std::string> menuOpts;
-        std::vector<int> optToRelIdx;
-        for (size_t i = 0; i < releases.size(); ++i) {
-            const ReleaseAsset *pa = FindPluginAssetForVariant(releases[i], cfg.variantId);
-            if (!pa) continue;
-            std::string label = releases[i].tagName;
-            if (releases[i].isMainFallback && !releases[i].name.empty()) {
-                label = releases[i].name;
-            } else if (!releases[i].name.empty() && releases[i].name != releases[i].tagName) {
-                label += " (" + releases[i].name + ")";
+        struct VariantChoice {
+            const char *id;
+            const char *label;
+        };
+        static const VariantChoice kVariants[] = {
+            {"full", "Full (PC Server)"},
+            {"slim", "Slim (O3DS Mode 3)"},
+            {"homebrew", "Homebrew (PC Server)"},
+            {"n3ds_offline", "N3DS Offline (Standalone)"},
+            {"o3ds_offline", "O3DS Offline (Standalone)"},
+        };
+
+        std::string targetVariantId = cfg.variantId ? cfg.variantId : "full";
+        std::string targetVariantLabel = cfg.variantLabel ? cfg.variantLabel : targetVariantId;
+        for (size_t vi = 0; vi < sizeof(kVariants) / sizeof(kVariants[0]); ++vi) {
+            if (targetVariantId == kVariants[vi].id) {
+                targetVariantLabel = kVariants[vi].label;
+                break;
             }
-            if (i == 0) label += " [Latest]";
-            if (!installedTag.empty() && installedTag == releases[i].tagName) label += " [Installed]";
-            if (pa->size > 0) label += " (" + FormatBytes(pa->size) + ")";
-            menuOpts.push_back(label);
-            optToRelIdx.push_back((int)i);
         }
 
+        int sel = -1;
         int optResourcesOnly = -1;
-        std::vector<const ReleaseAsset *> latestResources = CollectResourceAssets(releases[0]);
-        if (!latestResources.empty()) {
-            optResourcesOnly = (int)menuOpts.size();
-            menuOpts.push_back("Check offline resources only (" + releases[0].tagName + ")");
-        }
+        int optSwitchBuild = -1;
+        int optCancel = -1;
+        std::vector<int> optToRelIdx;
 
-        int optCancel = (int)menuOpts.size();
-        menuOpts.push_back("Cancel");
+        while (true) {
+            std::vector<std::string> menuOpts;
+            optToRelIdx.clear();
+            optResourcesOnly = -1;
+            optSwitchBuild = -1;
+            optCancel = -1;
 
-        if (optToRelIdx.empty() && optResourcesOnly < 0) {
-            MessageBox("No Updates Found",
-                       "No matching ." + std::string("3gx") + " build for variant '" +
-                       std::string(cfg.variantId) + "' was found on GitHub.",
-                       DialogType::DialogOk)();
-            return;
-        }
+            for (size_t i = 0; i < releases.size(); ++i) {
+                const ReleaseAsset *pa = FindPluginAssetForVariant(releases[i], targetVariantId.c_str());
+                if (!pa) continue;
+                std::string label = releases[i].tagName;
+                if (releases[i].isMainFallback && !releases[i].name.empty()) {
+                    label = releases[i].name;
+                } else if (!releases[i].name.empty() && releases[i].name != releases[i].tagName) {
+                    label += " (" + releases[i].name + ")";
+                }
+                if (i == 0) label += " [Latest]";
+                if (!installedTag.empty() && installedTag == releases[i].tagName &&
+                    (!cfg.variantId || targetVariantId == cfg.variantId)) {
+                    label += " [Installed]";
+                }
+                if (pa->size > 0) label += " (" + FormatBytes(pa->size) + ")";
+                menuOpts.push_back(label);
+                optToRelIdx.push_back((int)i);
+            }
 
-        std::string kbdTitle = std::string(cfg.variantLabel) + " v" + cfg.currentVersion;
-        if (!installedTag.empty()) kbdTitle += " (Installed: " + installedTag + ")";
-        kbdTitle += "\nSelect a version to download:";
+            std::vector<const ReleaseAsset *> latestResources = CollectResourceAssets(releases[0]);
+            if (!latestResources.empty()) {
+                optResourcesOnly = (int)menuOpts.size();
+                menuOpts.push_back("Check offline resources only (" + releases[0].tagName + ")");
+            }
 
-        Keyboard relKbd(kbdTitle, menuOpts);
-        int sel = relKbd.Open();
-        if (sel < 0 || sel == optCancel) {
-            return;
+            optSwitchBuild = (int)menuOpts.size();
+            menuOpts.push_back("Switch plugin build (" + targetVariantLabel + ")...");
+
+            optCancel = (int)menuOpts.size();
+            menuOpts.push_back("Cancel");
+
+            std::string kbdTitle = std::string(cfg.variantLabel) + " v" + cfg.currentVersion;
+            if (!installedTag.empty()) kbdTitle += " (Installed: " + installedTag + ")";
+            if (cfg.variantId && targetVariantId != cfg.variantId) {
+                kbdTitle += "\nTarget build: " + targetVariantLabel;
+            } else {
+                kbdTitle += "\nSelect a version to download:";
+            }
+
+            Keyboard relKbd(kbdTitle, menuOpts);
+            sel = relKbd.Open();
+            if (sel < 0 || sel == optCancel) {
+                return;
+            }
+            if (sel == optSwitchBuild) {
+                std::vector<std::string> varOpts;
+                std::vector<size_t> varIdx;
+                for (size_t vi = 0; vi < sizeof(kVariants) / sizeof(kVariants[0]); ++vi) {
+                    bool foundInAny = false;
+                    for (size_t ri = 0; ri < releases.size(); ++ri) {
+                        if (FindPluginAssetForVariant(releases[ri], kVariants[vi].id) != nullptr) {
+                            foundInAny = true;
+                            break;
+                        }
+                    }
+                    if (!foundInAny) continue;
+                    std::string vLabel = kVariants[vi].label;
+                    if (cfg.variantId && std::strcmp(kVariants[vi].id, cfg.variantId) == 0) {
+                        vLabel += " [Current]";
+                    }
+                    if (targetVariantId == kVariants[vi].id) {
+                        vLabel += " *";
+                    }
+                    varOpts.push_back(vLabel);
+                    varIdx.push_back(vi);
+                }
+                int vCancel = (int)varOpts.size();
+                varOpts.push_back("Back");
+                Keyboard varKbd("Select plugin build to install:", varOpts);
+                int vsel = varKbd.Open();
+                if (vsel >= 0 && vsel < vCancel) {
+                    size_t chosenVi = varIdx[(size_t)vsel];
+                    targetVariantId = kVariants[chosenVi].id;
+                    targetVariantLabel = kVariants[chosenVi].label;
+                }
+                continue;
+            }
+            if (optToRelIdx.empty() && sel != optResourcesOnly) {
+                MessageBox("No Updates Found",
+                           "No matching ." + std::string("3gx") + " build for variant '" +
+                           targetVariantId + "' was found on GitHub.",
+                           DialogType::DialogOk)();
+                continue;
+            }
+            break;
         }
 
         bool anyUpdated = false;
@@ -1782,7 +1906,7 @@ namespace
             HandleOfflineResourceUpdates(cfg, releases[0], state, summary, anyUpdated);
         } else {
             const ReleaseInfo &chosen = releases[(size_t)optToRelIdx[(size_t)sel]];
-            const ReleaseAsset *pluginAsset = FindPluginAssetForVariant(chosen, cfg.variantId);
+            const ReleaseAsset *pluginAsset = FindPluginAssetForVariant(chosen, targetVariantId.c_str());
             if (!pluginAsset) {
                 MessageBox("Error", "Selected release has no matching .3gx asset.", DialogType::DialogOk)();
                 return;
@@ -1831,13 +1955,15 @@ namespace
             }
 
             state["plugin_tag"] = chosen.tagName;
-            state["plugin_variant"] = cfg.variantId;
+            state["plugin_variant"] = targetVariantId;
             SaveUpdateState(state);
             anyUpdated = true;
-            summary += "- Plugin: " + chosen.tagName + " -> " + destPath + "\n";
+            summary += "- Plugin (" + targetVariantLabel + "): " + chosen.tagName + " -> " + destPath + "\n";
 
             // Also check offline dictionaries / hosted resources in this release
-            HandleOfflineResourceUpdates(cfg, chosen, state, summary, anyUpdated);
+            if (cfg.isOfflinePlugin || targetVariantId == "n3ds_offline" || targetVariantId == "o3ds_offline") {
+                HandleOfflineResourceUpdates(cfg, chosen, state, summary, anyUpdated);
+            }
         }
 
         if (anyUpdated) {
