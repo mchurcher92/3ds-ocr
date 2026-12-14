@@ -80,339 +80,494 @@ static std::string ReplaceSuffix(const std::string &s, const char *from, const c
     return s.substr(0, s.size() - fl) + to;
 }
 
-enum PosMask : uint16_t {
-    POS_V1     = 1 << 0,
-    POS_V5     = 1 << 1,
-    POS_ADJ_I  = 1 << 2,
-    POS_ADJ_NA = 1 << 3,
-    POS_VK     = 1 << 4,
-    POS_VS     = 1 << 5,
-    POS_V_TE   = 1 << 6,
-    POS_V_DE   = 1 << 7,
-    POS_ANY    = 0xFFFF
+enum PosMask : uint32_t {
+    POS_V1     = 1u << 0,
+    POS_V5U    = 1u << 1,
+    POS_V5K    = 1u << 2,
+    POS_V5K_S  = 1u << 3,
+    POS_V5G    = 1u << 4,
+    POS_V5S    = 1u << 5,
+    POS_V5T    = 1u << 6,
+    POS_V5N    = 1u << 7,
+    POS_V5B    = 1u << 8,
+    POS_V5M    = 1u << 9,
+    POS_V5R    = 1u << 10,
+    POS_VK     = 1u << 11,
+    POS_VS     = 1u << 12,
+    POS_VS_I   = 1u << 13,
+    POS_ADJ_I  = 1u << 14,
+    POS_ADJ_NA = 1u << 15,
+    POS_EXP    = 1u << 16,
+    POS_V_TE   = 1u << 17,
+    POS_V_DE   = 1u << 18,
+    POS_V5_ALL = POS_V5U | POS_V5K | POS_V5K_S | POS_V5G | POS_V5S | POS_V5T |
+                 POS_V5N | POS_V5B | POS_V5M | POS_V5R,
+    POS_ANY    = 0xFFFFFFFFu
 };
 
 struct DeinflectRule {
     const char *kanaIn;
     const char *kanaOut;
     const char *reason;
-    uint16_t reqMask;
-    uint16_t outMask;
+    uint32_t reqMask;
+    uint32_t outMask;
 };
 
 static const DeinflectRule kRules[] = {
-    // -te / -de auxiliary chains
-    {"ても", "て", "even if", POS_ANY, POS_V_TE},
-    {"でも", "で", "even if", POS_ANY, POS_V_DE},
+    // Auxiliary chains (-te / -de attachments)
+    {"ても", "て", "even if (-temo)", POS_ANY, POS_V_TE},
+    {"でも", "で", "even if (-temo)", POS_ANY, POS_V_DE},
     {"ては", "て", "-te wa", POS_ANY, POS_V_TE},
     {"では", "で", "-de wa", POS_ANY, POS_V_DE},
+    {"なくても", "ない", "even if (-temo)", POS_ANY, POS_ADJ_I},
+    {"くても", "い", "even if (-temo)", POS_ANY, POS_ADJ_I},
+
+    {"てくれる", "て", "-te kureru", POS_ANY, POS_V_TE},
+    {"てくれた", "て", "-te kureru, past", POS_ANY, POS_V_TE},
+    {"てくれない", "て", "-te kureru, negative", POS_ANY, POS_V_TE},
+    {"てくれ", "て", "-te kureru, imperative", POS_ANY, POS_V_TE},
+    {"でくれる", "で", "-te kureru", POS_ANY, POS_V_DE},
+    {"でくれた", "で", "-te kureru, past", POS_ANY, POS_V_DE},
+    {"でくれない", "で", "-te kureru, negative", POS_ANY, POS_V_DE},
+    {"でくれ", "で", "-te kureru, imperative", POS_ANY, POS_V_DE},
+
     {"ている", "て", "continuous", POS_ANY, POS_V_TE},
-    {"ていた", "て", "continuous past", POS_ANY, POS_V_TE},
-    {"ていない", "て", "continuous neg", POS_ANY, POS_V_TE},
-    {"ていなかった", "て", "continuous neg past", POS_ANY, POS_V_TE},
-    {"ています", "て", "continuous polite", POS_ANY, POS_V_TE},
-    {"ていました", "て", "continuous polite past", POS_ANY, POS_V_TE},
-    {"ていません", "て", "continuous polite neg", POS_ANY, POS_V_TE},
-    {"てる", "て", "continuous", POS_ANY, POS_V_TE},
-    {"てた", "て", "continuous past", POS_ANY, POS_V_TE},
-    {"てない", "て", "continuous neg", POS_ANY, POS_V_TE},
-    {"てなかった", "て", "continuous neg past", POS_ANY, POS_V_TE},
+    {"ていた", "て", "continuous, past", POS_ANY, POS_V_TE},
+    {"ていない", "て", "continuous, negative", POS_ANY, POS_V_TE},
+    {"ていなかった", "て", "continuous, negative past", POS_ANY, POS_V_TE},
+    {"ています", "て", "continuous, polite", POS_ANY, POS_V_TE},
+    {"ていました", "て", "continuous, polite past", POS_ANY, POS_V_TE},
+    {"ていません", "て", "continuous, polite negative", POS_ANY, POS_V_TE},
     {"ておる", "て", "continuous (humble)", POS_ANY, POS_V_TE},
     {"ており", "て", "continuous (humble)", POS_ANY, POS_V_TE},
-    {"ております", "て", "continuous polite", POS_ANY, POS_V_TE},
+    {"ております", "て", "continuous (humble), polite", POS_ANY, POS_V_TE},
+    {"ておりました", "て", "continuous (humble), polite past", POS_ANY, POS_V_TE},
+    {"ておりません", "て", "continuous (humble), polite negative", POS_ANY, POS_V_TE},
+    {"てる", "て", "continuous", POS_ANY, POS_V_TE},
+    {"てた", "て", "continuous, past", POS_ANY, POS_V_TE},
+    {"てない", "て", "continuous, negative", POS_ANY, POS_V_TE},
+    {"てなかった", "て", "continuous, negative past", POS_ANY, POS_V_TE},
     {"でいる", "で", "continuous", POS_ANY, POS_V_DE},
-    {"でいた", "で", "continuous past", POS_ANY, POS_V_DE},
-    {"でいない", "で", "continuous neg", POS_ANY, POS_V_DE},
-    {"でいなかった", "で", "continuous neg past", POS_ANY, POS_V_DE},
-    {"でいます", "で", "continuous polite", POS_ANY, POS_V_DE},
-    {"でいました", "で", "continuous polite past", POS_ANY, POS_V_DE},
-    {"でいません", "で", "continuous polite neg", POS_ANY, POS_V_DE},
+    {"でいた", "で", "continuous, past", POS_ANY, POS_V_DE},
+    {"でいない", "で", "continuous, negative", POS_ANY, POS_V_DE},
+    {"でいなかった", "で", "continuous, negative past", POS_ANY, POS_V_DE},
+    {"でいます", "で", "continuous, polite", POS_ANY, POS_V_DE},
+    {"でいました", "で", "continuous, polite past", POS_ANY, POS_V_DE},
+    {"でおる", "で", "continuous (humble)", POS_ANY, POS_V_DE},
+    {"でおり", "で", "continuous (humble)", POS_ANY, POS_V_DE},
+    {"でおります", "で", "continuous (humble), polite", POS_ANY, POS_V_DE},
+    {"でおりました", "で", "continuous (humble), polite past", POS_ANY, POS_V_DE},
     {"でる", "で", "continuous", POS_ANY, POS_V_DE},
-    {"でた", "で", "continuous past", POS_ANY, POS_V_DE},
-    {"でない", "で", "continuous neg", POS_ANY, POS_V_DE},
-    {"でなかった", "で", "continuous neg past", POS_ANY, POS_V_DE},
-    {"てくれる", "て", "-te kureru", POS_ANY, POS_V_TE},
-    {"てくれた", "て", "-te kureru past", POS_ANY, POS_V_TE},
-    {"てくれない", "て", "-te kureru neg", POS_ANY, POS_V_TE},
-    {"てくれ", "て", "-te kureru imp", POS_ANY, POS_V_TE},
-    {"でくれる", "で", "-te kureru", POS_ANY, POS_V_DE},
-    {"でくれた", "で", "-te kureru past", POS_ANY, POS_V_DE},
-    {"てください", "て", "polite request", POS_ANY, POS_V_TE},
-    {"でください", "で", "polite request", POS_ANY, POS_V_DE},
+    {"でた", "で", "continuous, past", POS_ANY, POS_V_DE},
+    {"でない", "で", "continuous, negative", POS_ANY, POS_V_DE},
+    {"でなかった", "で", "continuous, negative past", POS_ANY, POS_V_DE},
+
+    {"てくださる", "て", "-te kudasaru", POS_ANY, POS_V_TE},
+    {"てくださり", "て", "-te kudasaru", POS_ANY, POS_V_TE},
+    {"てくださった", "て", "-te kudasaru, past", POS_ANY, POS_V_TE},
+    {"てください", "て", "polite request (-te kudasai)", POS_ANY, POS_V_TE},
+    {"でくださる", "で", "-te kudasaru", POS_ANY, POS_V_DE},
+    {"でくださり", "で", "-te kudasaru", POS_ANY, POS_V_DE},
+    {"でくださった", "で", "-te kudasaru, past", POS_ANY, POS_V_DE},
+    {"でください", "で", "polite request (-te kudasai)", POS_ANY, POS_V_DE},
+
     {"ていく", "て", "-te iku", POS_ANY, POS_V_TE},
-    {"ていった", "て", "-te iku past", POS_ANY, POS_V_TE},
+    {"ていった", "て", "-te iku, past", POS_ANY, POS_V_TE},
+    {"ていかない", "て", "-te iku, negative", POS_ANY, POS_V_TE},
     {"てく", "て", "-te iku", POS_ANY, POS_V_TE},
+    {"てった", "て", "-te iku, past", POS_ANY, POS_V_TE},
     {"でいく", "で", "-te iku", POS_ANY, POS_V_DE},
+    {"でいった", "で", "-te iku, past", POS_ANY, POS_V_DE},
+    {"でく", "で", "-te iku", POS_ANY, POS_V_DE},
+
     {"てくる", "て", "-te kuru", POS_ANY, POS_V_TE},
-    {"てきた", "て", "-te kuru past", POS_ANY, POS_V_TE},
-    {"てこない", "て", "-te kuru neg", POS_ANY, POS_V_TE},
+    {"てきた", "て", "-te kuru, past", POS_ANY, POS_V_TE},
+    {"てこない", "て", "-te kuru, negative", POS_ANY, POS_V_TE},
     {"でくる", "で", "-te kuru", POS_ANY, POS_V_DE},
-    {"できた", "で", "-te kuru past", POS_ANY, POS_V_DE},
-    {"てしまう", "て", "completion", POS_ANY, POS_V_TE},
-    {"てしまった", "て", "completion past", POS_ANY, POS_V_TE},
-    {"ちゃう", "て", "completion", POS_ANY, POS_V_TE},
-    {"ちゃった", "て", "completion past", POS_ANY, POS_V_TE},
-    {"でしまう", "で", "completion", POS_ANY, POS_V_DE},
-    {"でしまった", "で", "completion past", POS_ANY, POS_V_DE},
-    {"じゃう", "で", "completion", POS_ANY, POS_V_DE},
-    {"じゃった", "で", "completion past", POS_ANY, POS_V_DE},
-    {"ておく", "て", "preparatory", POS_ANY, POS_V_TE},
-    {"ておいた", "て", "preparatory past", POS_ANY, POS_V_TE},
-    {"とく", "て", "preparatory", POS_ANY, POS_V_TE},
-    {"といた", "て", "preparatory past", POS_ANY, POS_V_TE},
-    {"てみる", "て", "try (-te miru)", POS_ANY, POS_V_TE},
-    {"てみた", "て", "try past", POS_ANY, POS_V_TE},
-    {"てみない", "て", "try neg", POS_ANY, POS_V_TE},
-    {"でみる", "で", "try (-te miru)", POS_ANY, POS_V_DE},
-    {"でみた", "で", "try past", POS_ANY, POS_V_DE},
+    {"できた", "で", "-te kuru, past", POS_ANY, POS_V_DE},
 
-    // Polite (-masu / -mashita / -masen / -mashou)
-    {"ました", "る", "polite past", POS_ANY, POS_V1},
-    {"ました", "する", "polite past", POS_ANY, POS_VS},
-    {"ました", "くる", "polite past", POS_ANY, POS_VK},
-    {"ませんでした", "る", "polite past neg", POS_ANY, POS_V1},
-    {"ませんでした", "する", "polite past neg", POS_ANY, POS_VS},
-    {"ません", "る", "polite neg", POS_ANY, POS_V1},
-    {"ません", "する", "polite neg", POS_ANY, POS_VS},
-    {"ます", "る", "polite", POS_ANY, POS_V1},
-    {"ます", "する", "polite", POS_ANY, POS_VS},
-    {"ましょう", "る", "polite volitional", POS_ANY, POS_V1},
-    {"ましょう", "する", "polite volitional", POS_ANY, POS_VS},
+    {"てしまう", "て", "completion (-te shimau)", POS_ANY, POS_V_TE},
+    {"てしまった", "て", "completion (-te shimau), past", POS_ANY, POS_V_TE},
+    {"ちゃう", "て", "completion (-te shimau)", POS_ANY, POS_V_TE},
+    {"ちゃった", "て", "completion (-te shimau), past", POS_ANY, POS_V_TE},
+    {"でしまう", "で", "completion (-te shimau)", POS_ANY, POS_V_DE},
+    {"でしまった", "で", "completion (-te shimau), past", POS_ANY, POS_V_DE},
+    {"じゃう", "で", "completion (-te shimau)", POS_ANY, POS_V_DE},
+    {"じゃった", "で", "completion (-te shimau), past", POS_ANY, POS_V_DE},
 
-    {"いました", "う", "polite past", POS_ANY, POS_V5},
-    {"きました", "く", "polite past", POS_ANY, POS_V5},
-    {"きました", "くる", "polite past", POS_ANY, POS_VK},
-    {"ぎました", "ぐ", "polite past", POS_ANY, POS_V5},
-    {"しました", "す", "polite past", POS_ANY, POS_V5},
-    {"しました", "する", "polite past", POS_ANY, POS_VS},
-    {"ちました", "つ", "polite past", POS_ANY, POS_V5},
-    {"にました", "ぬ", "polite past", POS_ANY, POS_V5},
-    {"びました", "ぶ", "polite past", POS_ANY, POS_V5},
-    {"みました", "む", "polite past", POS_ANY, POS_V5},
-    {"りました", "る", "polite past", POS_ANY, POS_V5},
+    {"ておく", "て", "preparatory (-te oku)", POS_ANY, POS_V_TE},
+    {"ておいた", "て", "preparatory (-te oku), past", POS_ANY, POS_V_TE},
+    {"とく", "て", "preparatory (-te oku)", POS_ANY, POS_V_TE},
+    {"といた", "て", "preparatory (-te oku), past", POS_ANY, POS_V_TE},
+    {"でおく", "で", "preparatory (-te oku)", POS_ANY, POS_V_DE},
+    {"どく", "で", "preparatory (-te oku)", POS_ANY, POS_V_DE},
 
-    {"いません", "う", "polite neg", POS_ANY, POS_V5},
-    {"きません", "く", "polite neg", POS_ANY, POS_V5},
-    {"きません", "くる", "polite neg", POS_ANY, POS_VK},
-    {"ぎません", "ぐ", "polite neg", POS_ANY, POS_V5},
-    {"しません", "す", "polite neg", POS_ANY, POS_V5},
-    {"しません", "する", "polite neg", POS_ANY, POS_VS},
-    {"ちません", "つ", "polite neg", POS_ANY, POS_V5},
-    {"にません", "ぬ", "polite neg", POS_ANY, POS_V5},
-    {"びません", "ぶ", "polite neg", POS_ANY, POS_V5},
-    {"みません", "む", "polite neg", POS_ANY, POS_V5},
-    {"りません", "る", "polite neg", POS_ANY, POS_V5},
+    {"てみる", "て", "-te miru", POS_ANY, POS_V_TE},
+    {"てみた", "て", "-te miru, past", POS_ANY, POS_V_TE},
+    {"てみない", "て", "-te miru, negative", POS_ANY, POS_V_TE},
+    {"でみる", "で", "-te miru", POS_ANY, POS_V_DE},
+    {"でみた", "で", "-te miru, past", POS_ANY, POS_V_DE},
 
-    {"いませんでした", "う", "polite past neg", POS_ANY, POS_V5},
-    {"きませんでした", "く", "polite past neg", POS_ANY, POS_V5},
-    {"ぎませんでした", "ぐ", "polite past neg", POS_ANY, POS_V5},
-    {"しませんでした", "す", "polite past neg", POS_ANY, POS_V5},
-    {"しませんでした", "する", "polite past neg", POS_ANY, POS_VS},
-    {"ちませんでした", "つ", "polite past neg", POS_ANY, POS_V5},
-    {"にませんでした", "ぬ", "polite past neg", POS_ANY, POS_V5},
-    {"びませんでした", "ぶ", "polite past neg", POS_ANY, POS_V5},
-    {"みませんでした", "む", "polite past neg", POS_ANY, POS_V5},
-    {"りませんでした", "る", "polite past neg", POS_ANY, POS_V5},
+    {"てあげる", "て", "-te ageru", POS_ANY, POS_V_TE},
+    {"てあげた", "て", "-te ageru, past", POS_ANY, POS_V_TE},
+    {"であげる", "で", "-te ageru", POS_ANY, POS_V_DE},
+    {"であげた", "で", "-te ageru, past", POS_ANY, POS_V_DE},
 
-    {"います", "う", "polite", POS_ANY, POS_V5},
-    {"きます", "く", "polite", POS_ANY, POS_V5},
-    {"きます", "くる", "polite", POS_ANY, POS_VK},
-    {"ぎます", "ぐ", "polite", POS_ANY, POS_V5},
-    {"します", "す", "polite", POS_ANY, POS_V5},
-    {"します", "する", "polite", POS_ANY, POS_VS},
-    {"ちます", "つ", "polite", POS_ANY, POS_V5},
-    {"にます", "ぬ", "polite", POS_ANY, POS_V5},
-    {"びます", "ぶ", "polite", POS_ANY, POS_V5},
-    {"みます", "む", "polite", POS_ANY, POS_V5},
-    {"ります", "る", "polite", POS_ANY, POS_V5},
+    {"てもらう", "て", "-te morau", POS_ANY, POS_V_TE},
+    {"てもらった", "て", "-te morau, past", POS_ANY, POS_V_TE},
+    {"でもらう", "で", "-te morau", POS_ANY, POS_V_DE},
+    {"でもらった", "で", "-te morau, past", POS_ANY, POS_V_DE},
 
-    // i-adjective & na-adjective
-    {"くなかった", "い", "i-adj neg past", POS_ANY, POS_ADJ_I},
-    {"くない", "い", "i-adj neg", POS_ANY, POS_ADJ_I},
-    {"かった", "い", "i-adj past", POS_ANY, POS_ADJ_I},
-    {"くて", "い", "i-adj te", POS_ANY, POS_ADJ_I},
-    {"くても", "い", "even if", POS_ANY, POS_ADJ_I},
-    {"かったら", "い", "i-adj cond", POS_ANY, POS_ADJ_I},
-    {"ければ", "い", "i-adj ba", POS_ANY, POS_ADJ_I},
-    {"く", "い", "i-adj adv", POS_ANY, POS_ADJ_I},
-    {"そう", "い", "looks like", POS_ANY, POS_ADJ_I},
-    {"すぎる", "い", "too much", POS_ANY, POS_ADJ_I},
-    {"な", "", "na-adj", POS_ANY, POS_ADJ_NA},
+    {"てほしい", "て", "desiderative", POS_ANY, POS_V_TE},
+    {"てほしかった", "て", "desiderative, past", POS_ANY, POS_V_TE},
+    {"でほしい", "で", "desiderative", POS_ANY, POS_V_DE},
 
-    // Negative / Past / Te-form
-    {"なかった", "る", "past neg", POS_ANY, POS_V1},
-    {"わなかった", "う", "past neg", POS_ANY, POS_V5},
-    {"かなかった", "く", "past neg", POS_ANY, POS_V5},
-    {"がなかった", "ぐ", "past neg", POS_ANY, POS_V5},
-    {"さなかった", "す", "past neg", POS_ANY, POS_V5},
-    {"たなかった", "つ", "past neg", POS_ANY, POS_V5},
-    {"ななかった", "ぬ", "past neg", POS_ANY, POS_V5},
-    {"ばなかった", "ぶ", "past neg", POS_ANY, POS_V5},
-    {"まなかった", "む", "past neg", POS_ANY, POS_V5},
-    {"らなかった", "る", "past neg", POS_ANY, POS_V5},
-    {"しなかった", "する", "past neg", POS_ANY, POS_VS},
-    {"こなかった", "くる", "past neg", POS_ANY, POS_VK},
-
-    {"ない", "る", "neg", POS_ANY, POS_V1},
-    {"わない", "う", "neg", POS_ANY, POS_V5},
-    {"かない", "く", "neg", POS_ANY, POS_V5},
-    {"がない", "ぐ", "neg", POS_ANY, POS_V5},
-    {"さない", "す", "neg", POS_ANY, POS_V5},
-    {"たない", "つ", "neg", POS_ANY, POS_V5},
-    {"なない", "ぬ", "neg", POS_ANY, POS_V5},
-    {"ばない", "ぶ", "neg", POS_ANY, POS_V5},
-    {"まない", "む", "neg", POS_ANY, POS_V5},
-    {"らない", "る", "neg", POS_ANY, POS_V5},
-    {"しない", "する", "neg", POS_ANY, POS_VS},
-    {"こない", "くる", "neg", POS_ANY, POS_VK},
-
-    {"ず", "る", "neg (-zu)", POS_ANY, POS_V1},
-    {"わず", "う", "neg (-zu)", POS_ANY, POS_V5},
-    {"かず", "く", "neg (-zu)", POS_ANY, POS_V5},
-    {"がず", "ぐ", "neg (-zu)", POS_ANY, POS_V5},
-    {"さず", "す", "neg (-zu)", POS_ANY, POS_V5},
-    {"たず", "つ", "neg (-zu)", POS_ANY, POS_V5},
-    {"まず", "む", "neg (-zu)", POS_ANY, POS_V5},
-    {"らず", "る", "neg (-zu)", POS_ANY, POS_V5},
-    {"せず", "する", "neg (-zu)", POS_ANY, POS_VS},
-
-    {"った", "う", "past", POS_ANY, POS_V5},
-    {"った", "つ", "past", POS_ANY, POS_V5},
-    {"った", "る", "past", POS_ANY, POS_V5},
-    {"いた", "く", "past", POS_ANY, POS_V5},
-    {"いだ", "ぐ", "past", POS_ANY, POS_V5},
-    {"した", "す", "past", POS_ANY, POS_V5},
-    {"した", "する", "past", POS_ANY, POS_VS},
-    {"んだ", "ぬ", "past", POS_ANY, POS_V5},
-    {"んだ", "ぶ", "past", POS_ANY, POS_V5},
-    {"んだ", "む", "past", POS_ANY, POS_V5},
-    {"た", "る", "past", POS_ANY, POS_V1},
-    {"きた", "くる", "past", POS_ANY, POS_VK},
-
-    {"って", "う", "te-form", POS_V_TE, POS_V5},
-    {"って", "つ", "te-form", POS_V_TE, POS_V5},
-    {"って", "る", "te-form", POS_V_TE, POS_V5},
-    {"いて", "く", "te-form", POS_V_TE, POS_V5},
-    {"いで", "ぐ", "te-form", POS_V_DE, POS_V5},
-    {"して", "す", "te-form", POS_V_TE, POS_V5},
-    {"して", "する", "te-form", POS_V_TE, POS_VS},
-    {"んで", "ぬ", "te-form", POS_V_DE, POS_V5},
-    {"んで", "ぶ", "te-form", POS_V_DE, POS_V5},
-    {"んで", "む", "te-form", POS_V_DE, POS_V5},
+    // Te-form / De-form to base
+    {"して", "す", "te-form", POS_V_TE, POS_V5S},
+    {"して", "", "suru, te-form", POS_V_TE, POS_VS},
+    {"いて", "く", "te-form", POS_V_TE, POS_V5K},
+    {"いで", "ぐ", "te-form", POS_V_DE, POS_V5G},
+    {"って", "う", "te-form", POS_V_TE, POS_V5U},
+    {"って", "つ", "te-form", POS_V_TE, POS_V5T},
+    {"って", "る", "te-form", POS_V_TE, POS_V5R},
+    {"って", "く", "te-form", POS_V_TE, POS_V5K_S},
+    {"んで", "む", "te-form", POS_V_DE, POS_V5M},
+    {"んで", "ぶ", "te-form", POS_V_DE, POS_V5B},
+    {"んで", "ぬ", "te-form", POS_V_DE, POS_V5N},
     {"て", "る", "te-form", POS_V_TE, POS_V1},
-    {"きて", "くる", "te-form", POS_V_TE, POS_VK},
+    {"くて", "い", "te-form", POS_V_TE, POS_ADJ_I},
 
-    // Passive / Causative / Potential / Conditional / Volitional / Desire / Imperative
-    {"られる", "る", "potential/passive", POS_V1, POS_V1},
-    {"れる", "る", "potential/passive", POS_V1, POS_V1},
-    {"われる", "う", "passive", POS_V1, POS_V5},
-    {"かれる", "く", "passive", POS_V1, POS_V5},
-    {"がれる", "ぐ", "passive", POS_V1, POS_V5},
-    {"される", "す", "passive", POS_V1, POS_V5},
-    {"される", "する", "passive", POS_V1, POS_VS},
-    {"たれる", "つ", "passive", POS_V1, POS_V5},
-    {"なれる", "ぬ", "passive", POS_V1, POS_V5},
-    {"ばれる", "ぶ", "passive", POS_V1, POS_V5},
-    {"まれる", "む", "passive", POS_V1, POS_V5},
-    {"られる", "る", "passive", POS_V1, POS_V5},
-    {"こられる", "くる", "potential/passive", POS_V1, POS_VK},
+    // Past / Ta-form to base
+    {"した", "す", "past", POS_ANY, POS_V5S},
+    {"した", "", "suru, past", POS_ANY, POS_VS},
+    {"いた", "く", "past", POS_ANY, POS_V5K},
+    {"いだ", "ぐ", "past", POS_ANY, POS_V5G},
+    {"った", "う", "past", POS_ANY, POS_V5U},
+    {"った", "つ", "past", POS_ANY, POS_V5T},
+    {"った", "る", "past", POS_ANY, POS_V5R},
+    {"った", "く", "past", POS_ANY, POS_V5K_S},
+    {"んだ", "む", "past", POS_ANY, POS_V5M},
+    {"んだ", "ぶ", "past", POS_ANY, POS_V5B},
+    {"んだ", "ぬ", "past", POS_ANY, POS_V5N},
+    {"た", "る", "past", POS_ANY, POS_V1},
+    {"かった", "い", "past", POS_ANY, POS_ADJ_I},
 
-    {"させる", "る", "causative", POS_V1, POS_V1},
-    {"させる", "する", "causative", POS_V1, POS_VS},
-    {"わせる", "う", "causative", POS_V1, POS_V5},
-    {"かせる", "く", "causative", POS_V1, POS_V5},
-    {"がせる", "ぐ", "causative", POS_V1, POS_V5},
-    {"させる", "す", "causative", POS_V1, POS_V5},
-    {"たせる", "つ", "causative", POS_V1, POS_V5},
-    {"なせる", "ぬ", "causative", POS_V1, POS_V5},
-    {"ばせる", "ぶ", "causative", POS_V1, POS_V5},
-    {"ませる", "む", "causative", POS_V1, POS_V5},
-    {"らせる", "る", "causative", POS_V1, POS_V5},
-    {"こさせる", "くる", "causative", POS_V1, POS_VK},
+    // Standalone irregular Suru verb forms (maps to 'する' with POS_VS_I)
+    {"しても", "する", "te-form, even if (-temo)", POS_ANY, POS_VS_I},
+    {"しなくても", "する", "negative, even if (-temo)", POS_ANY, POS_VS_I},
+    {"して", "する", "te-form", POS_ANY, POS_VS_I},
+    {"した", "する", "past", POS_ANY, POS_VS_I},
+    {"しない", "する", "negative", POS_ANY, POS_VS_I},
+    {"しなかった", "する", "negative past", POS_ANY, POS_VS_I},
+    {"します", "する", "polite", POS_ANY, POS_VS_I},
+    {"しました", "する", "polite past", POS_ANY, POS_VS_I},
+    {"しません", "する", "polite negative", POS_ANY, POS_VS_I},
+    {"しませんでした", "する", "polite neg past", POS_ANY, POS_VS_I},
+    {"しよう", "する", "volitional", POS_ANY, POS_VS_I},
+    {"すれば", "する", "conditional (-eba)", POS_ANY, POS_VS_I},
+    {"したら", "する", "conditional (-tara)", POS_ANY, POS_VS_I},
+    {"しろ", "する", "imperative", POS_ANY, POS_VS_I},
+    {"せよ", "する", "imperative", POS_ANY, POS_VS_I},
+    {"される", "する", "passive", POS_ANY, POS_VS_I},
+    {"された", "する", "passive past", POS_ANY, POS_VS_I},
+    {"されない", "する", "passive negative", POS_ANY, POS_VS_I},
+    {"されなかった", "する", "passive neg past", POS_ANY, POS_VS_I},
+    {"させる", "する", "causative", POS_ANY, POS_VS_I},
+    {"させた", "する", "causative past", POS_ANY, POS_VS_I},
+    {"させない", "する", "causative negative", POS_ANY, POS_VS_I},
+    {"させられる", "する", "causative-passive", POS_ANY, POS_VS_I},
+    {"させられた", "する", "causative-passive past", POS_ANY, POS_VS_I},
+    {"したい", "する", "desiderative (-tai)", POS_ANY, POS_VS_I},
+    {"したかった", "する", "desiderative past", POS_ANY, POS_VS_I},
+    {"したくない", "する", "desiderative neg", POS_ANY, POS_VS_I},
+    {"しそう", "する", "seeming (-sou)", POS_ANY, POS_VS_I},
+    {"しすぎる", "する", "excessive (-sugiru)", POS_ANY, POS_VS_I},
+    {"しすぎた", "する", "excessive past", POS_ANY, POS_VS_I},
 
-    {"える", "う", "potential", POS_V1, POS_V5},
-    {"ける", "く", "potential", POS_V1, POS_V5},
-    {"げる", "ぐ", "potential", POS_V1, POS_V5},
-    {"せる", "す", "potential", POS_V1, POS_V5},
-    {"てる", "つ", "potential", POS_V1, POS_V5},
-    {"ねる", "ぬ", "potential", POS_V1, POS_V5},
-    {"べる", "ぶ", "potential", POS_V1, POS_V5},
-    {"める", "む", "potential", POS_V1, POS_V5},
-    {"れる", "る", "potential", POS_V1, POS_V5},
+    // Suru verb forms (root noun marked with POS_VS)
+    {"しても", "", "suru, te-form, even if (-temo)", POS_ANY, POS_VS},
+    {"しなくても", "", "suru, negative, even if (-temo)", POS_ANY, POS_VS},
+    {"する", "", "suru", POS_ANY, POS_VS},
+    {"しない", "", "suru, negative", POS_ANY, POS_VS},
+    {"しなかった", "", "suru, negative past", POS_ANY, POS_VS},
+    {"します", "", "suru, polite", POS_ANY, POS_VS},
+    {"しました", "", "suru, polite past", POS_ANY, POS_VS},
+    {"しません", "", "suru, polite negative", POS_ANY, POS_VS},
+    {"しませんでした", "", "suru, polite neg past", POS_ANY, POS_VS},
+    {"しよう", "", "suru, volitional", POS_ANY, POS_VS},
+    {"すれば", "", "suru, conditional (-eba)", POS_ANY, POS_VS},
+    {"したら", "", "suru, conditional (-tara)", POS_ANY, POS_VS},
+    {"しろ", "", "suru, imperative", POS_ANY, POS_VS},
+    {"せよ", "", "suru, imperative", POS_ANY, POS_VS},
+    {"できる", "", "suru, potential", POS_ANY, POS_VS},
+    {"できた", "", "suru, potential past", POS_ANY, POS_VS},
+    {"できない", "", "suru, potential negative", POS_ANY, POS_VS},
+    {"できなかった", "", "suru, potential neg past", POS_ANY, POS_VS},
+    {"できます", "", "suru, potential polite", POS_ANY, POS_VS},
+    {"できました", "", "suru, potential polite past", POS_ANY, POS_VS},
+    {"できません", "", "suru, potential polite neg", POS_ANY, POS_VS},
+    {"される", "", "suru, passive", POS_ANY, POS_VS},
+    {"された", "", "suru, passive past", POS_ANY, POS_VS},
+    {"されない", "", "suru, passive negative", POS_ANY, POS_VS},
+    {"されなかった", "", "suru, passive neg past", POS_ANY, POS_VS},
+    {"されます", "", "suru, passive polite", POS_ANY, POS_VS},
+    {"されました", "", "suru, passive polite past", POS_ANY, POS_VS},
+    {"させる", "", "suru, causative", POS_ANY, POS_VS},
+    {"させた", "", "suru, causative past", POS_ANY, POS_VS},
+    {"させない", "", "suru, causative negative", POS_ANY, POS_VS},
+    {"させられる", "", "suru, causative-passive", POS_ANY, POS_VS},
+    {"させられた", "", "suru, causative-passive past", POS_ANY, POS_VS},
+    {"したい", "", "suru, desiderative (-tai)", POS_ANY, POS_VS},
+    {"したかった", "", "suru, desiderative past", POS_ANY, POS_VS},
+    {"したくない", "", "suru, desiderative neg", POS_ANY, POS_VS},
+    {"しそう", "", "suru, seeming (-sou)", POS_ANY, POS_VS},
+    {"しすぎる", "", "suru, excessive (-sugiru)", POS_ANY, POS_VS},
+    {"しすぎた", "", "suru, excessive past", POS_ANY, POS_VS},
 
-    {"たい", "る", "desire", POS_ADJ_I, POS_V1},
-    {"いたい", "う", "desire", POS_ADJ_I, POS_V5},
-    {"きたい", "く", "desire", POS_ADJ_I, POS_V5},
-    {"ぎたい", "ぐ", "desire", POS_ADJ_I, POS_V5},
-    {"したい", "す", "desire", POS_ADJ_I, POS_V5},
-    {"したい", "する", "desire", POS_ADJ_I, POS_VS},
-    {"ちたい", "つ", "desire", POS_ADJ_I, POS_V5},
-    {"にたい", "ぬ", "desire", POS_ADJ_I, POS_V5},
-    {"びたい", "ぶ", "desire", POS_ADJ_I, POS_V5},
-    {"みたい", "む", "desire", POS_ADJ_I, POS_V5},
-    {"りたい", "る", "desire", POS_ADJ_I, POS_V5},
-    {"きたい", "くる", "desire", POS_ADJ_I, POS_VK},
+    // Negative forms
+    {"さない", "す", "negative", POS_ANY, POS_V5S},
+    {"さなかった", "す", "negative past", POS_ANY, POS_V5S},
+    {"かない", "く", "negative", POS_ANY, POS_V5K},
+    {"かなかった", "く", "negative past", POS_ANY, POS_V5K},
+    {"がない", "ぐ", "negative", POS_ANY, POS_V5G},
+    {"がなかった", "ぐ", "negative past", POS_ANY, POS_V5G},
+    {"たない", "つ", "negative", POS_ANY, POS_V5T},
+    {"たなかった", "つ", "negative past", POS_ANY, POS_V5T},
+    {"わない", "う", "negative", POS_ANY, POS_V5U},
+    {"わなかった", "う", "negative past", POS_ANY, POS_V5U},
+    {"らない", "る", "negative", POS_ANY, POS_V5R},
+    {"らなかった", "る", "negative past", POS_ANY, POS_V5R},
+    {"まない", "む", "negative", POS_ANY, POS_V5M},
+    {"まなかった", "む", "negative past", POS_ANY, POS_V5M},
+    {"ばない", "ぶ", "negative", POS_ANY, POS_V5B},
+    {"ばなかった", "ぶ", "negative past", POS_ANY, POS_V5B},
+    {"ない", "る", "negative", POS_ANY, POS_V1},
+    {"なかった", "る", "negative past", POS_ANY, POS_V1},
+    {"くない", "い", "negative", POS_ANY, POS_ADJ_I},
+    {"くなかった", "い", "negative past", POS_ANY, POS_ADJ_I},
+    {"ず", "る", "negative (-zu)", POS_ANY, POS_V1},
+    {"わず", "う", "negative (-zu)", POS_ANY, POS_V5U},
+    {"かず", "く", "negative (-zu)", POS_ANY, POS_V5K},
+    {"がず", "ぐ", "negative (-zu)", POS_ANY, POS_V5G},
+    {"さず", "す", "negative (-zu)", POS_ANY, POS_V5S},
+    {"たず", "つ", "negative (-zu)", POS_ANY, POS_V5T},
+    {"まず", "む", "negative (-zu)", POS_ANY, POS_V5M},
+    {"らず", "る", "negative (-zu)", POS_ANY, POS_V5R},
+    {"せず", "する", "negative (-zu)", POS_ANY, POS_VS_I},
 
-    {"れば", "る", "conditional", POS_ANY, POS_V1},
-    {"えば", "う", "conditional", POS_ANY, POS_V5},
-    {"けば", "く", "conditional", POS_ANY, POS_V5},
-    {"げば", "ぐ", "conditional", POS_ANY, POS_V5},
-    {"せば", "す", "conditional", POS_ANY, POS_V5},
-    {"すれば", "する", "conditional", POS_ANY, POS_VS},
-    {"てば", "つ", "conditional", POS_ANY, POS_V5},
-    {"ねば", "ぬ", "conditional", POS_ANY, POS_V5},
-    {"べば", "ぶ", "conditional", POS_ANY, POS_V5},
-    {"めば", "む", "conditional", POS_ANY, POS_V5},
-    {"くれば", "くる", "conditional", POS_ANY, POS_VK},
-    {"たら", "た", "conditional", POS_ANY, POS_ANY},
-    {"だら", "だ", "conditional", POS_ANY, POS_ANY},
+    // Polite forms
+    {"します", "す", "polite", POS_ANY, POS_V5S},
+    {"しました", "す", "polite past", POS_ANY, POS_V5S},
+    {"しません", "す", "polite negative", POS_ANY, POS_V5S},
+    {"しませんでした", "す", "polite neg past", POS_ANY, POS_V5S},
+    {"きます", "く", "polite", POS_ANY, POS_V5K},
+    {"きました", "く", "polite past", POS_ANY, POS_V5K},
+    {"きません", "く", "polite negative", POS_ANY, POS_V5K},
+    {"ぎます", "ぐ", "polite", POS_ANY, POS_V5G},
+    {"ぎました", "ぐ", "polite past", POS_ANY, POS_V5G},
+    {"ぎません", "ぐ", "polite negative", POS_ANY, POS_V5G},
+    {"ちます", "つ", "polite", POS_ANY, POS_V5T},
+    {"ちました", "つ", "polite past", POS_ANY, POS_V5T},
+    {"ちません", "つ", "polite negative", POS_ANY, POS_V5T},
+    {"います", "う", "polite", POS_ANY, POS_V5U},
+    {"いました", "う", "polite past", POS_ANY, POS_V5U},
+    {"いません", "う", "polite negative", POS_ANY, POS_V5U},
+    {"ります", "る", "polite", POS_ANY, POS_V5R},
+    {"りました", "る", "polite past", POS_ANY, POS_V5R},
+    {"りません", "る", "polite negative", POS_ANY, POS_V5R},
+    {"みます", "む", "polite", POS_ANY, POS_V5M},
+    {"みました", "む", "polite past", POS_ANY, POS_V5M},
+    {"みません", "む", "polite negative", POS_ANY, POS_V5M},
+    {"びます", "ぶ", "polite", POS_ANY, POS_V5B},
+    {"びました", "ぶ", "polite past", POS_ANY, POS_V5B},
+    {"びません", "ぶ", "polite negative", POS_ANY, POS_V5B},
+    {"ます", "る", "polite", POS_ANY, POS_V1},
+    {"ました", "る", "polite past", POS_ANY, POS_V1},
+    {"ません", "る", "polite negative", POS_ANY, POS_V1},
+    {"ませんでした", "る", "polite neg past", POS_ANY, POS_V1},
+    {"ましょう", "る", "polite volitional", POS_ANY, POS_V1},
+    {"ましょう", "する", "polite volitional", POS_ANY, POS_VS_I},
 
+    // Volitional forms
+    {"そう", "す", "volitional", POS_ANY, POS_V5S},
+    {"こう", "く", "volitional", POS_ANY, POS_V5K},
+    {"ごう", "ぐ", "volitional", POS_ANY, POS_V5G},
+    {"とう", "つ", "volitional", POS_ANY, POS_V5T},
+    {"おう", "う", "volitional", POS_ANY, POS_V5U},
+    {"ろう", "る", "volitional", POS_ANY, POS_V5R},
+    {"もう", "む", "volitional", POS_ANY, POS_V5M},
+    {"ぼう", "ぶ", "volitional", POS_ANY, POS_V5B},
     {"よう", "る", "volitional", POS_ANY, POS_V1},
-    {"おう", "う", "volitional", POS_ANY, POS_V5},
-    {"こう", "く", "volitional", POS_ANY, POS_V5},
-    {"ごう", "ぐ", "volitional", POS_ANY, POS_V5},
-    {"そう", "す", "volitional", POS_ANY, POS_V5},
-    {"しよう", "する", "volitional", POS_ANY, POS_VS},
-    {"とう", "つ", "volitional", POS_ANY, POS_V5},
-    {"のう", "ぬ", "volitional", POS_ANY, POS_V5},
-    {"ぼう", "ぶ", "volitional", POS_ANY, POS_V5},
-    {"もう", "む", "volitional", POS_ANY, POS_V5},
-    {"ろう", "る", "volitional", POS_ANY, POS_V5},
-    {"こよう", "くる", "volitional", POS_ANY, POS_VK},
 
+    // Causative / Passive / Potential
+    {"させられる", "る", "causative, passive", POS_V1, POS_V1},
+    {"させられた", "る", "causative, passive, past", POS_ANY, POS_V1},
+    {"させる", "る", "causative", POS_V1, POS_V1},
+    {"させた", "る", "causative, past", POS_ANY, POS_V1},
+    {"られる", "る", "passive/potential", POS_V1, POS_V1},
+    {"られた", "る", "passive/potential, past", POS_ANY, POS_V1},
+    {"される", "す", "passive", POS_V1, POS_V5S},
+    {"かれる", "く", "passive", POS_V1, POS_V5K},
+    {"がれる", "ぐ", "passive", POS_V1, POS_V5G},
+    {"たれる", "つ", "passive", POS_V1, POS_V5T},
+    {"われる", "う", "passive", POS_V1, POS_V5U},
+    {"られる", "る", "passive", POS_V1, POS_V5R},
+    {"まれる", "む", "passive", POS_V1, POS_V5M},
+    {"ばれる", "ぶ", "passive", POS_V1, POS_V5B},
+    {"せる", "す", "potential", POS_V1, POS_V5S},
+    {"ける", "く", "potential", POS_V1, POS_V5K},
+    {"げる", "ぐ", "potential", POS_V1, POS_V5G},
+    {"てる", "つ", "potential", POS_V1, POS_V5T},
+    {"える", "う", "potential", POS_V1, POS_V5U},
+    {"れる", "る", "potential", POS_V1, POS_V5R},
+    {"める", "む", "potential", POS_V1, POS_V5M},
+    {"べる", "ぶ", "potential", POS_V1, POS_V5B},
+
+    // Godan causatives (-seru / -sasu)
+    {"かせる", "く", "causative", POS_V1, POS_V5K},
+    {"がせる", "ぐ", "causative", POS_V1, POS_V5G},
+    {"たせる", "つ", "causative", POS_V1, POS_V5T},
+    {"ばせる", "ぶ", "causative", POS_V1, POS_V5B},
+    {"ませる", "む", "causative", POS_V1, POS_V5M},
+    {"らせる", "る", "causative", POS_V1, POS_V5R},
+    {"わせる", "う", "causative", POS_V1, POS_V5U},
+    {"させる", "す", "causative", POS_V1, POS_V5S},
+    {"かす", "く", "causative", POS_V5S, POS_V5K},
+    {"たす", "つ", "causative", POS_V5S, POS_V5T},
+    {"ばす", "ぶ", "causative", POS_V5S, POS_V5B},
+    {"ます", "む", "causative", POS_V5S, POS_V5M},
+    {"らす", "る", "causative", POS_V5S, POS_V5R},
+    {"わす", "う", "causative", POS_V5S, POS_V5U},
+    {"ません", "ない", "polite negative", POS_ANY, POS_ADJ_I | POS_EXP},
+
+    // Desiderative (-tai)
+    {"したい", "す", "desiderative (-tai)", POS_ADJ_I, POS_V5S},
+    {"きたい", "く", "desiderative (-tai)", POS_ADJ_I, POS_V5K},
+    {"ぎたい", "ぐ", "desiderative (-tai)", POS_ADJ_I, POS_V5G},
+    {"ちたい", "つ", "desiderative (-tai)", POS_ADJ_I, POS_V5T},
+    {"いたい", "う", "desiderative (-tai)", POS_ADJ_I, POS_V5U},
+    {"りたい", "る", "desiderative (-tai)", POS_ADJ_I, POS_V5R},
+    {"みたい", "む", "desiderative (-tai)", POS_ADJ_I, POS_V5M},
+    {"びたい", "ぶ", "desiderative (-tai)", POS_ADJ_I, POS_V5B},
+    {"たい", "る", "desiderative (-tai)", POS_ADJ_I, POS_V1},
+    {"たくない", "る", "desiderative negative", POS_ANY, POS_V1},
+    {"たかった", "る", "desiderative past", POS_ANY, POS_V1},
+
+    // Conditionals
+    {"せば", "す", "conditional (-eba)", POS_ANY, POS_V5S},
+    {"けば", "く", "conditional (-eba)", POS_ANY, POS_V5K},
+    {"げば", "ぐ", "conditional (-eba)", POS_ANY, POS_V5G},
+    {"てば", "つ", "conditional (-eba)", POS_ANY, POS_V5T},
+    {"えば", "う", "conditional (-eba)", POS_ANY, POS_V5U},
+    {"れば", "る", "conditional (-eba)", POS_ANY, POS_V5R},
+    {"れば", "る", "conditional (-eba)", POS_ANY, POS_V1},
+    {"めば", "む", "conditional (-eba)", POS_ANY, POS_V5M},
+    {"べば", "ぶ", "conditional (-eba)", POS_ANY, POS_V5B},
+    {"ければ", "い", "conditional (-eba)", POS_ANY, POS_ADJ_I},
+    {"たら", "た", "conditional (-tara)", POS_ANY, POS_ANY},
+    {"だら", "だ", "conditional (-tara)", POS_ANY, POS_ANY},
+
+    // Irregular Kuru (hiragana & kanji)
+    {"こない", "くる", "negative", POS_ANY, POS_VK},
+    {"こなかった", "くる", "negative past", POS_ANY, POS_VK},
+    {"きます", "くる", "polite", POS_ANY, POS_VK},
+    {"きました", "くる", "polite past", POS_ANY, POS_VK},
+    {"きません", "くる", "polite negative", POS_ANY, POS_VK},
+    {"きて", "くる", "te-form", POS_ANY, POS_VK},
+    {"きた", "くる", "past", POS_ANY, POS_VK},
+    {"こよう", "くる", "volitional", POS_ANY, POS_VK},
+    {"くれば", "くる", "conditional (-eba)", POS_ANY, POS_VK},
+    {"こられる", "くる", "potential/passive", POS_ANY, POS_VK},
+    {"こさせる", "くる", "causative", POS_ANY, POS_VK},
+    {"こい", "くる", "imperative", POS_ANY, POS_VK},
+    {"来ない", "来る", "negative", POS_ANY, POS_VK},
+    {"来なかった", "来る", "negative past", POS_ANY, POS_VK},
+    {"来ます", "来る", "polite", POS_ANY, POS_VK},
+    {"来ました", "来る", "polite past", POS_ANY, POS_VK},
+    {"来ません", "来る", "polite negative", POS_ANY, POS_VK},
+    {"来て", "来る", "te-form", POS_ANY, POS_VK},
+    {"来た", "来る", "past", POS_ANY, POS_VK},
+    {"来よう", "来る", "volitional", POS_ANY, POS_VK},
+    {"来れば", "来る", "conditional (-eba)", POS_ANY, POS_VK},
+    {"来られる", "来る", "potential/passive", POS_ANY, POS_VK},
+    {"来させる", "来る", "causative", POS_ANY, POS_VK},
+    {"来い", "来る", "imperative", POS_ANY, POS_VK},
+
+    // Imperative & na-adj
     {"なさい", "る", "imperative", POS_ANY, POS_V1},
-    {"いなさい", "う", "imperative", POS_ANY, POS_V5},
-    {"きなさい", "く", "imperative", POS_ANY, POS_V5},
-    {"ぎなさい", "ぐ", "imperative", POS_ANY, POS_V5},
-    {"しなさい", "す", "imperative", POS_ANY, POS_V5},
-    {"しなさい", "する", "imperative", POS_ANY, POS_VS},
-    {"ちなさい", "つ", "imperative", POS_ANY, POS_V5},
-    {"みなさい", "む", "imperative", POS_ANY, POS_V5},
-    {"りなさい", "る", "imperative", POS_ANY, POS_V5},
+    {"いなさい", "う", "imperative", POS_ANY, POS_V5U},
+    {"きなさい", "く", "imperative", POS_ANY, POS_V5K},
+    {"ぎなさい", "ぐ", "imperative", POS_ANY, POS_V5G},
+    {"しなさい", "す", "imperative", POS_ANY, POS_V5S},
+    {"しなさい", "する", "imperative", POS_ANY, POS_VS_I},
+    {"ちなさい", "つ", "imperative", POS_ANY, POS_V5T},
+    {"みなさい", "む", "imperative", POS_ANY, POS_V5M},
+    {"りなさい", "る", "imperative", POS_ANY, POS_V5R},
     {"ろ", "る", "imperative", POS_ANY, POS_V1},
     {"よ", "る", "imperative", POS_ANY, POS_V1},
-    {"しろ", "する", "imperative", POS_ANY, POS_VS},
+    {"しろ", "する", "imperative", POS_ANY, POS_VS_I},
     {"こい", "くる", "imperative", POS_ANY, POS_VK},
+    {"な", "", "na-adj", POS_ANY, POS_ADJ_NA},
+
+    // Adjective ku-form + naru / suru & adverbial
+    {"くなる", "い", "become (-ku naru)", POS_ANY, POS_ADJ_I},
+    {"くなった", "い", "become (-ku naru), past", POS_ANY, POS_ADJ_I},
+    {"くなって", "い", "become (-ku naru), te-form", POS_ANY, POS_ADJ_I},
+    {"くならない", "い", "become (-ku naru), negative", POS_ANY, POS_ADJ_I},
+    {"くならなかった", "い", "become (-ku naru), negative past", POS_ANY, POS_ADJ_I},
+    {"くなります", "い", "become (-ku naru), polite", POS_ANY, POS_ADJ_I},
+    {"くなりました", "い", "become (-ku naru), polite past", POS_ANY, POS_ADJ_I},
+    {"くなりません", "い", "become (-ku naru), polite negative", POS_ANY, POS_ADJ_I},
+    {"くなれば", "い", "become (-ku naru), conditional (-eba)", POS_ANY, POS_ADJ_I},
+    {"くなったら", "い", "become (-ku naru), conditional (-tara)", POS_ANY, POS_ADJ_I},
+    {"くなっている", "い", "become (-ku naru), continuous", POS_ANY, POS_ADJ_I},
+    {"くなっていた", "い", "become (-ku naru), continuous, past", POS_ANY, POS_ADJ_I},
+    {"くなってる", "い", "become (-ku naru), continuous", POS_ANY, POS_ADJ_I},
+    {"くなってた", "い", "become (-ku naru), continuous, past", POS_ANY, POS_ADJ_I},
+    {"くする", "い", "make (-ku suru)", POS_ANY, POS_ADJ_I},
+    {"くした", "い", "make (-ku suru), past", POS_ANY, POS_ADJ_I},
+    {"くして", "い", "make (-ku suru), te-form", POS_ANY, POS_ADJ_I},
+    {"くしない", "い", "make (-ku suru), negative", POS_ANY, POS_ADJ_I},
+    {"くしなかった", "い", "make (-ku suru), negative past", POS_ANY, POS_ADJ_I},
+    {"くします", "い", "make (-ku suru), polite", POS_ANY, POS_ADJ_I},
+    {"くしました", "い", "make (-ku suru), polite past", POS_ANY, POS_ADJ_I},
+    {"くしません", "い", "make (-ku suru), polite negative", POS_ANY, POS_ADJ_I},
+    {"くて", "い", "i-adj te", POS_ANY, POS_ADJ_I},
+    {"く", "い", "i-adj adv", POS_ANY, POS_ADJ_I},
+    {"そう", "い", "looks like", POS_ANY, POS_ADJ_I},
+    {"すぎる", "い", "excessive (-sugiru)", POS_ANY, POS_ADJ_I},
 };
 
 struct CandidateTerm {
     std::string term;
     std::string reason;
-    uint16_t reqPos;
+    uint32_t reqPos;
+    int stepCount;
 };
 
-static bool MatchesPosMask(const std::string &pos, uint16_t reqPos) {
+static bool MatchesPosMask(const std::string &pos, uint32_t reqPos) {
     if (reqPos == POS_ANY || reqPos == (POS_V_TE | POS_V_DE)) return true;
     std::string p = pos;
     for (char &ch : p) {
         if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
     }
     if ((reqPos & POS_V1) && (p.find("ichidan") != std::string::npos || p.find("v1") != std::string::npos)) return true;
-    if ((reqPos & POS_V5) && (p.find("godan") != std::string::npos || p.find("v5") != std::string::npos)) return true;
+    if ((reqPos & POS_V5U) && (p.find("with 'u' ending") != std::string::npos || p.find("v5u") != std::string::npos)) return true;
+    if ((reqPos & POS_V5K) && (p.find("with 'ku' ending") != std::string::npos || p.find("v5k") != std::string::npos)) return true;
+    if ((reqPos & POS_V5K_S) && (p.find("iku/yuku") != std::string::npos || p.find("v5k-s") != std::string::npos)) return true;
+    if ((reqPos & POS_V5G) && (p.find("with 'gu' ending") != std::string::npos || p.find("v5g") != std::string::npos)) return true;
+    if ((reqPos & POS_V5S) && (p.find("with 'su' ending") != std::string::npos || p.find("v5s") != std::string::npos)) return true;
+    if ((reqPos & POS_V5T) && (p.find("with 'tsu' ending") != std::string::npos || p.find("v5t") != std::string::npos)) return true;
+    if ((reqPos & POS_V5N) && (p.find("with 'nu' ending") != std::string::npos || p.find("v5n") != std::string::npos)) return true;
+    if ((reqPos & POS_V5B) && (p.find("with 'bu' ending") != std::string::npos || p.find("v5b") != std::string::npos)) return true;
+    if ((reqPos & POS_V5M) && (p.find("with 'mu' ending") != std::string::npos || p.find("v5m") != std::string::npos)) return true;
+    if ((reqPos & POS_V5R) && (p.find("with 'ru' ending") != std::string::npos || p.find("-aru special class") != std::string::npos || p.find("v5r") != std::string::npos)) return true;
+    if ((reqPos & POS_VK) && (p.find("kuru verb") != std::string::npos || p.find("vk") != std::string::npos)) return true;
+    if ((reqPos & POS_VS) && (p.find("takes the aux. verb suru") != std::string::npos || p.find("vs") != std::string::npos)) return true;
+    if ((reqPos & POS_VS_I) && (p.find("suru verb") != std::string::npos || p.find("vs-i") != std::string::npos || p.find("vs-s") != std::string::npos)) return true;
     if ((reqPos & POS_ADJ_I) && (p.find("keiyoushi") != std::string::npos || p.find("i-adj") != std::string::npos || p.find("adj-i") != std::string::npos)) return true;
     if ((reqPos & POS_ADJ_NA) && (p.find("adjectival") != std::string::npos || p.find("keiyodoshi") != std::string::npos || p.find("adj-na") != std::string::npos)) return true;
-    if ((reqPos & POS_VK) && (p.find("kuru") != std::string::npos || p.find("vk") != std::string::npos)) return true;
-    if ((reqPos & POS_VS) && (p.find("suru") != std::string::npos || p.find("vs") != std::string::npos)) return true;
+    if ((reqPos & POS_EXP) && (p.find("expressions") != std::string::npos || p.find("exp") != std::string::npos)) return true;
     return false;
 }
 
@@ -425,9 +580,9 @@ static bool HasKatakana(const std::string &s) {
 
 static void GenerateDeinflections(const std::string &surface, std::vector<CandidateTerm> &out) {
     out.clear();
-    out.push_back({surface, "", POS_ANY});
+    out.push_back({surface, "", POS_ANY, 0});
     std::unordered_set<std::string> seenOut;
-    seenOut.insert(surface + "|65535");
+    seenOut.insert(surface + "|4294967295");
 
     auto cps = Utf8ToCps(surface);
     if (cps.empty()) return;
@@ -437,36 +592,88 @@ static void GenerateDeinflections(const std::string &surface, std::vector<Candid
     struct QueueNode {
         std::string term;
         std::string reason;
-        uint16_t curPos;
+        uint32_t curPos;
+        int depth;
     };
     std::deque<QueueNode> q;
-    q.push_back({surface, "", POS_ANY});
+    q.push_back({surface, "", POS_ANY, 0});
     std::unordered_set<std::string> visited;
-    visited.insert(surface + "|65535");
+    visited.insert(surface + "|4294967295");
+
+    struct MasuStemSuffix { const char *suf; const char *lbl; };
+    static const MasuStemSuffix kMasuSufs[] = {
+        {"にくい", "hard to (-nikui)"},
+        {"やすい", "easy to (-yasui)"},
+        {"づらい", "hard to (-zurai)"},
+        {"すぎる", "excessive (-sugiru)"},
+    };
+    struct MasuStemMap { const char *stemChar; const char *repl; uint32_t outMask; const char *extraReason; };
+    static const MasuStemMap kMasuMaps[] = {
+        {"",   "る",   POS_V1,   nullptr},
+        {"し", "す",   POS_V5S,  nullptr},
+        {"き", "く",   POS_V5K,  nullptr},
+        {"ぎ", "ぐ",   POS_V5G,  nullptr},
+        {"ち", "つ",   POS_V5T,  nullptr},
+        {"い", "う",   POS_V5U,  nullptr},
+        {"り", "る",   POS_V5R,  nullptr},
+        {"み", "む",   POS_V5M,  nullptr},
+        {"び", "ぶ",   POS_V5B,  nullptr},
+        {"に", "ぬ",   POS_V5N,  nullptr},
+        {"し", "する", POS_VS_I, nullptr},
+        {"し", "",     POS_VS,   "suru"},
+        {"き", "くる", POS_VK,   nullptr},
+        {"来", "来る", POS_VK,   nullptr},
+    };
+
+    auto tryEmit = [&](const std::string &cand, const std::string &rsn, uint32_t outMask, int nextDepth) {
+        std::string key = cand + "|" + std::to_string(outMask);
+        if (nextDepth < 4 && visited.insert(key).second) {
+            q.push_back({cand, rsn, outMask, nextDepth});
+        }
+        if ((outMask & (POS_V_TE | POS_V_DE)) == 0 && seenOut.insert(key).second) {
+            out.push_back({cand, rsn, outMask, nextDepth});
+        }
+    };
 
     size_t expansions = 0;
     while (!q.empty() && expansions < 256) {
         QueueNode cur = std::move(q.front());
         q.pop_front();
+        if (cur.depth >= 4) continue;
         ++expansions;
 
         for (const auto &r : kRules) {
             if ((cur.curPos & r.reqMask) == 0) continue;
             if (!EndsWith(cur.term, r.kanaIn)) continue;
-            if (cur.term.size() <= std::strlen(r.kanaIn) &&
-                (r.outMask & (POS_VS | POS_VK | POS_V_TE | POS_V_DE)) == 0) {
-                continue;
+            size_t inLen = std::strlen(r.kanaIn);
+            bool isFullOrChain = (r.outMask & (POS_VS_I | POS_VK | POS_V_TE | POS_V_DE)) != 0;
+            if (isFullOrChain) {
+                if (cur.term.size() < inLen) continue;
+            } else {
+                if (cur.term.size() <= inLen) continue;
             }
             std::string cand = ReplaceSuffix(cur.term, r.kanaIn, r.kanaOut);
             if (cand.empty()) continue;
 
-            std::string rsn = cur.reason.empty() ? r.reason : (std::string(r.reason) + " -> " + cur.reason);
-            std::string key = cand + "|" + std::to_string(r.outMask);
-            if (visited.insert(key).second) {
-                q.push_back({cand, rsn, r.outMask});
-            }
-            if ((r.outMask & (POS_V_TE | POS_V_DE)) == 0 && seenOut.insert(key).second) {
-                out.push_back({cand, rsn, r.outMask});
+            std::string rsn = cur.reason.empty() ? r.reason : (std::string(r.reason) + ", " + cur.reason);
+            tryEmit(cand, rsn, r.outMask, cur.depth + 1);
+        }
+
+        // Verb masu-stem + -nikui / -yasui / -zurai / -sugiru
+        if ((cur.curPos & POS_ADJ_I) != 0) {
+            for (const auto &ms : kMasuSufs) {
+                if (!EndsWith(cur.term, ms.suf)) continue;
+                for (const auto &mm : kMasuMaps) {
+                    std::string pat = std::string(mm.stemChar) + ms.suf;
+                    if (!EndsWith(cur.term, pat.c_str())) continue;
+                    bool isFull = (mm.outMask & (POS_VS_I | POS_VK)) != 0;
+                    if (isFull ? (cur.term.size() < pat.size()) : (cur.term.size() <= pat.size())) continue;
+                    std::string cand = ReplaceSuffix(cur.term, pat.c_str(), mm.repl);
+                    if (cand.empty()) continue;
+                    std::string stepLbl = mm.extraReason ? (std::string(mm.extraReason) + ", " + ms.lbl) : std::string(ms.lbl);
+                    std::string rsn = cur.reason.empty() ? stepLbl : (stepLbl + ", " + cur.reason);
+                    tryEmit(cand, rsn, mm.outMask, cur.depth + 1);
+                }
             }
         }
     }
@@ -608,6 +815,19 @@ static int TransCost(CoarsePos prev, CoarsePos cur) {
     return 0;
 }
 
+static bool IsArchaicPos(const std::string &pos) {
+    std::string p = pos;
+    for (char &ch : p) {
+        if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
+    }
+    return p.find("(archaic)") != std::string::npos ||
+           p.find("archaic/") != std::string::npos ||
+           p.find("precursor to the modern suru") != std::string::npos ||
+           p.find("[arch]") != std::string::npos ||
+           p.find("[obs]") != std::string::npos ||
+           p.find("[obsc]") != std::string::npos;
+}
+
 static int NodeCost(const DictEntry &e, int len, uint32_t firstCp,
                     bool isParticle, bool isDeinflected, bool isRendaku)
 {
@@ -640,6 +860,7 @@ static int NodeCost(const DictEntry &e, int len, uint32_t firstCp,
     } else {
         cost += 25;
     }
+    if (IsArchaicPos(e.pos)) cost += 85;
     if (isDeinflected) cost -= 10;
     if (isRendaku) cost += (len >= 3) ? 45 : 90;
     return cost;
@@ -1190,6 +1411,274 @@ bool DictionaryEngine::LookupKanji(uint32_t cp, DictEntry &outEntry) {
     return true;
 }
 
+static int ScoreLookupEntry(const DictEntry &e, const std::string &rawSub,
+                            const std::string &qSurf, const CandidateTerm &cand,
+                            bool isRendaku, int pos, int len, int charIdx,
+                            int tokStart, int tokEnd, uint8_t tokCpos)
+{
+    int score = 0;
+
+    // 1. Viterbi segmentation alignment & cursor coverage
+    if (tokStart >= 0 && pos == tokStart && pos + len == tokEnd) {
+        score += 400;
+    } else if (tokStart >= 0 && pos == tokStart && pos <= charIdx && charIdx < pos + len) {
+        score += 180;
+    } else if (pos == charIdx) {
+        score += 80;
+    }
+    if (pos <= charIdx && charIdx < pos + len) {
+        score += 60;
+    }
+    score += len * 55;
+
+    // 2. Surface match (kanji vs kana)
+    bool hasKanjiSub = false;
+    for (uint32_t cp : Utf8ToCps(rawSub)) {
+        if (IsKanji(cp)) { hasKanjiSub = true; break; }
+    }
+    if (hasKanjiSub) {
+        if (e.headword == qSurf || e.headword == rawSub) {
+            score += 500;
+        }
+    } else {
+        std::string qHira = HasKatakana(qSurf) ? KatakanaToHiragana(qSurf) : qSurf;
+        std::string rHira = HasKatakana(e.reading) ? KatakanaToHiragana(e.reading) : e.reading;
+        if (e.reading == qSurf || rHira == qHira) {
+            bool hwHasKanji = false;
+            for (uint32_t cp : Utf8ToCps(e.headword)) {
+                if (IsKanji(cp)) { hwHasKanji = true; break; }
+            }
+            if (!hwHasKanji) {
+                score += 300;
+            } else if (e.pos.find("[uk]") != std::string::npos ||
+                       e.pos.find("usually written using kana") != std::string::npos) {
+                score += 240;
+            } else {
+                score += 160;
+            }
+        }
+    }
+
+    // 3. POS alignment & entry type
+    bool isDeinf = !cand.reason.empty();
+    if (isDeinf) {
+        score += 380;
+        if ((cand.reqPos & POS_VS) && !(cand.reqPos & POS_VS_I)) {
+            score += 120;
+        }
+    }
+    if (tokStart >= 0) {
+        CoarsePos cpos = ClassifyPos(e, isRendaku, false, isDeinf, rawSub);
+        if ((uint8_t)cpos == tokCpos) {
+            score += 180;
+        }
+    }
+    if (IsArchaicPos(e.pos)) {
+        score -= 380;
+    }
+    bool isCustomOrPoke = (e.pos.find("Pokémon") != std::string::npos ||
+                           e.pos.find("Pokemon") != std::string::npos ||
+                           e.pos.find("Custom") != std::string::npos);
+    bool isProper = (!isCustomOrPoke &&
+                     (e.pos.compare(0, 6, "Name (") == 0 ||
+                      e.pos.compare(0, 11, "Proper Name") == 0));
+    if (isCustomOrPoke) {
+        score += 350;
+    } else if (isProper) {
+        score -= 220;
+    }
+
+    // 4. Frequency rank
+    if (e.freq > 0) {
+        if (e.freq <= 500) score += 220;
+        else if (e.freq <= 2000) score += 170;
+        else if (e.freq <= 6000) score += 120;
+        else if (e.freq <= 15000) score += 80;
+        else if (e.freq <= 40000) score += 40;
+        else score += 10;
+    }
+
+    score -= 15 * cand.stepCount;
+    if (isRendaku) score -= 60;
+    return score;
+}
+
+void DictionaryEngine::SegmentSpan(const std::vector<uint32_t> &cps, size_t spanStart, size_t spanEnd,
+                                   std::vector<SegmentedToken> &outTokens)
+{
+    outTokens.clear();
+    if (spanStart >= spanEnd || spanEnd > cps.size()) return;
+    int N = (int)(spanEnd - spanStart);
+
+    struct ParticleGloss { const char *surf; const char *gloss; };
+    static const ParticleGloss kParticles[] = {
+        {"から", "[from / because]"}, {"まで", "[until / to]"}, {"より", "[than / from]"},
+        {"です", "[polite copula]"}, {"ます", "[polite verb]"},
+        {"は", "[topic]"}, {"が", "[subject]"}, {"を", "[object]"}, {"に", "[to / at / in]"},
+        {"へ", "[toward]"}, {"で", "[at / by / with]"}, {"と", "[and / with / quote]"},
+        {"も", "[also / too]"}, {"の", "[of / 's]"}, {"か", "[question]"},
+        {"ね", "[right?]"}, {"よ", "[emphasis]"}, {"だ", "[copula]"}, {"な", "[adj / don't]"},
+    };
+
+    struct LatticeEdge {
+        int endPos;
+        CoarsePos cpos;
+        int cost;
+        bool isParticle;
+        bool isRendaku;
+        std::string surface;
+        std::string particleGloss;
+        DictEntry entry;
+    };
+
+    std::vector<std::vector<LatticeEdge>> edges((size_t)N);
+    for (int i = 0; i < N; ++i) {
+        int maxLen = std::min(12, N - i);
+        bool hasOneChar = false;
+        for (int len = 1; len <= maxLen; ++len) {
+            std::string sub = CpsToUtf8(cps, spanStart + (size_t)i, (size_t)len);
+            if (len <= 2) {
+                for (const auto &pg : kParticles) {
+                    if (sub == pg.surf) {
+                        LatticeEdge pe;
+                        pe.endPos = i + len;
+                        pe.cpos = ClassifyPos(DictEntry(), false, true, false, sub);
+                        pe.cost = NodeCost(DictEntry(), len, cps[spanStart + (size_t)i], true, false, false);
+                        pe.isParticle = true;
+                        pe.isRendaku = false;
+                        pe.surface = sub;
+                        pe.particleGloss = pg.gloss;
+                        edges[i].push_back(std::move(pe));
+                        if (len == 1) hasOneChar = true;
+                        break;
+                    }
+                }
+            }
+
+            auto addBestCandidate = [&](const std::string &qSurf, bool isRendaku) -> bool {
+                std::vector<CandidateTerm> cands;
+                GenerateDeinflections(qSurf, cands);
+                bool foundAny = false;
+                LatticeEdge bestEdge;
+                bestEdge.cost = 1000000000;
+                for (const auto &c : cands) {
+                    std::vector<DictEntry> hits;
+                    if (!LookupSurface(c.term, hits, 6)) continue;
+                    for (auto &h : hits) {
+                        if (!c.reason.empty() && !MatchesPosMask(h.pos, c.reqPos)) continue;
+                        bool isDeinf = !c.reason.empty();
+                        CoarsePos cpCat = ClassifyPos(h, isRendaku, false, isDeinf, sub);
+                        if (isRendaku) {
+                            CoarsePos baseCat = ClassifyPos(h, false, false, isDeinf, sub);
+                            if (baseCat == CPOS_PROPER || baseCat == CPOS_PARTICLE) continue;
+                            if (h.pos.find("expression") != std::string::npos ||
+                                h.pos.find("Expressions") != std::string::npos) continue;
+                        }
+                        int sc = NodeCost(h, len, cps[spanStart + (size_t)i], false, isDeinf, isRendaku);
+                        if (sc < bestEdge.cost) {
+                            std::string prefix;
+                            if (isDeinf) prefix = "[" + c.reason + "]";
+                            if (isRendaku && h.pos.find("[rendaku]") == std::string::npos) {
+                                prefix = prefix.empty() ? "[rendaku]" : (prefix + " [rendaku]");
+                            }
+                            if (!prefix.empty()) {
+                                h.pos = h.pos.empty() ? prefix : (prefix + " " + h.pos);
+                            }
+                            bestEdge.endPos = i + len;
+                            bestEdge.cpos = cpCat;
+                            bestEdge.cost = sc;
+                            bestEdge.isParticle = false;
+                            bestEdge.isRendaku = isRendaku;
+                            bestEdge.surface = sub;
+                            bestEdge.entry = std::move(h);
+                            foundAny = true;
+                        }
+                    }
+                }
+                if (foundAny) {
+                    edges[i].push_back(std::move(bestEdge));
+                    if (len == 1) hasOneChar = true;
+                }
+                return foundAny;
+            };
+
+            bool directHit = addBestCandidate(sub, false);
+            if (!directHit && HasKatakana(sub)) {
+                std::string hira = KatakanaToHiragana(sub);
+                if (hira != sub) directHit = addBestCandidate(hira, false);
+            }
+            if (!directHit && len >= 2 && i > 0) {
+                uint32_t unv = UnvoiceRendaku(cps[spanStart + (size_t)i]);
+                if (unv != 0) {
+                    std::vector<uint32_t> rCps(cps.begin() + (ptrdiff_t)(spanStart + (size_t)i),
+                                               cps.begin() + (ptrdiff_t)(spanStart + (size_t)i + (size_t)len));
+                    rCps[0] = unv;
+                    std::string rSub = CpsToUtf8(rCps, 0, rCps.size());
+                    if (!addBestCandidate(rSub, true) && HasKatakana(rSub)) {
+                        std::string rHira = KatakanaToHiragana(rSub);
+                        if (rHira != rSub) addBestCandidate(rHira, true);
+                    }
+                }
+            }
+        }
+        if (!hasOneChar) {
+            LatticeEdge unk;
+            unk.endPos = i + 1;
+            unk.cpos = CPOS_UNK;
+            unk.cost = 260;
+            unk.isParticle = false;
+            unk.isRendaku = false;
+            unk.surface = CpsToUtf8(cps, spanStart + (size_t)i, 1);
+            edges[i].push_back(std::move(unk));
+        }
+    }
+
+    const int INF = 1000000000;
+    std::vector<std::vector<int>> dp((size_t)N + 1, std::vector<int>(CPOS_COUNT, INF));
+    struct BackPtr { int prevPos; int prevCpos; int edgeIdx; };
+    std::vector<std::vector<BackPtr>> bp((size_t)N + 1, std::vector<BackPtr>(CPOS_COUNT, {-1, -1, -1}));
+    dp[0][CPOS_BOS] = 0;
+
+    for (int i = 0; i < N; ++i) {
+        for (int pc = 0; pc < CPOS_COUNT; ++pc) {
+            if (dp[i][pc] >= INF) continue;
+            for (int ei = 0; ei < (int)edges[i].size(); ++ei) {
+                const LatticeEdge &ed = edges[i][ei];
+                int candCost = dp[i][pc] + TransCost((CoarsePos)pc, ed.cpos) + ed.cost;
+                if (candCost < dp[ed.endPos][ed.cpos]) {
+                    dp[ed.endPos][ed.cpos] = candCost;
+                    bp[ed.endPos][ed.cpos] = {i, pc, ei};
+                }
+            }
+        }
+    }
+
+    int bestC = 0;
+    for (int c = 1; c < CPOS_COUNT; ++c) {
+        if (dp[N][c] < dp[N][bestC]) bestC = c;
+    }
+
+    int curPos = N, curC = bestC;
+    while (curPos > 0 && curC >= 0) {
+        BackPtr b = bp[curPos][curC];
+        if (b.prevPos < 0) break;
+        LatticeEdge &ed = edges[b.prevPos][b.edgeIdx];
+        SegmentedToken tok;
+        tok.start = (int)spanStart + b.prevPos;
+        tok.end = (int)spanStart + ed.endPos;
+        tok.cpos = (uint8_t)ed.cpos;
+        tok.isParticle = ed.isParticle;
+        tok.isRendaku = ed.isRendaku;
+        tok.surface = std::move(ed.surface);
+        tok.particleGloss = std::move(ed.particleGloss);
+        tok.entry = std::move(ed.entry);
+        outTokens.push_back(std::move(tok));
+        curPos = b.prevPos;
+        curC = b.prevCpos;
+    }
+    std::reverse(outTokens.begin(), outTokens.end());
+}
+
 bool DictionaryEngine::LookupWordAt(const std::string &lineUtf8, int charIdx,
                                     std::vector<DictEntry> &outEntries)
 {
@@ -1199,29 +1688,61 @@ bool DictionaryEngine::LookupWordAt(const std::string &lineUtf8, int charIdx,
     if (charIdx < 0) charIdx = 0;
     if (charIdx >= (int)cps.size()) charIdx = (int)cps.size() - 1;
 
-    // Try charIdx, then charIdx-1, then charIdx+1 if needed
-    int starts[3] = {charIdx, std::max(0, charIdx - 1), std::min((int)cps.size() - 1, charIdx + 1)};
-    std::unordered_set<std::string> seenHw;
+    // 1. Run Viterbi segmentation over the Japanese span containing charIdx
+    int tokStart = -1, tokEnd = -1;
+    uint8_t tokCpos = CPOS_UNK;
+    if (IsJapaneseChar(cps[charIdx])) {
+        size_t sStart = (size_t)charIdx;
+        while (sStart > 0 && IsJapaneseChar(cps[sStart - 1]) && ((size_t)charIdx - sStart) < 24) {
+            --sStart;
+        }
+        size_t sEnd = (size_t)charIdx + 1;
+        while (sEnd < cps.size() && IsJapaneseChar(cps[sEnd]) && (sEnd - sStart) < 48) {
+            ++sEnd;
+        }
+        std::vector<SegmentedToken> tokens;
+        SegmentSpan(cps, sStart, sEnd, tokens);
+        for (const auto &tok : tokens) {
+            if (tok.start <= charIdx && charIdx < tok.end) {
+                tokStart = tok.start;
+                tokEnd = tok.end;
+                tokCpos = tok.cpos;
+                break;
+            }
+        }
+    }
 
-    for (int sIdx = 0; sIdx < 3; ++sIdx) {
-        int pos = starts[sIdx];
-        if (sIdx > 0 && !outEntries.empty()) break;
+    struct RankedEntry {
+        int score;
+        DictEntry entry;
+    };
+    std::vector<RankedEntry> ranked;
+    std::unordered_map<std::string, size_t> seenIdx;
 
-        int maxLen = (int)(cps.size() - pos);
+    auto scanStartPos = [&](int pos) {
+        int maxLen = std::min(16, (int)(cps.size() - pos));
         for (int len = maxLen; len >= 1; --len) {
             std::string sub = CpsToUtf8(cps, (size_t)pos, (size_t)len);
             if (sub.size() > 120) continue;
 
-            auto trySurface = [&](const std::string &qSurf, const char *extraTag) {
+            auto trySurface = [&](const std::string &qSurf, const char *extraTag, bool isRendaku) -> bool {
                 std::vector<CandidateTerm> cands;
                 GenerateDeinflections(qSurf, cands);
+                bool anyHit = false;
                 for (const auto &c : cands) {
                     std::vector<DictEntry> hits;
                     if (LookupSurface(c.term, hits, 64)) {
                         for (auto &h : hits) {
                             if (!c.reason.empty() && !MatchesPosMask(h.pos, c.reqPos)) continue;
+                            anyHit = true;
+                            int sc = ScoreLookupEntry(h, sub, qSurf, c, isRendaku,
+                                                      pos, len, charIdx,
+                                                      tokStart, tokEnd, tokCpos);
                             std::string key = h.headword + "|" + h.reading;
-                            if (!seenHw.insert(key).second) continue;
+                            auto it = seenIdx.find(key);
+                            if (it != seenIdx.end()) {
+                                if (sc <= ranked[it->second].score) continue;
+                            }
                             h.matchedSurface = sub;
                             h.contextText = lineUtf8;
                             std::string prefix;
@@ -1237,28 +1758,36 @@ bool DictionaryEngine::LookupWordAt(const std::string &lineUtf8, int charIdx,
                             if (!prefix.empty()) {
                                 h.pos = h.pos.empty() ? prefix : (prefix + " " + h.pos);
                             }
-                            outEntries.push_back(std::move(h));
+                            if (it != seenIdx.end()) {
+                                ranked[it->second].score = sc;
+                                ranked[it->second].entry = std::move(h);
+                            } else {
+                                seenIdx[key] = ranked.size();
+                                ranked.push_back({sc, std::move(h)});
+                            }
                         }
                     }
                 }
+                return anyHit;
             };
 
-            size_t beforeDirect = outEntries.size();
-            trySurface(sub, nullptr);
+            bool directHit = trySurface(sub, nullptr, false);
             if (HasKatakana(sub)) {
                 std::string hira = KatakanaToHiragana(sub);
-                if (hira != sub) trySurface(hira, nullptr);
+                if (hira != sub) {
+                    if (trySurface(hira, nullptr, false)) directHit = true;
+                }
             }
-            if (outEntries.size() == beforeDirect && len >= 2) {
+            if (!directHit && len >= 2) {
                 uint32_t unv = UnvoiceRendaku(cps[pos]);
                 if (unv != 0) {
                     std::vector<uint32_t> rCps(cps.begin() + pos, cps.begin() + pos + len);
                     rCps[0] = unv;
                     std::string rSub = CpsToUtf8(rCps, 0, rCps.size());
-                    trySurface(rSub, "rendaku");
+                    trySurface(rSub, "rendaku", true);
                     if (HasKatakana(rSub)) {
                         std::string rHira = KatakanaToHiragana(rSub);
-                        if (rHira != rSub) trySurface(rHira, "rendaku");
+                        if (rHira != rSub) trySurface(rHira, "rendaku", true);
                     }
                 }
             }
@@ -1272,10 +1801,10 @@ bool DictionaryEngine::LookupWordAt(const std::string &lineUtf8, int charIdx,
                     std::vector<uint32_t> subCps(cps.begin() + pos, cps.begin() + pos + len);
                     auto tryVar = [&](const std::vector<uint32_t> &vCps) {
                         std::string vSub = CpsToUtf8(vCps, 0, vCps.size());
-                        trySurface(vSub, nullptr);
+                        trySurface(vSub, nullptr, false);
                         if (HasKatakana(vSub)) {
                             std::string vHira = KatakanaToHiragana(vSub);
-                            if (vHira != vSub) trySurface(vHira, nullptr);
+                            if (vHira != vSub) trySurface(vHira, nullptr, false);
                         }
                     };
                     for (size_t i = 0; i < candIdx.size(); ++i) {
@@ -1303,6 +1832,30 @@ bool DictionaryEngine::LookupWordAt(const std::string &lineUtf8, int charIdx,
                 }
             }
         }
+    };
+
+    if (tokStart >= 0 && tokStart != charIdx) {
+        scanStartPos(tokStart);
+    }
+    scanStartPos(charIdx);
+
+    if (ranked.empty()) {
+        int fallbacks[2] = {std::max(0, charIdx - 1), std::min((int)cps.size() - 1, charIdx + 1)};
+        for (int fPos : fallbacks) {
+            if (fPos != charIdx && fPos != tokStart) {
+                scanStartPos(fPos);
+                if (!ranked.empty()) break;
+            }
+        }
+    }
+
+    std::stable_sort(ranked.begin(), ranked.end(),
+                     [](const RankedEntry &a, const RankedEntry &b) {
+                         return a.score > b.score;
+                     });
+    const size_t maxWordEntries = 24;
+    for (size_t i = 0; i < ranked.size() && i < maxWordEntries; ++i) {
+        outEntries.push_back(std::move(ranked[i].entry));
     }
 
     // Also append Kanji breakdown for kanji characters in the matched surface (or under cursor)
@@ -1344,27 +1897,6 @@ bool DictionaryEngine::GlossRegion(const std::vector<std::string> &linesUtf8,
     std::unordered_set<std::string> seenHw;
     std::string glossBody = "── OCR Text ──\n" + fullText + "\n── Word Gloss ──\n";
 
-    struct ParticleGloss { const char *surf; const char *gloss; };
-    static const ParticleGloss kParticles[] = {
-        {"から", "[from / because]"}, {"まで", "[until / to]"}, {"より", "[than / from]"},
-        {"です", "[polite copula]"}, {"ます", "[polite verb]"},
-        {"は", "[topic]"}, {"が", "[subject]"}, {"を", "[object]"}, {"に", "[to / at / in]"},
-        {"へ", "[toward]"}, {"で", "[at / by / with]"}, {"と", "[and / with / quote]"},
-        {"も", "[also / too]"}, {"の", "[of / 's]"}, {"か", "[question]"},
-        {"ね", "[right?]"}, {"よ", "[emphasis]"}, {"だ", "[copula]"}, {"な", "[adj / don't]"},
-    };
-
-    struct LatticeEdge {
-        int endPos;
-        CoarsePos cpos;
-        int cost;
-        bool isParticle;
-        bool isRendaku;
-        std::string surface;
-        std::string particleGloss;
-        DictEntry entry;
-    };
-
     for (const std::string &line : linesUtf8) {
         std::vector<uint32_t> cps = Utf8ToCps(line);
         size_t pos = 0;
@@ -1377,158 +1909,21 @@ bool DictionaryEngine::GlossRegion(const std::vector<std::string> &linesUtf8,
             while (spanEnd < cps.size() && IsJapaneseChar(cps[spanEnd]) && (spanEnd - pos) < 64) {
                 ++spanEnd;
             }
-            int N = (int)(spanEnd - pos);
-            std::vector<std::vector<LatticeEdge>> edges((size_t)N);
-
-            for (int i = 0; i < N; ++i) {
-                int maxLen = std::min(12, N - i);
-                bool hasOneChar = false;
-                for (int len = 1; len <= maxLen; ++len) {
-                    std::string sub = CpsToUtf8(cps, pos + (size_t)i, (size_t)len);
-                    if (len <= 2) {
-                        for (const auto &pg : kParticles) {
-                            if (sub == pg.surf) {
-                                LatticeEdge pe;
-                                pe.endPos = i + len;
-                                pe.cpos = ClassifyPos(DictEntry(), false, true, false, sub);
-                                pe.cost = NodeCost(DictEntry(), len, cps[pos + (size_t)i], true, false, false);
-                                pe.isParticle = true;
-                                pe.isRendaku = false;
-                                pe.surface = sub;
-                                pe.particleGloss = pg.gloss;
-                                edges[i].push_back(std::move(pe));
-                                if (len == 1) hasOneChar = true;
-                                break;
-                            }
-                        }
-                    }
-
-                    auto addBestCandidate = [&](const std::string &qSurf, bool isRendaku) -> bool {
-                        std::vector<CandidateTerm> cands;
-                        GenerateDeinflections(qSurf, cands);
-                        bool foundAny = false;
-                        LatticeEdge bestEdge;
-                        bestEdge.cost = 1000000000;
-                        for (const auto &c : cands) {
-                            std::vector<DictEntry> hits;
-                            if (!LookupSurface(c.term, hits, 6)) continue;
-                            for (auto &h : hits) {
-                                if (!c.reason.empty() && !MatchesPosMask(h.pos, c.reqPos)) continue;
-                                bool isDeinf = !c.reason.empty();
-                                CoarsePos cpCat = ClassifyPos(h, isRendaku, false, isDeinf, sub);
-                                if (isRendaku) {
-                                    CoarsePos baseCat = ClassifyPos(h, false, false, isDeinf, sub);
-                                    if (baseCat == CPOS_PROPER || baseCat == CPOS_PARTICLE) continue;
-                                    if (h.pos.find("expression") != std::string::npos ||
-                                        h.pos.find("Expressions") != std::string::npos) continue;
-                                }
-                                int sc = NodeCost(h, len, cps[pos + (size_t)i], false, isDeinf, isRendaku);
-                                if (sc < bestEdge.cost) {
-                                    std::string prefix;
-                                    if (isDeinf) prefix = "[" + c.reason + "]";
-                                    if (isRendaku && h.pos.find("[rendaku]") == std::string::npos) {
-                                        prefix = prefix.empty() ? "[rendaku]" : (prefix + " [rendaku]");
-                                    }
-                                    if (!prefix.empty()) {
-                                        h.pos = h.pos.empty() ? prefix : (prefix + " " + h.pos);
-                                    }
-                                    bestEdge.endPos = i + len;
-                                    bestEdge.cpos = cpCat;
-                                    bestEdge.cost = sc;
-                                    bestEdge.isParticle = false;
-                                    bestEdge.isRendaku = isRendaku;
-                                    bestEdge.surface = sub;
-                                    bestEdge.entry = std::move(h);
-                                    foundAny = true;
-                                }
-                            }
-                        }
-                        if (foundAny) {
-                            edges[i].push_back(std::move(bestEdge));
-                            if (len == 1) hasOneChar = true;
-                        }
-                        return foundAny;
-                    };
-
-                    bool directHit = addBestCandidate(sub, false);
-                    if (!directHit && HasKatakana(sub)) {
-                        std::string hira = KatakanaToHiragana(sub);
-                        if (hira != sub) directHit = addBestCandidate(hira, false);
-                    }
-                    if (!directHit && len >= 2 && i > 0) {
-                        uint32_t unv = UnvoiceRendaku(cps[pos + (size_t)i]);
-                        if (unv != 0) {
-                            std::vector<uint32_t> rCps(cps.begin() + (ptrdiff_t)(pos + (size_t)i),
-                                                       cps.begin() + (ptrdiff_t)(pos + (size_t)i + (size_t)len));
-                            rCps[0] = unv;
-                            std::string rSub = CpsToUtf8(rCps, 0, rCps.size());
-                            if (!addBestCandidate(rSub, true) && HasKatakana(rSub)) {
-                                std::string rHira = KatakanaToHiragana(rSub);
-                                if (rHira != rSub) addBestCandidate(rHira, true);
-                            }
-                        }
-                    }
-                }
-                if (!hasOneChar) {
-                    LatticeEdge unk;
-                    unk.endPos = i + 1;
-                    unk.cpos = CPOS_UNK;
-                    unk.cost = 260;
-                    unk.isParticle = false;
-                    unk.isRendaku = false;
-                    unk.surface = CpsToUtf8(cps, pos + (size_t)i, 1);
-                    edges[i].push_back(std::move(unk));
-                }
-            }
-
-            const int INF = 1000000000;
-            std::vector<std::vector<int>> dp((size_t)N + 1, std::vector<int>(CPOS_COUNT, INF));
-            struct BackPtr { int prevPos; int prevCpos; int edgeIdx; };
-            std::vector<std::vector<BackPtr>> bp((size_t)N + 1, std::vector<BackPtr>(CPOS_COUNT, {-1, -1, -1}));
-            dp[0][CPOS_BOS] = 0;
-
-            for (int i = 0; i < N; ++i) {
-                for (int pc = 0; pc < CPOS_COUNT; ++pc) {
-                    if (dp[i][pc] >= INF) continue;
-                    for (int ei = 0; ei < (int)edges[i].size(); ++ei) {
-                        const LatticeEdge &ed = edges[i][ei];
-                        int candCost = dp[i][pc] + TransCost((CoarsePos)pc, ed.cpos) + ed.cost;
-                        if (candCost < dp[ed.endPos][ed.cpos]) {
-                            dp[ed.endPos][ed.cpos] = candCost;
-                            bp[ed.endPos][ed.cpos] = {i, pc, ei};
-                        }
-                    }
-                }
-            }
-
-            int bestC = 0;
-            for (int c = 1; c < CPOS_COUNT; ++c) {
-                if (dp[N][c] < dp[N][bestC]) bestC = c;
-            }
-
-            std::vector<const LatticeEdge *> chosen;
-            int curPos = N, curC = bestC;
-            while (curPos > 0 && curC >= 0) {
-                BackPtr b = bp[curPos][curC];
-                if (b.prevPos < 0) break;
-                chosen.push_back(&edges[b.prevPos][b.edgeIdx]);
-                curPos = b.prevPos;
-                curC = b.prevCpos;
-            }
-            std::reverse(chosen.begin(), chosen.end());
+            std::vector<SegmentedToken> chosen;
+            SegmentSpan(cps, pos, spanEnd, chosen);
 
             for (size_t ti = 0; ti < chosen.size(); ++ti) {
-                const LatticeEdge *ed = chosen[ti];
-                if (ed->cpos == CPOS_UNK) continue;
-                if (ed->isParticle) {
-                    glossBody += "• " + ed->surface + ": " + ed->particleGloss + "\n";
+                const SegmentedToken &ed = chosen[ti];
+                if (ed.cpos == CPOS_UNK) continue;
+                if (ed.isParticle) {
+                    glossBody += "• " + ed.surface + ": " + ed.particleGloss + "\n";
                     continue;
                 }
-                DictEntry best = ed->entry;
-                std::string surf = ed->surface;
+                DictEntry best = ed.entry;
+                std::string surf = ed.surface;
                 // Merge trailing な onto na-adjective if the next token is the 1-char particle な
-                if (ed->cpos == CPOS_ADJ_NA && ti + 1 < chosen.size() &&
-                    chosen[ti + 1]->isParticle && chosen[ti + 1]->surface == "な") {
+                if (ed.cpos == CPOS_ADJ_NA && ti + 1 < chosen.size() &&
+                    chosen[ti + 1].isParticle && chosen[ti + 1].surface == "な") {
                     surf += "な";
                     ++ti;
                 }

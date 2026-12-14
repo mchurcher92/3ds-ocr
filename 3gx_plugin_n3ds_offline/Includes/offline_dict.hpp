@@ -105,6 +105,19 @@ private:
     };
     std::vector<UserEntry> userEntries_;
 
+    struct SegmentedToken {
+        int start{0};
+        int end{0};
+        uint8_t cpos{0};
+        bool isParticle{false};
+        bool isRendaku{false};
+        std::string surface;
+        std::string particleGloss;
+        DictEntry entry;
+    };
+
+    void SegmentSpan(const std::vector<uint32_t> &cps, size_t spanStart, size_t spanEnd,
+                     std::vector<SegmentedToken> &outTokens);
     bool ReadBlock(uint32_t blockId, const std::vector<uint8_t> *&outData);
     bool DecodeEntryAt(uint32_t blockId, uint16_t offInBlock, DictEntry &out);
 };
