@@ -107,6 +107,8 @@ extern "C" const OcrPayload::PayloadApi *Payload_GetApi(void)
         OCR_IsNew3DS,
         OCR_IsOfflineModeEnabled,
         OCR_SetOfflineModeEnabled,
+        OCR_IsLookupSnapToWord,
+        OCR_SetLookupSnapToWord,
         OCR_TestOfflineAssets,
         OCR_GetAnkiCredentialsLabel,
         OCR_GetAnkiModeLabel,

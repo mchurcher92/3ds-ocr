@@ -58,7 +58,8 @@ public:
 
     // Word mode: longest-match + deinflection starting at charIdx (with +/-1 fallback)
     bool LookupWordAt(const std::string &lineUtf8, int charIdx,
-                      std::vector<DictEntry> &outEntries);
+                      std::vector<DictEntry> &outEntries,
+                      bool snapToWordStart = false);
 
     // Region mode: Entry 0 = "Selection Translation" (OCR text + word-by-word gloss),
     // followed by full dictionary entries for each unique content word.

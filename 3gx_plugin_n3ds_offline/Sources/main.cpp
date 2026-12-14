@@ -34,6 +34,7 @@ namespace CTRPluginFramework
     static MenuEntry *s_entryAnkiSync = nullptr;
     static MenuEntry *s_entryOfflineMode = nullptr;
     static MenuEntry *s_entryHotReload = nullptr;
+    static MenuEntry *s_entryLookupStyle = nullptr;
 
     static MenuEntry *s_entryActivation = nullptr;
     static MenuEntry *s_entryLookup = nullptr;
@@ -82,6 +83,10 @@ namespace CTRPluginFramework
         if (!s_api) return;
         OcrKeyBindings *keys = s_api->GetKeyBindings();
         if (!keys) return;
+        if (s_entryLookupStyle) {
+            bool snap = s_api->IsLookupSnapToWord ? s_api->IsLookupSnapToWord() : false;
+            s_entryLookupStyle->Name() = snap ? "Lookup Anchor: [Word-Start]" : "Lookup Anchor: [Cursor-Forward]";
+        }
         if (s_entryActivation)
             s_entryActivation->Name() = "OCR Activation: [" + s_api->KeyToString(keys->activation) + "]";
         if (s_entryLookup)
@@ -394,6 +399,18 @@ namespace CTRPluginFramework
         }
     }
 
+    static void MenuEntry_ToggleLookupStyle(MenuEntry *entry)
+    {
+        if (!EnsurePayloadReady()) return;
+        bool next = !(s_api->IsLookupSnapToWord ? s_api->IsLookupSnapToWord() : false);
+        if (s_api->SetLookupSnapToWord) s_api->SetLookupSnapToWord(next);
+        UpdateSettingsEntryNames();
+        MessageBox("Lookup Anchor Updated",
+            next
+                ? "Word-Start mode enabled:\nClicking any character inside a multi-character word snaps to the start of that word (with cursor-forward matches below)."
+                : "Cursor-Forward mode enabled:\nStrictly looks up from the clicked character forward, only falling back if no match starts there.")();
+    }
+
     static void MenuEntry_SetActivation(MenuEntry *entry)   { if (s_api) EditHotkey(s_api->GetKeyBindings()->activation, "Activation Hotkey", "Activation hotkey updated!"); else EnsurePayloadReady(); }
     static void MenuEntry_SetLookup(MenuEntry *entry)       { if (s_api) EditHotkey(s_api->GetKeyBindings()->lookup, "Lookup / Point Key", "Lookup key updated!"); else EnsurePayloadReady(); }
     static void MenuEntry_SetModeToggle(MenuEntry *entry)   { if (s_api) EditHotkey(s_api->GetKeyBindings()->modeToggle, "Mode Toggle Key", "Mode toggle key updated!"); else EnsurePayloadReady(); }
@@ -453,6 +470,8 @@ namespace CTRPluginFramework
 
         MenuFolder *settingsFolder = new MenuFolder("OCR Settings", "Customize button combinations and controls.");
 
+        s_entryLookupStyle = new MenuEntry("Lookup Anchor", nullptr, MenuEntry_ToggleLookupStyle,
+            "Toggle between Cursor-Forward (strictly from clicked character) and Word-Start (snap to segmented word start).");
         s_entryActivation = new MenuEntry("OCR Activation", nullptr, MenuEntry_SetActivation,
             "Press [A] to change the hotkey combination that activates OCR during gameplay.");
         s_entryLookup = new MenuEntry("Word / Region Point", nullptr, MenuEntry_SetLookup,
@@ -476,6 +495,7 @@ namespace CTRPluginFramework
         MenuEntry *entryReset = new MenuEntry("Reset All Keys to Default", nullptr, MenuEntry_ResetKeys,
             "Press [A] to restore all OCR keys to their default controls.");
 
+        *settingsFolder += s_entryLookupStyle;
         *settingsFolder += s_entryActivation;
         *settingsFolder += s_entryLookup;
         *settingsFolder += s_entryModeToggle;

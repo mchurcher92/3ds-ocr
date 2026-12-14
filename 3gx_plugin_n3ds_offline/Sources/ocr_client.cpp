@@ -1336,9 +1336,23 @@ namespace CTRPluginFramework
 
     static bool s_isNew3DS = false;
     static bool s_offlineMode = false;
+    static bool s_lookupSnapToWord = false;
 
     static void OCR_LoadOfflineModePref(void)
     {
+        {
+            File lf;
+            s_lookupSnapToWord = false;
+            if (File::Open(lf, OCR_LOOKUP_MODE_PATH, File::READ) == 0) {
+                char lbuf[16] = {0};
+                s64 lsz = lf.GetSize();
+                if (lsz > 0) {
+                    u32 toRead = (u32)std::min<s64>(lsz, sizeof(lbuf) - 1);
+                    lf.Read(lbuf, toRead);
+                    s_lookupSnapToWord = (lbuf[0] == '1');
+                }
+            }
+        }
         bool n3ds = false;
         APT_CheckNew3DS(&n3ds);
         s_isNew3DS = n3ds;
@@ -1373,6 +1387,18 @@ namespace CTRPluginFramework
         s_offlineMode = enabled;
         File f;
         if (File::Open(f, OCR_OFFLINE_MODE_PATH, File::WRITE | File::CREATE | File::TRUNCATE) == 0) {
+            const char *val = enabled ? "1\n" : "0\n";
+            f.Write(val, strlen(val));
+        }
+    }
+
+    bool OCR_IsLookupSnapToWord(void) { return s_lookupSnapToWord; }
+
+    void OCR_SetLookupSnapToWord(bool enabled)
+    {
+        s_lookupSnapToWord = enabled;
+        File f;
+        if (File::Open(f, OCR_LOOKUP_MODE_PATH, File::WRITE | File::CREATE | File::TRUNCATE) == 0) {
             const char *val = enabled ? "1\n" : "0\n";
             f.Write(val, strlen(val));
         }
@@ -4463,7 +4489,7 @@ namespace CTRPluginFramework
                      detectScreen(SCREEN_ID_BOTTOM, screenBoxes[1]);
         // Release the 1.23 MB detection weight buffer and DBNet scratch pool before recognition allocates RecScratch
         detScratch.Reset();
-        std::vector<uint8_t>().swap(detModel.modelBuf);
+        detModel.modelBuf.Clear();
 
         if (detOk && bg->model && !bg->model->loaded && !bg->cancel.load(std::memory_order_acquire)) {
             std::string mErr;
@@ -5733,7 +5759,7 @@ namespace CTRPluginFramework
                                     }
                                 }
                             }
-                            offlineDict.LookupWordAt(stitchedText, charIdx, dictEnts);
+                            offlineDict.LookupWordAt(stitchedText, charIdx, dictEnts, OCR_IsLookupSnapToWord());
                             ShowOfflineEntries(dictEnts, stitchedText, curScreen, curX, curY, "", 0);
                             continue;
                         }
@@ -5770,7 +5796,7 @@ namespace CTRPluginFramework
                             }
 
                             u64 td0 = svcGetSystemTick();
-                            offlineDict.LookupWordAt(line.text, charIdx, dictEnts);
+                            offlineDict.LookupWordAt(line.text, charIdx, dictEnts, OCR_IsLookupSnapToWord());
                             if (curScreen == SCREEN_ID_BOTTOM) RestoreOfflineBusyBar();
                             ShowOfflineEntries(dictEnts, line.text, curScreen, curX, curY, "", 0);
                         } else {

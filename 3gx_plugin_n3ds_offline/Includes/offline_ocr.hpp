@@ -24,8 +24,40 @@ struct TextBox {
     int x1{0}, y1{0}, x2{0}, y2{0};
 };
 
+struct ModelBuffer {
+    uint8_t *ptr{nullptr};
+    size_t sz{0};
+    size_t allocSz{0};
+    bool isSvc{false};
+
+    ModelBuffer() = default;
+    ModelBuffer(const ModelBuffer &) = delete;
+    ModelBuffer &operator=(const ModelBuffer &) = delete;
+    ModelBuffer(ModelBuffer &&o) noexcept
+        : ptr(o.ptr), sz(o.sz), allocSz(o.allocSz), isSvc(o.isSvc) {
+        o.ptr = nullptr; o.sz = 0; o.allocSz = 0; o.isSvc = false;
+    }
+    ModelBuffer &operator=(ModelBuffer &&o) noexcept {
+        if (this != &o) {
+            Clear();
+            ptr = o.ptr; sz = o.sz; allocSz = o.allocSz; isSvc = o.isSvc;
+            o.ptr = nullptr; o.sz = 0; o.allocSz = 0; o.isSvc = false;
+        }
+        return *this;
+    }
+    ~ModelBuffer() { Clear(); }
+
+    bool Alloc(size_t bytes, uint32_t hintVaddr);
+    void Clear();
+
+    uint8_t *data() { return ptr; }
+    const uint8_t *data() const { return ptr; }
+    size_t size() const { return sz; }
+    bool empty() const { return ptr == nullptr || sz == 0; }
+};
+
 struct LoadedModel {
-    std::vector<uint8_t> modelBuf;
+    ModelBuffer modelBuf;
     size_t opsOffset{0};
     uint32_t numOps{0};
     std::vector<std::string> vocab;
@@ -45,7 +77,7 @@ struct DetOp {
 
 struct LoadedDetModel {
     std::string filePath;
-    std::vector<uint8_t> modelBuf;
+    ModelBuffer modelBuf;
     uint32_t numSlots{0};
     uint32_t inputSlot{0};
     uint32_t outputSlot{0};

@@ -11,7 +11,7 @@
 namespace OcrPayload
 {
     static const uint32_t kPayloadMagic      = 0x314C504F; // "OPL1"
-    static const uint32_t kPayloadAbiVersion = 2;
+    static const uint32_t kPayloadAbiVersion = 3;
     static const uint32_t kPayloadArenaSize  = 768U * 1024U; // 768 KiB (0xC0000)
     static const char    *kPayloadSdPath     = "/luma/ocr_offline/ocr_payload.bin";
     static const char    *kPayloadSdBakPath  = "/luma/ocr_offline/ocr_payload.bin.bak";
@@ -59,6 +59,8 @@ namespace OcrPayload
         bool        (*IsNew3DS)(void);
         bool        (*IsOfflineModeEnabled)(void);
         void        (*SetOfflineModeEnabled)(bool enabled);
+        bool        (*IsLookupSnapToWord)(void);
+        void        (*SetLookupSnapToWord)(bool enabled);
         bool        (*TestOfflineAssets)(std::string &outMsg);
 
         std::string (*GetAnkiCredentialsLabel)(void);

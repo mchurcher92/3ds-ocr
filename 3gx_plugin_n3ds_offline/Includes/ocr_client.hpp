@@ -15,6 +15,7 @@ namespace CTRPluginFramework
     #define OCR_ANKI_MODE_SD_PATH   "/luma/ocr_anki_mode.cfg"
     #define OCR_DEVICE_ID_SD_PATH   "/luma/ocr_device_id.txt"
     #define OCR_OFFLINE_MODE_PATH   "/luma/ocr_offline_mode.txt"
+    #define OCR_LOOKUP_MODE_PATH    "/luma/ocr_lookup_mode.txt"
     #define OCR_OFFLINE_MODEL_PATH  "/luma/ocr_offline/ocr_ppocrv4_int8.bin"
     #define OCR_OFFLINE_DET_PATH    "/luma/ocr_offline/ocr_det_int8.bin"
     #define OCR_OFFLINE_JMDICT_PATH "/luma/ocr_offline/jmdict_offline.bin"
@@ -110,6 +111,8 @@ namespace CTRPluginFramework
     bool        OCR_IsNew3DS(void);
     bool        OCR_IsOfflineModeEnabled(void);
     void        OCR_SetOfflineModeEnabled(bool enabled);
+    bool        OCR_IsLookupSnapToWord(void);
+    void        OCR_SetLookupSnapToWord(bool enabled);
     bool        OCR_TestOfflineAssets(std::string &out_msg);
     void        OCR_LaunchSession(void);
     void        OCR_UpdateFrame(void);

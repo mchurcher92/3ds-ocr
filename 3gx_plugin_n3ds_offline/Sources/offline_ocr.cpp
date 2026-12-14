@@ -2702,6 +2702,70 @@ bool CheckModelFile(const char *modelPath, std::string *outInfo) {
     return (ver == 1 || ver == 2) && ops > 0 && voc > 0;
 }
 
+bool ModelBuffer::Alloc(size_t bytes, uint32_t hintVaddr)
+{
+    Clear();
+    if (bytes == 0) return true;
+    const size_t aligned = (bytes + 0xFFF) & ~size_t(0xFFF);
+#ifdef __3DS__
+    u32 out = 0;
+    if (R_SUCCEEDED(svcControlMemoryUnsafe(&out, hintVaddr, aligned,
+            (MemOp)(MEMOP_REGION_SYSTEM | MEMOP_ALLOC),
+            (MemPerm)(MEMPERM_READ | MEMPERM_WRITE))) && out != 0) {
+        ptr = (uint8_t *)out;
+        sz = bytes;
+        allocSz = aligned;
+        isSvc = true;
+        return true;
+    }
+    out = 0;
+    if (R_SUCCEEDED(svcControlMemoryUnsafe(&out, hintVaddr, aligned,
+            (MemOp)(MEMOP_REGION_APP | MEMOP_ALLOC),
+            (MemPerm)(MEMPERM_READ | MEMPERM_WRITE))) && out != 0) {
+        ptr = (uint8_t *)out;
+        sz = bytes;
+        allocSz = aligned;
+        isSvc = true;
+        return true;
+    }
+    void *m = memalign(0x1000, aligned);
+    if (m) {
+        ptr = (uint8_t *)m;
+        sz = bytes;
+        allocSz = aligned;
+        isSvc = false;
+        return true;
+    }
+    return false;
+#else
+    void *m = std::malloc(aligned);
+    if (!m) return false;
+    ptr = (uint8_t *)m;
+    sz = bytes;
+    allocSz = aligned;
+    isSvc = false;
+    return true;
+#endif
+}
+
+void ModelBuffer::Clear()
+{
+    if (!ptr) return;
+#ifdef __3DS__
+    if (isSvc) {
+        svcControlMemoryUnsafe(nullptr, (u32)ptr, allocSz, MEMOP_FREE, (MemPerm)0);
+    } else {
+        std::free(ptr);
+    }
+#else
+    std::free(ptr);
+#endif
+    ptr = nullptr;
+    sz = 0;
+    allocSz = 0;
+    isSvc = false;
+}
+
 bool LoadModel(const char *modelPath, LoadedModel &outModel, std::string &err)
 {
     outModel = LoadedModel();
@@ -2720,10 +2784,14 @@ bool LoadModel(const char *modelPath, LoadedModel &outModel, std::string &err)
         return false;
     }
 
-    outModel.modelBuf.resize((size_t)fsz);
+    if (!outModel.modelBuf.Alloc((size_t)fsz, 0x07900000)) {
+        f.Close();
+        err = "Out of memory loading OCR model";
+        return false;
+    }
     if (!f.ReadExact(outModel.modelBuf.data(), (size_t)fsz)) {
         f.Close();
-        outModel.modelBuf.clear();
+        outModel.modelBuf.Clear();
         err = "Failed to read OCR model";
         return false;
     }
@@ -2732,7 +2800,7 @@ bool LoadModel(const char *modelPath, LoadedModel &outModel, std::string &err)
     const uint8_t *buf = outModel.modelBuf.data();
     const size_t len = outModel.modelBuf.size();
     if (std::memcmp(buf, "PPOCRV4I", 8) != 0) {
-        outModel.modelBuf.clear();
+        outModel.modelBuf.Clear();
         err = "Bad OCR model magic";
         return false;
     }
@@ -2741,23 +2809,23 @@ bool LoadModel(const char *modelPath, LoadedModel &outModel, std::string &err)
     outModel.numOps = ReadU32(buf + pos); pos += 4;
     uint32_t vocabSz = ReadU32(buf + pos); pos += 4;
     if ((ver != 1 && ver != 2) || outModel.numOps == 0 || outModel.numOps > 4096 || vocabSz == 0 || vocabSz > 16384) {
-        outModel.modelBuf.clear();
+        outModel.modelBuf.Clear();
         err = "Unsupported OCR model version";
         return false;
     }
 
     outModel.vocab.resize(vocabSz);
     for (uint32_t i = 0; i < vocabSz; ++i) {
-        if (pos >= len) { outModel.modelBuf.clear(); err = "Truncated vocab"; return false; }
+        if (pos >= len) { outModel.modelBuf.Clear(); err = "Truncated vocab"; return false; }
         uint8_t slen = buf[pos++];
-        if (pos + slen > len) { outModel.modelBuf.clear(); err = "Truncated vocab str"; return false; }
+        if (pos + slen > len) { outModel.modelBuf.Clear(); err = "Truncated vocab str"; return false; }
         outModel.vocab[i].assign((const char *)(buf + pos), slen);
         pos += slen;
     }
     if (ver == 2) {
         uint64_t scBytes = (uint64_t)outModel.numOps * 4ULL;
         if (pos > len || scBytes > (uint64_t)(len - pos)) {
-            outModel.modelBuf.clear();
+            outModel.modelBuf.Clear();
             err = "Truncated activation scales";
             return false;
         }
@@ -3733,9 +3801,12 @@ bool LoadDetModel(const char *detModelPath, LoadedDetModel &outModel, std::strin
         err = "Invalid det model size";
         return false;
     }
-    outModel.modelBuf.resize((size_t)fsz);
+    if (!outModel.modelBuf.Alloc((size_t)fsz, 0x07C00000)) {
+        err = "Out of memory loading Det model";
+        return false;
+    }
     if (!fp.ReadExact(outModel.modelBuf.data(), (size_t)fsz)) {
-        outModel.modelBuf.clear();
+        outModel.modelBuf.Clear();
         err = "Failed to read det model";
         return false;
     }
@@ -3743,7 +3814,7 @@ bool LoadDetModel(const char *detModelPath, LoadedDetModel &outModel, std::strin
 
     const uint8_t *mb = outModel.modelBuf.data();
     if (std::memcmp(mb, "OCRDET01", 8) != 0) {
-        outModel.modelBuf.clear();
+        outModel.modelBuf.Clear();
         err = "Bad det model magic";
         return false;
     }
@@ -3755,7 +3826,7 @@ bool LoadDetModel(const char *detModelPath, LoadedDetModel &outModel, std::strin
     if (ver != 1 || numOps == 0 || numOps > 4096 ||
         outModel.numSlots == 0 || outModel.numSlots > 256 ||
         outModel.inputSlot >= outModel.numSlots || outModel.outputSlot >= outModel.numSlots) {
-        outModel.modelBuf.clear();
+        outModel.modelBuf.Clear();
         err = "Unsupported det model version";
         return false;
     }

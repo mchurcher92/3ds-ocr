@@ -1414,17 +1414,28 @@ bool DictionaryEngine::LookupKanji(uint32_t cp, DictEntry &outEntry) {
 static int ScoreLookupEntry(const DictEntry &e, const std::string &rawSub,
                             const std::string &qSurf, const CandidateTerm &cand,
                             bool isRendaku, int pos, int len, int charIdx,
-                            int tokStart, int tokEnd, uint8_t tokCpos)
+                            int tokStart, int tokEnd, uint8_t tokCpos,
+                            bool snapToWordStart)
 {
     int score = 0;
 
     // 1. Viterbi segmentation alignment & cursor coverage
-    if (tokStart >= 0 && pos == tokStart && pos + len == tokEnd) {
-        score += 400;
-    } else if (tokStart >= 0 && pos == tokStart && pos <= charIdx && charIdx < pos + len) {
-        score += 180;
-    } else if (pos == charIdx) {
-        score += 80;
+    if (snapToWordStart) {
+        if (tokStart >= 0 && pos == tokStart && pos + len == tokEnd) {
+            score += 400;
+        } else if (tokStart >= 0 && pos == tokStart && pos <= charIdx && charIdx < pos + len) {
+            score += 180;
+        } else if (pos == charIdx) {
+            score += 80;
+        }
+    } else {
+        if (pos == charIdx && tokStart == charIdx && pos + len == tokEnd) {
+            score += 400;
+        } else if (pos == charIdx && tokEnd > charIdx && pos + len == tokEnd) {
+            score += 160;
+        } else if (pos == charIdx) {
+            score += 80;
+        }
     }
     if (pos <= charIdx && charIdx < pos + len) {
         score += 60;
@@ -1680,7 +1691,8 @@ void DictionaryEngine::SegmentSpan(const std::vector<uint32_t> &cps, size_t span
 }
 
 bool DictionaryEngine::LookupWordAt(const std::string &lineUtf8, int charIdx,
-                                    std::vector<DictEntry> &outEntries)
+                                    std::vector<DictEntry> &outEntries,
+                                    bool snapToWordStart)
 {
     outEntries.clear();
     std::vector<uint32_t> cps = Utf8ToCps(lineUtf8);
@@ -1737,7 +1749,8 @@ bool DictionaryEngine::LookupWordAt(const std::string &lineUtf8, int charIdx,
                             anyHit = true;
                             int sc = ScoreLookupEntry(h, sub, qSurf, c, isRendaku,
                                                       pos, len, charIdx,
-                                                      tokStart, tokEnd, tokCpos);
+                                                      tokStart, tokEnd, tokCpos,
+                                                      snapToWordStart);
                             std::string key = h.headword + "|" + h.reading;
                             auto it = seenIdx.find(key);
                             if (it != seenIdx.end()) {
@@ -1834,11 +1847,16 @@ bool DictionaryEngine::LookupWordAt(const std::string &lineUtf8, int charIdx,
         }
     };
 
-    if (tokStart >= 0 && tokStart != charIdx) {
+    if (snapToWordStart && tokStart >= 0 && tokStart != charIdx) {
         scanStartPos(tokStart);
     }
     scanStartPos(charIdx);
 
+    if (ranked.empty()) {
+        if (!snapToWordStart && tokStart >= 0 && tokStart != charIdx) {
+            scanStartPos(tokStart);
+        }
+    }
     if (ranked.empty()) {
         int fallbacks[2] = {std::max(0, charIdx - 1), std::min((int)cps.size() - 1, charIdx + 1)};
         for (int fPos : fallbacks) {
