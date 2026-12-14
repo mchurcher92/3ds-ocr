@@ -1,9 +1,11 @@
 #ifndef OFFLINE_FS_HPP
 #define OFFLINE_FS_HPP
 
+#include <algorithm>
 #include <cstdint>
 #include <cstddef>
 #include <cstring>
+#include <vector>
 
 #ifdef __3DS__
 #include <CTRPluginFramework.hpp>
@@ -99,11 +101,17 @@ public:
     bool ReadExact(void *buf, size_t len) {
 #ifdef __3DS__
         if (!open_) return false;
+        if (len == 0) return true;
         uint8_t *dst = (uint8_t *)buf;
+        if (len < 4096) {
+            return file_.Read(dst, (u32)len) == CTRPluginFramework::File::SUCCESS;
+        }
+        std::vector<uint8_t> bounce(std::min<size_t>(len, 65536u));
         size_t rem = len;
         while (rem > 0) {
-            u32 chunk = (rem > 262144) ? 262144u : (u32)rem;
-            if (file_.Read(dst, chunk) != CTRPluginFramework::File::SUCCESS) return false;
+            u32 chunk = (u32)std::min(rem, bounce.size());
+            if (file_.Read(bounce.data(), chunk) != CTRPluginFramework::File::SUCCESS) return false;
+            std::memcpy(dst, bounce.data(), chunk);
             dst += chunk;
             rem -= chunk;
         }
