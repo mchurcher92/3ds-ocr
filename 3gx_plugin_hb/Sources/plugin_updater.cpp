@@ -457,7 +457,7 @@ namespace
                     bc->cancelledByUser = true;
                     return MBEDTLS_ERR_NET_SEND_FAILED;
                 }
-                svcSleepThread(2000000ULL);
+                svcSleepThread(500000ULL);
                 LightLock_Lock(bc->socLock);
                 ret = send(bc->sock, (const char *)buf, chunk, 0);
                 savedErr = errno;
@@ -505,7 +505,7 @@ namespace
         }
 
         if (bc->rxBuf.empty()) {
-            bc->rxBuf.resize(32768);
+            bc->rxBuf.resize(65536);
         }
 
         int ret = -1;
@@ -527,7 +527,7 @@ namespace
                         bc->cancelledByUser = true;
                         return MBEDTLS_ERR_NET_RECV_FAILED;
                     }
-                    svcSleepThread(2000000ULL);
+                    svcSleepThread(500000ULL);
                     LightLock_Lock(bc->socLock);
                     ret = recv(bc->sock, (char *)bc->rxBuf.data(), bc->rxBuf.size(), 0);
                     savedErr = errno;
@@ -1330,8 +1330,10 @@ namespace
         return false;
     }
 
-    static const uint64_t kMtChunkSize = 262144ULL;
-    static const size_t   kMtNumSlots  = 4;
+    static const uint64_t kMtChunkSizeN3ds = 524288ULL;
+    static const uint64_t kMtChunkSizeO3ds = 262144ULL;
+    static const size_t   kMtMaxSlots      = 6;
+    static const int      kMtMaxWorkers    = 4;
 
     struct MtChunkSlot {
         std::vector<uint8_t> buf;
@@ -1339,7 +1341,7 @@ namespace
         uint64_t chunkIdx;
         std::atomic<int> state; // 0=FREE, 1=DOWNLOADING, 2=READY
 
-        MtChunkSlot() : buf(kMtChunkSize), len(0), chunkIdx(0), state(0) {}
+        MtChunkSlot() : len(0), chunkIdx(0), state(0) {}
     };
 
     struct MtDownloadState {
@@ -1351,17 +1353,23 @@ namespace
         std::atomic<uint64_t> totalDownloaded{0};
         ParsedUrl finalPu;
         uint64_t expectedSize;
+        uint64_t chunkSize;
+        size_t numSlots;
         uint64_t totalChunks;
         uint64_t nextToAssign;
         uint64_t nextToWrite;
         std::string workerErr;
-        MtChunkSlot slots[kMtNumSlots];
+        MtChunkSlot slots[kMtMaxSlots];
 
-        MtDownloadState(uint64_t expSize, uint64_t chunks)
-            : expectedSize(expSize), totalChunks(chunks), nextToAssign(0), nextToWrite(0) {
+        MtDownloadState(uint64_t expSize, uint64_t cSize, size_t nSlots, uint64_t chunks)
+            : expectedSize(expSize), chunkSize(cSize), numSlots(nSlots),
+              totalChunks(chunks), nextToAssign(0), nextToWrite(0) {
             LightLock_Init(&socLock);
             LightLock_Init(&queueLock);
             LightLock_Init(&errLock);
+            for (size_t i = 0; i < numSlots; ++i) {
+                slots[i].buf.resize((size_t)chunkSize);
+            }
         }
     };
 
@@ -1414,20 +1422,20 @@ namespace
                     LightLock_Unlock(&st->queueLock);
                     break;
                 }
-                if (st->nextToAssign - st->nextToWrite >= kMtNumSlots) {
+                if (st->nextToAssign - st->nextToWrite >= st->numSlots) {
                     LightLock_Unlock(&st->queueLock);
-                    svcSleepThread(2000000ULL);
+                    svcSleepThread(1000000ULL);
                     continue;
                 }
                 chunkIdx = st->nextToAssign++;
-                st->slots[chunkIdx % kMtNumSlots].state.store(1, std::memory_order_release);
+                st->slots[chunkIdx % st->numSlots].state.store(1, std::memory_order_release);
                 LightLock_Unlock(&st->queueLock);
             }
 
-            uint64_t chunkStart = chunkIdx * kMtChunkSize;
-            uint64_t chunkEnd = std::min<uint64_t>(st->expectedSize - 1, chunkStart + kMtChunkSize - 1);
+            uint64_t chunkStart = chunkIdx * st->chunkSize;
+            uint64_t chunkEnd = std::min<uint64_t>(st->expectedSize - 1, chunkStart + st->chunkSize - 1);
             size_t chunkLen = (size_t)(chunkEnd - chunkStart + 1);
-            MtChunkSlot &slot = st->slots[chunkIdx % kMtNumSlots];
+            MtChunkSlot &slot = st->slots[chunkIdx % st->numSlots];
 
             std::string werr;
             if (!isPreassigned) {
@@ -1564,9 +1572,16 @@ namespace
         outSha256Hex.clear();
         EnsureUpdaterLocks();
 
-        DrawStatusScreen("Downloading Update", label, "Connecting (2x MT)...", 0, true);
+        bool isN3ds = false;
+        APT_CheckNew3DS(&isN3ds);
+        uint64_t chunkSize = isN3ds ? kMtChunkSizeN3ds : kMtChunkSizeO3ds;
+        size_t numSlots = isN3ds ? kMtMaxSlots : 4;
+        int maxWorkers = isN3ds ? kMtMaxWorkers : 2;
 
-        uint64_t firstEnd = std::min<uint64_t>(expectedSize - 1, kMtChunkSize - 1);
+        DrawStatusScreen("Downloading Update", label,
+                         "Connecting (" + std::to_string(maxWorkers) + "x MT)...", 0, true);
+
+        uint64_t firstEnd = std::min<uint64_t>(expectedSize - 1, chunkSize - 1);
         std::unique_ptr<TlsClient> tls0;
         HttpHeaderInfo hdr0;
         std::string leftover0, finalUrl;
@@ -1670,8 +1685,8 @@ namespace
             return false;
         }
 
-        uint64_t totalChunks = (expectedSize + kMtChunkSize - 1) / kMtChunkSize;
-        std::unique_ptr<MtDownloadState> st(new MtDownloadState(expectedSize, totalChunks));
+        uint64_t totalChunks = (expectedSize + chunkSize - 1) / chunkSize;
+        std::unique_ptr<MtDownloadState> st(new MtDownloadState(expectedSize, chunkSize, numSlots, totalChunks));
         if (!ParseHttpsUrl(finalUrl, st->finalPu)) {
             err = "Invalid final HTTPS URL";
             return false;
@@ -1685,23 +1700,8 @@ namespace
 
         std::string cipher = tls0->ShortCipherName();
 
-        std::unique_ptr<TlsClient> tls1;
-        HttpHeaderInfo hdr1;
-        std::string leftover1;
-        bool hasWorker1 = false;
-        if (totalChunks >= 2) {
-            uint64_t s1 = kMtChunkSize;
-            uint64_t e1 = std::min<uint64_t>(expectedSize - 1, 2ULL * kMtChunkSize - 1);
-            std::string dummyUrl, w1Err;
-            if (OpenHttpsRangeRequest(finalUrl, s1, e1, false, tls1, hdr1, leftover1, dummyUrl, w1Err, true) &&
-                hdr1.statusCode == 206) {
-                hasWorker1 = true;
-            } else {
-                tls1.reset();
-            }
-        }
-
-        MtWorkerArg args[2];
+        int targetWorkers = std::min<int>(maxWorkers, (int)totalChunks);
+        MtWorkerArg args[kMtMaxWorkers];
         args[0].st = st.get();
         tls0->SetBioSync(&st->cancelFlag, &st->socLock);
         args[0].initTls = std::move(tls0);
@@ -1712,27 +1712,26 @@ namespace
         st->slots[0].state.store(1, std::memory_order_release);
         st->nextToAssign = 1;
 
-        if (hasWorker1) {
-            args[1].st = st.get();
-            tls1->SetBioSync(&st->cancelFlag, &st->socLock);
-            args[1].initTls = std::move(tls1);
-            args[1].initLeftover = std::move(leftover1);
-            args[1].initNeedReconnect = hdr1.connectionClose;
-            args[1].hasInitChunk = true;
-            args[1].initChunkIdx = 1;
-            st->slots[1].state.store(1, std::memory_order_release);
-            st->nextToAssign = 2;
+        for (int i = 1; i < targetWorkers; ++i) {
+            args[i].st = st.get();
+            args[i].hasInitChunk = false;
         }
 
-        bool isN3ds = false;
-        APT_CheckNew3DS(&isN3ds);
-        int core0 = isN3ds ? 2 : -1;
-        int core1 = isN3ds ? (ProbeCoreSchedulable(3) ? 3 : 0) : -1;
+        int cores[kMtMaxWorkers] = {-1, -1, -1, -1};
+        int prios[kMtMaxWorkers] = {0x30, 0x31, 0x31, 0x32};
+        if (isN3ds) {
+            bool core3Ok = ProbeCoreSchedulable(3);
+            bool core1Ok = ProbeCoreSchedulable(1);
+            cores[0] = 2;
+            cores[1] = core3Ok ? 3 : 0;
+            cores[2] = 2;
+            cores[3] = core3Ok ? 3 : (core1Ok ? 1 : 0);
+        }
 
-        ThreadEx *threads[2] = {nullptr, nullptr};
+        ThreadEx *threads[kMtMaxWorkers] = {nullptr, nullptr, nullptr, nullptr};
         int activeWorkers = 0;
 
-        threads[0] = new ThreadEx(MtRangeWorkerEntry, 32768, 0x30, core0);
+        threads[0] = new ThreadEx(MtRangeWorkerEntry, 32768, prios[0], cores[0]);
         if (R_FAILED(threads[0]->Start(&args[0]))) {
             delete threads[0];
             threads[0] = nullptr;
@@ -1743,16 +1742,13 @@ namespace
         }
         activeWorkers = 1;
 
-        if (hasWorker1) {
-            threads[1] = new ThreadEx(MtRangeWorkerEntry, 32768, 0x31, core1);
-            if (R_FAILED(threads[1]->Start(&args[1]))) {
-                delete threads[1];
-                threads[1] = nullptr;
-                st->slots[1].state.store(0, std::memory_order_release);
-                st->nextToAssign = 1;
-                args[1].initTls.reset();
+        for (int i = 1; i < targetWorkers; ++i) {
+            threads[i] = new ThreadEx(MtRangeWorkerEntry, 32768, prios[i], cores[i]);
+            if (R_FAILED(threads[i]->Start(&args[i]))) {
+                delete threads[i];
+                threads[i] = nullptr;
             } else {
-                activeWorkers = 2;
+                activeWorkers++;
             }
         }
 
@@ -1778,7 +1774,7 @@ namespace
                 }
             }
 
-            size_t writeSlotIdx = (size_t)(st->nextToWrite % kMtNumSlots);
+            size_t writeSlotIdx = (size_t)(st->nextToWrite % st->numSlots);
             if (st->slots[writeSlotIdx].state.load(std::memory_order_acquire) == 2) {
                 MtChunkSlot &slot = st->slots[writeSlotIdx];
                 if (outFile.Write(slot.buf.data(), (u32)slot.len) != File::SUCCESS) {
@@ -1801,7 +1797,7 @@ namespace
                 ok = false;
                 break;
             } else {
-                svcSleepThread(2000000ULL);
+                svcSleepThread(1000000ULL);
             }
 
             now = osGetTime();
@@ -1823,7 +1819,7 @@ namespace
         }
 
         st->cancelFlag.store(true, std::memory_order_release);
-        for (int i = 0; i < 2; ++i) {
+        for (int i = 0; i < kMtMaxWorkers; ++i) {
             if (threads[i]) {
                 threads[i]->Join(true);
                 delete threads[i];

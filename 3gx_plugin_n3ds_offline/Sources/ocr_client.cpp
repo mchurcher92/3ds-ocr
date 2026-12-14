@@ -89,8 +89,10 @@ namespace CTRPluginFramework
     static bool s_socInitialized = false;
     static bool s_socBorrowed = false;
     static u32  s_socBufferAddr = 0;
+    static u32  s_socBufferSize = 0;
     static bool s_socBufferIsHeap = false;
-    static const u32 SOC_BUFFER_SIZE = 0x48000; // 288 KB (minimum required by 3DS soc:u service)
+    static const u32 SOC_BUFFER_SIZE_LARGE = 0x80000; // 512 KB
+    static const u32 SOC_BUFFER_SIZE = 0x48000;       // 288 KB (minimum required by 3DS soc:u service)
 
     extern "C" {
         extern Handle SOCU_handle;
@@ -1448,9 +1450,11 @@ namespace CTRPluginFramework
             if (s_socBufferIsHeap) {
                 free((void *)s_socBufferAddr);
             } else {
-                svcControlMemoryUnsafe(nullptr, s_socBufferAddr, SOC_BUFFER_SIZE, MEMOP_FREE, (MemPerm)0);
+                u32 freeSz = s_socBufferSize ? s_socBufferSize : SOC_BUFFER_SIZE;
+                svcControlMemoryUnsafe(nullptr, s_socBufferAddr, freeSz, MEMOP_FREE, (MemPerm)0);
             }
             s_socBufferAddr = 0;
+            s_socBufferSize = 0;
             s_socBufferIsHeap = false;
         }
         s_socInitialized = false;
@@ -2010,21 +2014,22 @@ namespace CTRPluginFramework
                 }
             };
 
-            auto trySocControlMem = [&](u32 addr, MemOp region) {
+            auto trySocControlMem = [&](u32 addr, MemOp region, u32 bufSize) {
                 if (s_socInitialized || socRes == static_cast<Result>(0xC8A0700B))
                     return;
                 outAddr = addr;
-                memRes = svcControlMemoryUnsafe(&outAddr, addr, SOC_BUFFER_SIZE,
+                memRes = svcControlMemoryUnsafe(&outAddr, addr, bufSize,
                     (MemOp)(region | MEMOP_ALLOC), (MemPerm)(MEMPERM_READ | MEMPERM_WRITE));
                 if (R_SUCCEEDED(memRes)) {
-                    socRes = socInit((u32 *)addr, SOC_BUFFER_SIZE);
+                    socRes = socInit((u32 *)addr, bufSize);
                     if (R_SUCCEEDED(socRes)) {
                         s_socBufferAddr = addr;
+                        s_socBufferSize = bufSize;
                         s_socBufferIsHeap = false;
                         s_socBorrowed = false;
                         s_socInitialized = true;
                     } else {
-                        svcControlMemoryUnsafe(nullptr, addr, SOC_BUFFER_SIZE, MEMOP_FREE, (MemPerm)0);
+                        svcControlMemoryUnsafe(nullptr, addr, bufSize, MEMOP_FREE, (MemPerm)0);
                         outAddr = 0;
                         if (socRes == static_cast<Result>(0xC8A0700B))
                             tryBorrowHostSoc();
@@ -2032,25 +2037,33 @@ namespace CTRPluginFramework
                 }
             };
 
-            // Strategies 1-3: Outside plugin heap first (retail/CTR-SDK safe; matches working Ultra Moon path)
-            trySocControlMem(0x07200000, MEMOP_REGION_APP);
-            trySocControlMem(0x074C0000, MEMOP_REGION_SYSTEM);
-            trySocControlMem(0x074C0000, MEMOP_REGION_APP);
+            // Strategies 1-3: Outside plugin heap first (try 512 KB, fall back to 288 KB)
+            trySocControlMem(0x07200000, MEMOP_REGION_APP, SOC_BUFFER_SIZE_LARGE);
+            trySocControlMem(0x074C0000, MEMOP_REGION_SYSTEM, SOC_BUFFER_SIZE_LARGE);
+            trySocControlMem(0x074C0000, MEMOP_REGION_APP, SOC_BUFFER_SIZE_LARGE);
+            trySocControlMem(0x07200000, MEMOP_REGION_APP, SOC_BUFFER_SIZE);
+            trySocControlMem(0x074C0000, MEMOP_REGION_SYSTEM, SOC_BUFFER_SIZE);
+            trySocControlMem(0x074C0000, MEMOP_REGION_APP, SOC_BUFFER_SIZE);
 
             // Strategy 4 (Homebrew fallback): CTRPF plugin heap when RESLIMIT_COMMIT blocks svcControlMemoryUnsafe
             if (!s_socInitialized && socRes != static_cast<Result>(0xC8A0700B)) {
-                void *heapSocBuf = memalign(0x1000, SOC_BUFFER_SIZE);
-                if (heapSocBuf) {
-                    socRes = socInit((u32 *)heapSocBuf, SOC_BUFFER_SIZE);
-                    if (R_SUCCEEDED(socRes)) {
-                        s_socBufferAddr = (u32)heapSocBuf;
-                        s_socBufferIsHeap = true;
-                        s_socBorrowed = false;
-                        s_socInitialized = true;
-                    } else {
-                        free(heapSocBuf);
-                        if (socRes == static_cast<Result>(0xC8A0700B))
-                            tryBorrowHostSoc();
+                const u32 heapSizes[2] = { SOC_BUFFER_SIZE_LARGE, SOC_BUFFER_SIZE };
+                for (int hi = 0; hi < 2 && !s_socInitialized && socRes != static_cast<Result>(0xC8A0700B); ++hi) {
+                    u32 sz = heapSizes[hi];
+                    void *heapSocBuf = memalign(0x1000, sz);
+                    if (heapSocBuf) {
+                        socRes = socInit((u32 *)heapSocBuf, sz);
+                        if (R_SUCCEEDED(socRes)) {
+                            s_socBufferAddr = (u32)heapSocBuf;
+                            s_socBufferSize = sz;
+                            s_socBufferIsHeap = true;
+                            s_socBorrowed = false;
+                            s_socInitialized = true;
+                        } else {
+                            free(heapSocBuf);
+                            if (socRes == static_cast<Result>(0xC8A0700B))
+                                tryBorrowHostSoc();
+                        }
                     }
                 }
             }

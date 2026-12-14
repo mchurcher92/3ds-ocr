@@ -88,7 +88,8 @@ namespace CTRPluginFramework
     static u32  s_socAliasAddr = 0;
     static u32  s_socBufferSize = 0;
     static bool s_socBufferIsHeap = false;
-    static const u32 SOC_BUFFER_SIZE = 0x48000; // 288 KB (minimum required by 3DS soc:u service)
+    static const u32 SOC_BUFFER_SIZE_LARGE = 0x80000; // 512 KB (higher throughput for multi-stream TLS)
+    static const u32 SOC_BUFFER_SIZE = 0x48000;       // 288 KB (minimum required by 3DS soc:u service)
 
     extern "C" {
         extern Handle SOCU_handle;
@@ -1646,7 +1647,10 @@ namespace CTRPluginFramework
                 }
             };
 
-            // Strategies 1-3: Outside plugin heap with standard 288 KB buffer
+            // Strategies 1-3: Outside plugin heap (try 512 KB first, fall back to 288 KB)
+            trySocControlMem(0x07200000, MEMOP_REGION_APP, SOC_BUFFER_SIZE_LARGE);
+            trySocControlMem(0x074C0000, MEMOP_REGION_SYSTEM, SOC_BUFFER_SIZE_LARGE);
+            trySocControlMem(0x074C0000, MEMOP_REGION_APP, SOC_BUFFER_SIZE_LARGE);
             trySocControlMem(0x07200000, MEMOP_REGION_APP, SOC_BUFFER_SIZE);
             trySocControlMem(0x074C0000, MEMOP_REGION_SYSTEM, SOC_BUFFER_SIZE);
             trySocControlMem(0x074C0000, MEMOP_REGION_APP, SOC_BUFFER_SIZE);
@@ -1663,11 +1667,11 @@ namespace CTRPluginFramework
             // (Plugin heap is MEMSTATE_SHARED, which svcCreateMemoryBlock rejects with 0xE0A01BF5;
             // aliasing as MEMSTATE_PRIVATE via svcMapProcessMemoryEx satisfies socInit.)
             if (!s_socInitialized && socRes != static_cast<Result>(0xC8A0700B)) {
-                const u32 heapCandidates[3] = { SOC_BUFFER_SIZE, 0x20000, 0x10000 };
-                for (int ci = 0; ci < 3 && !s_socInitialized && socRes != static_cast<Result>(0xC8A0700B); ++ci) {
+                const u32 heapCandidates[4] = { SOC_BUFFER_SIZE_LARGE, SOC_BUFFER_SIZE, 0x20000, 0x10000 };
+                for (int ci = 0; ci < 4 && !s_socInitialized && socRes != static_cast<Result>(0xC8A0700B); ++ci) {
                     u32 sz = heapCandidates[ci];
-                    if (ci == 0 && !HeapCanFit(sz + 0x28000)) continue;
-                    if (ci == 1 && !HeapCanFit(sz + 0x18000)) continue;
+                    if (ci <= 1 && !HeapCanFit(sz + 0x28000)) continue;
+                    if (ci == 2 && !HeapCanFit(sz + 0x18000)) continue;
                     void *heapSocBuf = memalign(0x1000, sz);
                     if (heapSocBuf) {
                         u32 aliasVa = OCR_FindFreeVa(sz);
