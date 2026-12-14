@@ -756,6 +756,28 @@ bool DictionaryEngine::Open(const char *jmdictPath, const char *kanjidicPath, st
     return true;
 }
 
+bool DictionaryEngine::OpenKanjiOnly(const char *kanjidicPath, std::string &err) {
+    Close();
+    if (!kanjidicPath || !kanjiFile_.OpenRead(kanjidicPath)) {
+        err = "Missing " + std::string(kanjidicPath ? kanjidicPath : "");
+        return false;
+    }
+    uint8_t khdr[16];
+    if (!kanjiFile_.ReadExact(khdr, 16) ||
+        (std::memcmp(khdr, "KANJIOF2", 8) != 0 && std::memcmp(khdr, "KANJIOFF", 8) != 0)) {
+        kanjiFile_.Close();
+        err = "Invalid kanjidic header";
+        return false;
+    }
+    kanjiCount_ = RdU32(khdr + 12);
+    if (kanjiCount_ == 0) {
+        kanjiFile_.Close();
+        err = "Empty kanjidic";
+        return false;
+    }
+    return true;
+}
+
 void DictionaryEngine::Close() {
     jmdictFile_.Close();
     kanjiFile_.Close();

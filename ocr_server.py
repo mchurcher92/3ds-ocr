@@ -11268,9 +11268,17 @@ def handle_3ds_session(
                             _safe_send_pair(hdr, kanji_rgb)
                     continue
                 elif cmd_or_screen == CMD_ADD_ANKI_KANJI:
-                    if not last_kanji_char:
+                    cp_val = ((x & 0xFF) << 16) | (y & 0xFFFF)
+                    if cp_val > 0:
+                        try:
+                            kanji_char = chr(cp_val)
+                        except (ValueError, OverflowError):
+                            kanji_char = last_kanji_char
+                    else:
+                        kanji_char = last_kanji_char
+                    if not kanji_char:
                         continue
-                    kanji_res = pipeline.word_meta_mgr.get_kanji_details(last_kanji_char, pipeline.jamdict)
+                    kanji_res = pipeline.word_meta_mgr.get_kanji_details(kanji_char, pipeline.jamdict)
                     target_scr_snap = last_target_screen_id
                     ss_img = _build_anki_screenshot()
 
@@ -11296,7 +11304,7 @@ def handle_3ds_session(
                             done_banner: str,
                             _global_remaining: int,
                             rid: int = req_id,
-                            kch: str = last_kanji_char,
+                            kch: str = kanji_char,
                             tid: int = active_title_id,
                             t_scr: int = target_scr_snap,
                         ) -> None:

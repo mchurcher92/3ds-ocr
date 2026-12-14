@@ -45,6 +45,7 @@ struct KanjiDetails {
 class DictionaryEngine {
 public:
     bool Open(const char *jmdictPath, const char *kanjidicPath, std::string &err);
+    bool OpenKanjiOnly(const char *kanjidicPath, std::string &err);
     void Close();
     bool IsOpen() const { return jmdictFile_.IsOpen(); }
 

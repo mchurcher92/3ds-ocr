@@ -4550,6 +4550,7 @@ namespace CTRPluginFramework
         OfflineDict::DictionaryEngine offlineDict;
         OfflineFont::FontPack offlineFont;
         OfflineOcr::LoadedModel offlineModel;
+        bool localKanjiReady = false;
         int sock = -1;
         sha256_stream_t tx_stream, rx_stream;
         memset(&tx_stream, 0, sizeof(tx_stream));
@@ -4566,7 +4567,16 @@ namespace CTRPluginFramework
                 return;
             }
             offlineDict.LoadUserDictsForTitle(OCR_OFFLINE_USER_DICT_DIR, Process::GetTitleID());
+            localKanjiReady = true;
         } else {
+            std::string kErr;
+            if (offlineDict.OpenKanjiOnly(OCR_OFFLINE_KANJI_PATH, kErr) &&
+                offlineFont.Open(OCR_OFFLINE_FONT_PATH, kErr)) {
+                localKanjiReady = true;
+            } else {
+                offlineDict.Close();
+                offlineFont.Close();
+            }
         // Ensure server endpoints and PSK are configured on SD card
         OCR_LoadConfig();
         OCR_LoadAnkiCredentials(true);
@@ -4770,6 +4780,7 @@ namespace CTRPluginFramework
         bool hasPopup = false;
         int popupTargetScreen = SCREEN_ID_BOTTOM;
         bool hasKanjiWindow = false;
+        bool kanjiWindowIsLocal = false;
         int kanjiTargetScreen = SCREEN_ID_TOP;
         s_kanjiScrollY = 0;
         s_kanjiMaxScrollY = 0;
@@ -4873,6 +4884,9 @@ namespace CTRPluginFramework
         auto DismissKanjiWindow = [&](void) {
             if (hasKanjiWindow) {
                 hasKanjiWindow = false;
+                kanjiWindowIsLocal = false;
+                activeOfflineKanji = OfflineDict::KanjiDetails();
+                offlineKanjiHotspots.clear();
                 OCR_FreeKanjiBuffer();
                 for (int b = 0; b < 2; ++b) {
                     const Screen &scr = (kanjiTargetScreen == SCREEN_ID_TOP) ? OSD::GetTopScreen() : OSD::GetBottomScreen();
@@ -5216,21 +5230,23 @@ namespace CTRPluginFramework
             }
         };
 
-        auto OpenOfflineKanjiWindow = [&](uint32_t kanjiCp) {
-            if (!offlineDict.LookupKanjiDetails(kanjiCp, activeOfflineKanji)) return;
+        auto OpenOfflineKanjiWindow = [&](uint32_t kanjiCp) -> bool {
+            if (!localKanjiReady || !offlineDict.LookupKanjiDetails(kanjiCp, activeOfflineKanji)) return false;
             if (!s_kanjiTallBuffer.Alloc(0x07400000, KANJI_TALL_RGB_SIZE)) {
                 OSD::Notify("Kanji Error: Out of memory", Color::Red);
-                return;
+                return false;
             }
             int contentH = RenderOfflineKanjiToTallBuffer(s_kanji_tall, activeOfflineKanji, offlineFont, offlineKanjiHotspots);
             kanjiTargetScreen = (popupTargetScreen == SCREEN_ID_TOP) ? SCREEN_ID_BOTTOM : SCREEN_ID_TOP;
             hasKanjiWindow = true;
+            kanjiWindowIsLocal = true;
             s_kanjiScrollY = 0;
             s_kanjiMaxScrollY = std::max(0, contentH - (POPUP_HEIGHT - 24));
             for (int b = 0; b < 2; ++b) {
                 DrawKanjiCrop(kanjiTargetScreen, s_kanji_tall, 0);
                 PresentFrame();
             }
+            return true;
         };
 
         // Render initial cursor on both buffers
@@ -5527,10 +5543,14 @@ namespace CTRPluginFramework
                         } else if (popY >= 216) {
                             tallY = (KANJI_TALL_HEIGHT - 24) + (popY - 216);
                         }
-                        if (offlineMode) {
+                        if (kanjiWindowIsLocal) {
                             for (const auto &hs : offlineKanjiHotspots) {
                                 if (popX >= hs.x1 && popX <= hs.x2 && tallY >= hs.y1 && tallY <= hs.y2) {
-                                    OpenOfflineKanjiWindow(hs.cp);
+                                    if (!OpenOfflineKanjiWindow(hs.cp) && !offlineMode) {
+                                        s_kanjiScrollY = 0;
+                                        s_kanjiMaxScrollY = 0;
+                                        SendKanjiLookup(hs.cp);
+                                    }
                                     break;
                                 }
                             }
@@ -5559,8 +5579,11 @@ namespace CTRPluginFramework
                         if (getActivePopupInfo(pe, pg, gs, ps)) {
                             uint32_t kanjiCp = 0;
                             if (TryGetKanjiAtPopupCoord(popX, popY, *pg, *pe, gs, ps, kanjiCp)) {
-                                if (offlineMode) {
-                                    OpenOfflineKanjiWindow(kanjiCp);
+                                if (localKanjiReady) {
+                                    if (OpenOfflineKanjiWindow(kanjiCp) || offlineMode) {
+                                        continue;
+                                    }
+                                } else if (offlineMode) {
                                     continue;
                                 }
                                 s_kanjiScrollY = 0;
@@ -6079,6 +6102,12 @@ namespace CTRPluginFramework
                         continue;
                     }
                     uint8_t kanjiAnkiPkt[5] = { CMD_ADD_ANKI_KANJI, 0, 0, 0, 0 };
+                    if (kanjiWindowIsLocal && activeOfflineKanji.found && activeOfflineKanji.cp != 0) {
+                        uint16_t hi = htons((uint16_t)((activeOfflineKanji.cp >> 16) & 0xFFFF));
+                        uint16_t lo = htons((uint16_t)(activeOfflineKanji.cp & 0xFFFF));
+                        memcpy(&kanjiAnkiPkt[1], &hi, 2);
+                        memcpy(&kanjiAnkiPkt[3], &lo, 2);
+                    }
                     SendSessionPacket(kanjiAnkiPkt, sizeof(kanjiAnkiPkt), true);
                     continue;
                 }
@@ -6508,6 +6537,9 @@ namespace CTRPluginFramework
                                 s_kanjiScrollY = 0;
                                 kanjiTargetScreen = targetScreenId;
                                 hasKanjiWindow = true;
+                                kanjiWindowIsLocal = false;
+                                activeOfflineKanji = OfflineDict::KanjiDetails();
+                                offlineKanjiHotspots.clear();
                                 for (int b = 0; b < 2; ++b) {
                                     DrawKanjiCrop(kanjiTargetScreen, s_kanji_tall, 0);
                                     PresentFrame();
