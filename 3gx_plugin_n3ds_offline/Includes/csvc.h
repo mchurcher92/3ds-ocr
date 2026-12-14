@@ -22,8 +22,8 @@ extern "C" {
 
 #include <types.h>
 
-#define PA_RWX(add)            (add == 0 ? 0 : (add < 0x30000000 ? (u32)((add) | (1u << 31)) : add))
-#define PA_FROM_VA(addr)        PA_RWX(svcConvertVAToPA((void *)addr, false))
+inline u32 PA_RWX(u32 addr) { return (addr == 0 ? 0 : (addr < 0x30000000 ? (u32)((addr) | (1u << 31)) : addr)); }
+#define PA_FROM_VA(addr) (PA_RWX(svcConvertVAToPA((void *)addr, false)))
 
 /// Operations for svcControlService
 typedef enum ServiceOp
@@ -76,6 +76,13 @@ void svcInvalidateEntireInstructionCache(void);
 
 ///@name Memory management
 ///@{
+
+/// Flags for svcMapProcessMemoryEx
+typedef enum MapExFlags
+{
+    MAPEXFLAGS_PRIVATE = BIT(0), ///< Maps the memory as PRIVATE (0xBB05) instead of SHARED (0x5806)
+} MapExFlags;
+
 /**
  * @brief Maps a block of process memory.
  * @param dstProcessHandle Handle of the process to map the memory in (destination)
@@ -83,8 +90,9 @@ void svcInvalidateEntireInstructionCache(void);
  * @param srcProcessHandle Handle of the process to map the memory from (source)
  * @param srcAddress Start address of the memory block in the source process
  * @param size Size of the block of the memory to map (truncated to a multiple of 0x1000 bytes)
+ * @param flags Extended flags for mapping the memory (see MapExFlags)
 */
-Result svcMapProcessMemoryEx(Handle dstProcessHandle, u32 destAddress, Handle srcProcessHandle, u32 srcAddress, u32 size);
+Result svcMapProcessMemoryEx(Handle dstProcessHandle, u32 destAddress, Handle srcProcessHandle, u32 srcAddress, u32 size, MapExFlags flags);
 
 /**
  * @brief Unmaps a block of process memory.
@@ -181,6 +189,12 @@ typedef enum ProcessOp
                                 ///< lock: 0 to unlock threads, any other value to lock threads
                                 ///< threadPredicate: can be NULL or a funcptr to a predicate (typedef bool (*ThreadPredicate)(KThread *thread);)
                                 ///< The predicate must return true to operate on the thread
+    PROCESSOP_SCHEDULE_THREADS_WITHOUT_TLS_MAGIC, ///< Lock / Unlock the process's threads
+                                                ///< svcControlProcess(handle, PROCESSOP_SCHEDULE_THREADS, lock, tlsvalue)
+                                                ///< lock: 0 to unlock threads, any other value to lock threads
+                                                ///< tlsvalue: threads with this tls value won't be affected
+    PROCESSOP_DISABLE_CREATE_THREAD_RESTRICTIONS, ///< Disable any thread creation restrictions, such as priority value
+                                                  ///< or allowed cores
 } ProcessOp;
 
 Result  svcControlProcess(Handle process, ProcessOp op, u32 varg2, u32 varg3);
