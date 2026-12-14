@@ -92,18 +92,21 @@ namespace
 
     static bool FileExists(const char *path, uint64_t *outSize = nullptr)
     {
-        struct stat st;
-        if (stat(path, &st) != 0) return false;
-        if (S_ISDIR(st.st_mode)) return false;
-        if (outSize) *outSize = (uint64_t)st.st_size;
+        if (!path || !*path) return false;
+        if (File::Exists(path) != 1) return false;
+        if (outSize) {
+            File f;
+            if (File::Open(f, path, File::READ) != File::SUCCESS) return false;
+            *outSize = f.GetSize();
+            f.Close();
+        }
         return true;
     }
 
     static bool DirExists(const char *path)
     {
-        struct stat st;
-        if (stat(path, &st) != 0) return false;
-        return S_ISDIR(st.st_mode);
+        if (!path || !*path) return false;
+        return Directory::IsExists(path) == 1;
     }
 
     static void EnsureDirExists(const char *path)
@@ -111,38 +114,46 @@ namespace
         if (!path || !*path) return;
         std::string cur;
         for (const char *p = path; *p; ++p) {
-            cur.push_back(*p);
             if (*p == '/' && cur.size() > 1) {
-                mkdir(cur.c_str(), 0777);
+                if (Directory::IsExists(cur) != 1) {
+                    Directory::Create(cur);
+                }
             }
+            cur.push_back(*p);
         }
-        mkdir(cur.c_str(), 0777);
+        if (!cur.empty() && cur.back() == '/') {
+            cur.pop_back();
+        }
+        if (!cur.empty() && Directory::IsExists(cur) != 1) {
+            Directory::Create(cur);
+        }
     }
 
     static bool AtomicReplaceFile(const char *tmpPath, const char *destPath, std::string &err)
     {
         std::string bakPath = std::string(destPath) + ".bak";
-        bool hadExisting = FileExists(destPath, nullptr);
+        bool hadExisting = (File::Exists(destPath) == 1);
         if (hadExisting) {
-            std::remove(bakPath.c_str());
-            if (std::rename(destPath, bakPath.c_str()) != 0) {
-                err = "Failed to back up " + std::string(destPath) + " (errno " + std::to_string(errno) + ")";
-                std::remove(tmpPath);
+            if (File::Exists(bakPath) == 1) {
+                File::Remove(bakPath);
+            }
+            if (File::Rename(destPath, bakPath) != File::SUCCESS) {
+                err = "Failed to back up " + std::string(destPath);
+                File::Remove(tmpPath);
                 return false;
             }
         }
-        if (std::rename(tmpPath, destPath) == 0) {
+        if (File::Rename(tmpPath, destPath) == File::SUCCESS) {
             if (hadExisting) {
-                std::remove(bakPath.c_str());
+                File::Remove(bakPath);
             }
             return true;
         }
-        int renameErr = errno;
         if (hadExisting) {
-            std::rename(bakPath.c_str(), destPath);
+            File::Rename(bakPath, destPath);
         }
-        err = "Failed to replace " + std::string(destPath) + " (errno " + std::to_string(renameErr) + ")";
-        std::remove(tmpPath);
+        err = "Failed to replace " + std::string(destPath);
+        File::Remove(tmpPath);
         return false;
     }
 
@@ -153,21 +164,35 @@ namespace
     static std::map<std::string, std::string> LoadUpdateState(void)
     {
         std::map<std::string, std::string> state;
-        FILE *fp = std::fopen(kUpdateStatePath, "rb");
-        if (!fp) return state;
-        char line[512];
-        while (std::fgets(line, sizeof(line), fp)) {
-            size_t len = std::strlen(line);
-            while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) {
-                line[--len] = '\0';
-            }
-            if (len == 0 || line[0] == '#') continue;
-            char *eq = std::strchr(line, '=');
-            if (!eq) continue;
-            *eq = '\0';
-            state[std::string(line)] = std::string(eq + 1);
+        File f;
+        if (File::Open(f, kUpdateStatePath, File::READ) != File::SUCCESS) {
+            return state;
         }
-        std::fclose(fp);
+        u64 sz = f.GetSize();
+        if (sz == 0 || sz > 65536) {
+            f.Close();
+            return state;
+        }
+        std::string buf((size_t)sz, '\0');
+        int r = f.Read(&buf[0], (u32)sz);
+        f.Close();
+        if (r != File::SUCCESS) {
+            return state;
+        }
+
+        size_t pos = 0;
+        while (pos < buf.size()) {
+            size_t nl = buf.find('\n', pos);
+            std::string line = (nl == std::string::npos) ? buf.substr(pos) : buf.substr(pos, nl - pos);
+            pos = (nl == std::string::npos) ? buf.size() : nl + 1;
+            while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) {
+                line.pop_back();
+            }
+            if (line.empty() || line[0] == '#') continue;
+            size_t eq = line.find('=');
+            if (eq == std::string::npos) continue;
+            state[line.substr(0, eq)] = line.substr(eq + 1);
+        }
         return state;
     }
 
@@ -175,14 +200,25 @@ namespace
     {
         EnsureDirExists("/luma");
         std::string tmp = std::string(kUpdateStatePath) + ".tmp";
-        FILE *fp = std::fopen(tmp.c_str(), "wb");
-        if (!fp) return;
+        std::string out;
         for (std::map<std::string, std::string>::const_iterator it = state.begin(); it != state.end(); ++it) {
-            std::fprintf(fp, "%s=%s\n", it->first.c_str(), it->second.c_str());
+            out += it->first + "=" + it->second + "\n";
         }
-        std::fclose(fp);
-        std::remove(kUpdateStatePath);
-        std::rename(tmp.c_str(), kUpdateStatePath);
+        File f;
+        if (File::Open(f, tmp, File::WRITE | File::CREATE | File::TRUNCATE) != File::SUCCESS) {
+            return;
+        }
+        if (!out.empty()) {
+            if (f.Write(out.data(), (u32)out.size()) != File::SUCCESS) {
+                f.Close();
+                File::Remove(tmp);
+                return;
+            }
+        }
+        f.Flush();
+        f.Close();
+        std::string err;
+        AtomicReplaceFile(tmp.c_str(), kUpdateStatePath, err);
     }
 
     // -------------------------------------------------------------------------
@@ -310,6 +346,8 @@ namespace
                 }
             }
         }
+        int rcvBuf = 65536;
+        setsockopt(sock, SOL_SOCKET, SO_RCVBUF, &rcvBuf, sizeof(rcvBuf));
         return sock;
     }
 
@@ -322,13 +360,18 @@ namespace
     static int BioSend(void *ctx, const unsigned char *buf, size_t len)
     {
         BioCtx *bc = (BioCtx *)ctx;
+        size_t chunk = std::min<size_t>(len, 4096);
+        int ret = send(bc->sock, (const char *)buf, chunk, 0);
+        if (ret >= 0) return ret;
+        if (errno != EAGAIN && errno != EWOULDBLOCK) {
+            return MBEDTLS_ERR_NET_SEND_FAILED;
+        }
         short revents = 0;
         int sel = PollSliced(bc->sock, POLLOUT, kIoTimeoutMs, revents, bc->allowBCancel);
         if (sel == -3) { bc->cancelledByUser = true; return MBEDTLS_ERR_NET_SEND_FAILED; }
         if (sel == 0) return MBEDTLS_ERR_SSL_TIMEOUT;
         if (sel < 0) return MBEDTLS_ERR_NET_SEND_FAILED;
-        size_t chunk = std::min<size_t>(len, 4096);
-        int ret = send(bc->sock, (const char *)buf, chunk, 0);
+        ret = send(bc->sock, (const char *)buf, chunk, 0);
         if (ret < 0) {
             if (errno == EAGAIN || errno == EWOULDBLOCK) return MBEDTLS_ERR_SSL_WANT_WRITE;
             return MBEDTLS_ERR_NET_SEND_FAILED;
@@ -339,12 +382,17 @@ namespace
     static int BioRecv(void *ctx, unsigned char *buf, size_t len)
     {
         BioCtx *bc = (BioCtx *)ctx;
+        int ret = recv(bc->sock, (char *)buf, len, 0);
+        if (ret >= 0) return ret;
+        if (errno != EAGAIN && errno != EWOULDBLOCK) {
+            return MBEDTLS_ERR_NET_RECV_FAILED;
+        }
         short revents = 0;
         int sel = PollSliced(bc->sock, POLLIN, kIoTimeoutMs, revents, bc->allowBCancel);
         if (sel == -3) { bc->cancelledByUser = true; return MBEDTLS_ERR_NET_RECV_FAILED; }
         if (sel == 0) return MBEDTLS_ERR_SSL_TIMEOUT;
         if (sel < 0) return MBEDTLS_ERR_NET_RECV_FAILED;
-        int ret = recv(bc->sock, (char *)buf, len, 0);
+        ret = recv(bc->sock, (char *)buf, len, 0);
         if (ret < 0) {
             if (errno == EAGAIN || errno == EWOULDBLOCK) return MBEDTLS_ERR_SSL_WANT_READ;
             return MBEDTLS_ERR_NET_RECV_FAILED;
@@ -480,6 +528,30 @@ namespace
                 return false;
             }
 
+            static const int kFastCiphers[] = {
+#ifdef MBEDTLS_TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
+                MBEDTLS_TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+#endif
+#ifdef MBEDTLS_TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
+                MBEDTLS_TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+#endif
+#ifdef MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+                MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+#endif
+#ifdef MBEDTLS_TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+                MBEDTLS_TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+#endif
+#ifdef MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
+                MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+#endif
+#ifdef MBEDTLS_TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
+                MBEDTLS_TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+#endif
+                0
+            };
+            if (kFastCiphers[0] != 0) {
+                mbedtls_ssl_conf_ciphersuites(&conf, kFastCiphers);
+            }
             mbedtls_ssl_conf_curves(&conf, kFastCurves);
             mbedtls_ssl_conf_ca_chain(&conf, &caChain, nullptr);
             mbedtls_ssl_conf_authmode(&conf, MBEDTLS_SSL_VERIFY_REQUIRED);
@@ -683,7 +755,7 @@ namespace
 
             std::string hdrBuf;
             hdrBuf.reserve(2048);
-            std::vector<uint8_t> ioBuf(8192);
+            std::vector<uint8_t> ioBuf(16384);
             size_t hdrEnd = std::string::npos;
 
             while (hdrEnd == std::string::npos) {
@@ -881,8 +953,8 @@ namespace
                                     std::string &outSha256Hex, std::string &err)
     {
         outSha256Hex.clear();
-        FILE *fp = std::fopen(tmpPath.c_str(), "wb");
-        if (!fp) {
+        File outFile;
+        if (File::Open(outFile, tmpPath, File::WRITE | File::CREATE | File::TRUNCATE) != File::SUCCESS) {
             err = "Cannot create " + tmpPath;
             return false;
         }
@@ -891,23 +963,56 @@ namespace
         sha256_init(&shaCtx);
         uint64_t downloaded = 0;
         u64 lastDrawTick = 0;
+        u64 lastCancelTick = 0;
         bool writeFailed = false;
+        bool cancelled = false;
         int64_t clen = -1;
+
+        static const size_t kWriteBufCap = 131072; // 128 KB RAM write buffer
+        std::vector<uint8_t> writeBuf;
+        writeBuf.reserve(kWriteBufCap);
+
+        auto flushWriteBuf = [&]() -> bool {
+            if (writeBuf.empty()) return true;
+            if (outFile.Write(writeBuf.data(), (u32)writeBuf.size()) != File::SUCCESS) {
+                writeFailed = true;
+                return false;
+            }
+            writeBuf.clear();
+            return true;
+        };
 
         DrawStatusScreen("Downloading Update", label, "Connecting...", 0, true);
 
         bool ok = HttpsGetStream(
             url, "*/*", true,
             [&](const uint8_t *data, size_t len, int64_t hdrLen) -> bool {
-                if (std::fwrite(data, 1, len, fp) != len) {
-                    writeFailed = true;
-                    return false;
-                }
-                sha256_update(&shaCtx, data, len);
-                downloaded += len;
-                uint64_t total = (hdrLen > 0) ? (uint64_t)hdrLen : expectedSize;
                 u64 now = osGetTime();
-                if (now - lastDrawTick >= 200) {
+                if (now - lastCancelTick >= 150) {
+                    lastCancelTick = now;
+                    Controller::Update();
+                    if (Controller::GetKeysPressed() & Key::B) {
+                        cancelled = true;
+                        return false;
+                    }
+                }
+                if (len > 0) {
+                    if (writeBuf.size() + len > kWriteBufCap) {
+                        if (!flushWriteBuf()) return false;
+                    }
+                    if (len >= kWriteBufCap) {
+                        if (outFile.Write(data, (u32)len) != File::SUCCESS) {
+                            writeFailed = true;
+                            return false;
+                        }
+                    } else {
+                        writeBuf.insert(writeBuf.end(), data, data + len);
+                    }
+                    sha256_update(&shaCtx, data, len);
+                    downloaded += len;
+                }
+                uint64_t total = (hdrLen > 0) ? (uint64_t)hdrLen : expectedSize;
+                if (now - lastDrawTick >= 400) {
                     lastDrawTick = now;
                     int pct = (total > 0) ? (int)((downloaded * 100ULL) / total) : -1;
                     std::string prog = FormatBytes(downloaded);
@@ -918,20 +1023,29 @@ namespace
             },
             clen, err);
 
-        std::fclose(fp);
+        if (ok && !flushWriteBuf()) {
+            ok = false;
+        }
+        outFile.Flush();
+        outFile.Close();
+        if (cancelled) {
+            err = "Cancelled by user";
+            File::Remove(tmpPath);
+            return false;
+        }
         if (writeFailed) {
             err = "SD card write failed (disk full?)";
-            std::remove(tmpPath.c_str());
+            File::Remove(tmpPath);
             return false;
         }
         if (!ok) {
-            std::remove(tmpPath.c_str());
+            File::Remove(tmpPath);
             return false;
         }
         if (expectedSize > 0 && downloaded != expectedSize) {
             err = "Downloaded size mismatch (" + std::to_string(downloaded) +
                   " vs expected " + std::to_string(expectedSize) + ")";
-            std::remove(tmpPath.c_str());
+            File::Remove(tmpPath);
             return false;
         }
 
@@ -1393,15 +1507,15 @@ namespace
             err = "Downloaded .3gx is empty or too small";
             return false;
         }
-        FILE *fp = std::fopen(path, "rb");
-        if (!fp) {
+        File f;
+        if (File::Open(f, path, File::READ) != File::SUCCESS) {
             err = "Cannot open downloaded .3gx for verification";
             return false;
         }
         char magic[8] = {0};
-        size_t n = std::fread(magic, 1, 8, fp);
-        std::fclose(fp);
-        if (n != 8 || std::memcmp(magic, "3GX$0002", 8) != 0) {
+        int r = f.Read(magic, 8);
+        f.Close();
+        if (r != File::SUCCESS || std::memcmp(magic, "3GX$0002", 8) != 0) {
             err = "Invalid .3gx header (not 3GX$0002)";
             return false;
         }
@@ -1557,7 +1671,7 @@ namespace
                 break;
             }
             if (!VerifyAssetChecksum(a->name, actualHex, releaseHashes, manifestFound, dlErr)) {
-                std::remove(tmpPath.c_str());
+                File::Remove(tmpPath);
                 MessageBox("Verification Failed", dlErr, DialogType::DialogOk)();
                 break;
             }
@@ -1700,13 +1814,13 @@ namespace
             }
 
             if (!VerifyAssetChecksum(pluginAsset->name, actualHex, releaseHashes, manifestFound, dlErr)) {
-                std::remove(tmpPath.c_str());
+                File::Remove(tmpPath);
                 MessageBox("Verification Failed", dlErr, DialogType::DialogOk)();
                 return;
             }
 
             if (!Validate3gxHeader(tmpPath.c_str(), dlErr)) {
-                std::remove(tmpPath.c_str());
+                File::Remove(tmpPath);
                 MessageBox("Verification Failed", dlErr, DialogType::DialogOk)();
                 return;
             }
