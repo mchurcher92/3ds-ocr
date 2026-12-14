@@ -355,6 +355,7 @@ namespace
         int sock;
         bool allowBCancel;
         bool cancelledByUser;
+        bool nonBlockOnly;
         std::vector<uint8_t> rxBuf;
         size_t rxPos;
         size_t rxLen;
@@ -405,6 +406,9 @@ namespace
         if (ret < 0) {
             if (errno != EAGAIN && errno != EWOULDBLOCK) {
                 return MBEDTLS_ERR_NET_RECV_FAILED;
+            }
+            if (bc->nonBlockOnly) {
+                return MBEDTLS_ERR_SSL_WANT_READ;
             }
             short revents = 0;
             int sel = PollSliced(bc->sock, POLLIN, kIoTimeoutMs, revents, bc->allowBCancel);
@@ -492,6 +496,7 @@ namespace
             bio.sock = -1;
             bio.allowBCancel = false;
             bio.cancelledByUser = false;
+            bio.nonBlockOnly = false;
             bio.rxPos = 0;
             bio.rxLen = 0;
         }
@@ -649,6 +654,36 @@ namespace
                 return -1;
             }
         }
+
+        int ReadSomeNonBlock(uint8_t *buf, size_t cap, std::string &err) {
+            int r = mbedtls_ssl_read(&ssl, buf, cap);
+            if (r > 0) return r;
+            if (r == 0 || r == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) return 0;
+            if (r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE) return -2;
+            err = bio.cancelledByUser ? "Cancelled by user" : "TLS read failed";
+            return -1;
+        }
+
+        bool HasBufferedData() const {
+            return (bio.rxPos < bio.rxLen) ||
+                   (initialized && mbedtls_ssl_get_bytes_avail(&ssl) > 0);
+        }
+
+        int Sock() const { return bio.sock; }
+
+        void SetNonBlockOnly(bool nb) { bio.nonBlockOnly = nb; }
+
+        std::string ShortCipherName() const {
+            if (!initialized) return "";
+            const char *cs = mbedtls_ssl_get_ciphersuite(&ssl);
+            if (!cs) return "";
+            if (std::strstr(cs, "CHACHA20")) return "ChaCha20";
+            if (std::strstr(cs, "AES-128-GCM") || std::strstr(cs, "AES_128_GCM")) return "AES128-GCM";
+            if (std::strstr(cs, "AES-256-GCM") || std::strstr(cs, "AES_256_GCM")) return "AES256-GCM";
+            if (std::strstr(cs, "AES-128")) return "AES128";
+            if (std::strstr(cs, "AES-256")) return "AES256";
+            return std::string(cs);
+        }
     };
 
     // -------------------------------------------------------------------------
@@ -713,6 +748,7 @@ namespace
         int statusCode;
         bool chunked;
         int64_t contentLength;
+        int64_t contentRangeTotal;
         std::string location;
     };
 
@@ -721,6 +757,7 @@ namespace
         info.statusCode = 0;
         info.chunked = false;
         info.contentLength = -1;
+        info.contentRangeTotal = -1;
         info.location.clear();
 
         size_t lineEnd = hdrBlock.find("\r\n");
@@ -747,6 +784,11 @@ namespace
                     info.location = v;
                 } else if (k == "content-length") {
                     info.contentLength = std::strtoll(v.c_str(), nullptr, 10);
+                } else if (k == "content-range") {
+                    size_t slash = v.rfind('/');
+                    if (slash != std::string::npos && slash + 1 < v.size() && v[slash + 1] != '*') {
+                        info.contentRangeTotal = std::strtoll(v.c_str() + slash + 1, nullptr, 10);
+                    }
                 } else if (k == "transfer-encoding") {
                     if (ToLowerAscii(v).find("chunked") != std::string::npos) {
                         info.chunked = true;
@@ -984,10 +1026,475 @@ namespace
         return ok && !overflow;
     }
 
+    static bool OpenHttpsRangeRequest(const std::string &initialUrl,
+                                      uint64_t rangeStart, uint64_t rangeEnd,
+                                      bool followRedirects,
+                                      std::unique_ptr<TlsClient> &outTls,
+                                      HttpHeaderInfo &outHdr,
+                                      std::string &outLeftover,
+                                      std::string &outFinalUrl,
+                                      std::string &err)
+    {
+        std::string curUrl = initialUrl;
+        int maxHops = followRedirects ? kMaxRedirects : 0;
+        std::vector<uint8_t> ioBuf(16384);
+
+        for (int hop = 0; hop <= maxHops; ++hop) {
+            ParsedUrl pu;
+            if (!ParseHttpsUrl(curUrl, pu)) {
+                err = "Invalid HTTPS URL";
+                return false;
+            }
+            std::unique_ptr<TlsClient> tls(new TlsClient());
+            if (!tls->Connect(pu.host, pu.port, true, err)) {
+                return false;
+            }
+
+            std::string req = "GET " + pu.path + " HTTP/1.1\r\n"
+                              "Host: " + pu.host + "\r\n"
+                              "User-Agent: 3ds-ocr-plugin/1.0\r\n"
+                              "Accept: */*\r\n"
+                              "Accept-Encoding: identity\r\n"
+                              "Range: bytes=" + std::to_string(rangeStart) + "-" + std::to_string(rangeEnd) + "\r\n"
+                              "Connection: close\r\n\r\n";
+            if (!tls->WriteAll(req.data(), req.size(), err)) {
+                return false;
+            }
+
+            std::string hdrBuf;
+            hdrBuf.reserve(2048);
+            size_t hdrEnd = std::string::npos;
+            while (hdrEnd == std::string::npos) {
+                int r = tls->ReadSome(ioBuf.data(), ioBuf.size(), err);
+                if (r < 0) return false;
+                if (r == 0) {
+                    err = "Unexpected EOF in HTTP headers";
+                    return false;
+                }
+                hdrBuf.append((const char *)ioBuf.data(), (size_t)r);
+                hdrEnd = hdrBuf.find("\r\n\r\n");
+                if (hdrBuf.size() > 32768 && hdrEnd == std::string::npos) {
+                    err = "HTTP headers too large";
+                    return false;
+                }
+            }
+
+            if (!ParseHttpHeaders(hdrBuf.substr(0, hdrEnd), outHdr)) {
+                err = "Malformed HTTP response";
+                return false;
+            }
+
+            if (outHdr.statusCode == 301 || outHdr.statusCode == 302 ||
+                outHdr.statusCode == 303 || outHdr.statusCode == 307 || outHdr.statusCode == 308) {
+                if (!followRedirects || outHdr.location.empty()) {
+                    err = "Unexpected redirect on Range request";
+                    return false;
+                }
+                if (outHdr.location.compare(0, 8, "https://") == 0) {
+                    curUrl = outHdr.location;
+                } else if (outHdr.location[0] == '/') {
+                    curUrl = "https://" + pu.host + outHdr.location;
+                } else {
+                    err = "Unsupported redirect URL";
+                    return false;
+                }
+                continue;
+            }
+
+            if (outHdr.statusCode != 200 && outHdr.statusCode != 206) {
+                char ebuf[48];
+                std::snprintf(ebuf, sizeof(ebuf), "GitHub HTTP %d", outHdr.statusCode);
+                err = ebuf;
+                return false;
+            }
+
+            outLeftover = hdrBuf.substr(hdrEnd + 4);
+            outFinalUrl = curUrl;
+            outTls = std::move(tls);
+            return true;
+        }
+        err = "Too many HTTP redirects";
+        return false;
+    }
+
+    static bool HttpsDownloadMultiRange(const std::string &url, const std::string &tmpPath,
+                                        uint64_t expectedSize, const std::string &label,
+                                        std::string &outSha256Hex, std::string &err)
+    {
+        outSha256Hex.clear();
+        static const int kParts = 3;
+        uint64_t chunk = expectedSize / kParts;
+        uint64_t starts[kParts] = {0, chunk, chunk * 2};
+        uint64_t ends[kParts]   = {chunk - 1, chunk * 2 - 1, expectedSize - 1};
+        uint64_t want[kParts]   = {ends[0] - starts[0] + 1, ends[1] - starts[1] + 1, ends[2] - starts[2] + 1};
+
+        DrawStatusScreen("Downloading Update", label, "Connecting (3x streams)...", 0, true);
+
+        std::unique_ptr<TlsClient> tls0;
+        HttpHeaderInfo hdr0;
+        std::string leftover0, finalUrl;
+        if (!OpenHttpsRangeRequest(url, starts[0], ends[0], true, tls0, hdr0, leftover0, finalUrl, err)) {
+            return false;
+        }
+
+        // If server returned 200 OK (Range unsupported), fall back to streaming the single connection
+        if (hdr0.statusCode == 200) {
+            File outFile;
+            if (File::Open(outFile, tmpPath, File::WRITE | File::CREATE | File::TRUNCATE) != File::SUCCESS) {
+                err = "Cannot create " + tmpPath;
+                return false;
+            }
+            mbedtls_sha256_context shaCtx;
+            mbedtls_sha256_init(&shaCtx);
+            mbedtls_sha256_starts_ret(&shaCtx, 0);
+            uint64_t downloaded = 0;
+            u64 startTick = osGetTime();
+            u64 lastDrawTick = 0;
+            u64 lastCancelTick = 0;
+            std::vector<uint8_t> writeBuf;
+            writeBuf.reserve(131072);
+            std::string cipher = tls0->ShortCipherName();
+
+            auto pushData = [&](const uint8_t *d, size_t n) -> bool {
+                if (n == 0) return true;
+                if (writeBuf.size() + n > 131072) {
+                    if (outFile.Write(writeBuf.data(), (u32)writeBuf.size()) != File::SUCCESS) {
+                        err = "SD write failed";
+                        return false;
+                    }
+                    writeBuf.clear();
+                }
+                writeBuf.insert(writeBuf.end(), d, d + n);
+                mbedtls_sha256_update_ret(&shaCtx, d, n);
+                if (downloaded == 0) startTick = osGetTime();
+                downloaded += n;
+                return true;
+            };
+
+            bool ok = pushData((const uint8_t *)leftover0.data(), leftover0.size());
+            std::vector<uint8_t> ioBuf(16384);
+            while (ok && downloaded < expectedSize) {
+                u64 now = osGetTime();
+                if (now - lastCancelTick >= 150) {
+                    lastCancelTick = now;
+                    Controller::Update();
+                    if (Controller::GetKeysPressed() & Key::B) {
+                        err = "Cancelled by user";
+                        ok = false;
+                        break;
+                    }
+                }
+                int r = tls0->ReadSome(ioBuf.data(), ioBuf.size(), err);
+                if (r < 0) { ok = false; break; }
+                if (r == 0) break;
+                ok = pushData(ioBuf.data(), (size_t)r);
+                if (ok && now - lastDrawTick >= 400) {
+                    lastDrawTick = now;
+                    int pct = (int)((downloaded * 100ULL) / expectedSize);
+                    std::string prog = FormatBytes(downloaded) + " / " + FormatBytes(expectedSize);
+                    u64 elapsedMs = (now > startTick) ? (now - startTick) : 1;
+                    if (elapsedMs >= 500 && downloaded > 0) {
+                        prog += " (" + FormatBytes((downloaded * 1000ULL) / elapsedMs) + "/s";
+                        if (!cipher.empty()) prog += ", " + cipher;
+                        prog += ")";
+                    }
+                    DrawStatusScreen("Downloading Update", label, prog, pct, true);
+                }
+            }
+            if (ok && !writeBuf.empty()) {
+                if (outFile.Write(writeBuf.data(), (u32)writeBuf.size()) != File::SUCCESS) {
+                    err = "SD write failed";
+                    ok = false;
+                }
+            }
+            outFile.Flush();
+            outFile.Close();
+            if (!ok || downloaded != expectedSize) {
+                mbedtls_sha256_free(&shaCtx);
+                if (err.empty()) err = "Incomplete download";
+                File::Remove(tmpPath);
+                return false;
+            }
+            uint8_t digest[SHA256_DIGEST_SIZE];
+            mbedtls_sha256_finish_ret(&shaCtx, digest);
+            mbedtls_sha256_free(&shaCtx);
+            static const char kHex[] = "0123456789abcdef";
+            outSha256Hex.reserve(SHA256_DIGEST_SIZE * 2);
+            for (size_t i = 0; i < SHA256_DIGEST_SIZE; ++i) {
+                outSha256Hex.push_back(kHex[(digest[i] >> 4) & 0xF]);
+                outSha256Hex.push_back(kHex[digest[i] & 0xF]);
+            }
+            DrawStatusScreen("Downloading Update", label, FormatBytes(downloaded) + " complete", 100, false);
+            return true;
+        }
+
+        // 206 Partial Content: set up 3 parallel range workers
+        if (hdr0.contentRangeTotal > 0 && (uint64_t)hdr0.contentRangeTotal != expectedSize) {
+            err = "Unexpected Content-Range total";
+            return false;
+        }
+
+        struct Worker {
+            std::unique_ptr<TlsClient> tls;
+            File file;
+            std::string path;
+            std::vector<uint8_t> wbuf;
+            uint64_t got;
+            uint64_t wantBytes;
+            bool done;
+        };
+
+        Worker w[kParts];
+        w[0].tls = std::move(tls0);
+        w[0].path = tmpPath;
+        w[0].wantBytes = want[0];
+        w[0].got = 0;
+        w[0].done = false;
+        w[0].wbuf.reserve(65536);
+
+        std::string leftovers[kParts];
+        leftovers[0] = std::move(leftover0);
+
+        auto cleanupWorkers = [&]() {
+            for (int i = 0; i < kParts; ++i) {
+                w[i].file.Close();
+                if (!w[i].path.empty()) File::Remove(w[i].path);
+            }
+        };
+
+        for (int i = 1; i < kParts; ++i) {
+            w[i].path = tmpPath + ".p" + std::to_string(i);
+            w[i].wantBytes = want[i];
+            w[i].got = 0;
+            w[i].done = false;
+            w[i].wbuf.reserve(65536);
+
+            HttpHeaderInfo hdrI;
+            std::string dummyUrl;
+            if (!OpenHttpsRangeRequest(finalUrl, starts[i], ends[i], false, w[i].tls, hdrI, leftovers[i], dummyUrl, err)) {
+                cleanupWorkers();
+                return false;
+            }
+            if (hdrI.statusCode != 206) {
+                err = "Range request rejected on stream " + std::to_string(i);
+                cleanupWorkers();
+                return false;
+            }
+        }
+
+        for (int i = 0; i < kParts; ++i) {
+            if (File::Open(w[i].file, w[i].path, File::WRITE | File::CREATE | File::TRUNCATE) != File::SUCCESS) {
+                err = "Cannot create " + w[i].path;
+                cleanupWorkers();
+                return false;
+            }
+            w[i].tls->SetNonBlockOnly(true);
+        }
+
+        mbedtls_sha256_context shaCtx;
+        mbedtls_sha256_init(&shaCtx);
+        mbedtls_sha256_starts_ret(&shaCtx, 0);
+
+        auto flushWorker = [&](int idx) -> bool {
+            if (w[idx].wbuf.empty()) return true;
+            if (w[idx].file.Write(w[idx].wbuf.data(), (u32)w[idx].wbuf.size()) != File::SUCCESS) {
+                err = "SD card write failed";
+                return false;
+            }
+            w[idx].wbuf.clear();
+            return true;
+        };
+
+        auto consumeWorkerData = [&](int idx, const uint8_t *d, size_t n) -> bool {
+            if (n == 0) return true;
+            uint64_t rem = w[idx].wantBytes - w[idx].got;
+            if (n > rem) n = (size_t)rem;
+            if (n == 0) return true;
+            if (w[idx].wbuf.size() + n > 65536) {
+                if (!flushWorker(idx)) return false;
+            }
+            w[idx].wbuf.insert(w[idx].wbuf.end(), d, d + n);
+            if (idx == 0) {
+                mbedtls_sha256_update_ret(&shaCtx, d, n);
+            }
+            w[idx].got += n;
+            if (w[idx].got >= w[idx].wantBytes) {
+                w[idx].done = true;
+            }
+            return true;
+        };
+
+        for (int i = 0; i < kParts; ++i) {
+            if (!leftovers[i].empty()) {
+                if (!consumeWorkerData(i, (const uint8_t *)leftovers[i].data(), leftovers[i].size())) {
+                    mbedtls_sha256_free(&shaCtx);
+                    cleanupWorkers();
+                    return false;
+                }
+                leftovers[i].clear();
+            }
+        }
+
+        std::string cipher = w[0].tls->ShortCipherName();
+        u64 startTick = osGetTime();
+        u64 lastDrawTick = 0;
+        u64 lastCancelTick = 0;
+        std::vector<uint8_t> ioBuf(16384);
+
+        while (true) {
+            u64 now = osGetTime();
+            if (now - lastCancelTick >= 150) {
+                lastCancelTick = now;
+                Controller::Update();
+                if (Controller::GetKeysPressed() & Key::B) {
+                    mbedtls_sha256_free(&shaCtx);
+                    cleanupWorkers();
+                    err = "Cancelled by user";
+                    return false;
+                }
+            }
+
+            bool allDone = true;
+            bool anyBuffered = false;
+            for (int i = 0; i < kParts; ++i) {
+                if (!w[i].done) {
+                    allDone = false;
+                    if (w[i].tls->HasBufferedData()) anyBuffered = true;
+                }
+            }
+            if (allDone) break;
+
+            if (!anyBuffered) {
+                struct pollfd pfds[kParts];
+                int pmap[kParts];
+                int nfds = 0;
+                for (int i = 0; i < kParts; ++i) {
+                    if (!w[i].done) {
+                        pfds[nfds].fd = w[i].tls->Sock();
+                        pfds[nfds].events = POLLIN;
+                        pfds[nfds].revents = 0;
+                        pmap[nfds] = i;
+                        ++nfds;
+                    }
+                }
+                if (nfds > 0) {
+                    int pr = poll(pfds, nfds, 80);
+                    if (pr < 0 && errno != EINTR) {
+                        mbedtls_sha256_free(&shaCtx);
+                        cleanupWorkers();
+                        err = "Network poll error";
+                        return false;
+                    }
+                }
+            }
+
+            for (int i = 0; i < kParts; ++i) {
+                while (!w[i].done) {
+                    int r = w[i].tls->ReadSomeNonBlock(ioBuf.data(), ioBuf.size(), err);
+                    if (r == -2) break; // WANT_READ / WANT_WRITE
+                    if (r < 0) {
+                        mbedtls_sha256_free(&shaCtx);
+                        cleanupWorkers();
+                        return false;
+                    }
+                    if (r == 0) {
+                        if (w[i].got < w[i].wantBytes) {
+                            mbedtls_sha256_free(&shaCtx);
+                            cleanupWorkers();
+                            err = "Incomplete range stream " + std::to_string(i);
+                            return false;
+                        }
+                        w[i].done = true;
+                        break;
+                    }
+                    if (!consumeWorkerData(i, ioBuf.data(), (size_t)r)) {
+                        mbedtls_sha256_free(&shaCtx);
+                        cleanupWorkers();
+                        return false;
+                    }
+                }
+            }
+
+            now = osGetTime();
+            if (now - lastDrawTick >= 400) {
+                lastDrawTick = now;
+                uint64_t totalGot = w[0].got + w[1].got + w[2].got;
+                int pct = (int)((totalGot * 100ULL) / expectedSize);
+                std::string prog = FormatBytes(totalGot) + " / " + FormatBytes(expectedSize);
+                u64 elapsedMs = (now > startTick) ? (now - startTick) : 1;
+                if (elapsedMs >= 500 && totalGot > 0) {
+                    prog += " (" + FormatBytes((totalGot * 1000ULL) / elapsedMs) + "/s";
+                    if (!cipher.empty()) prog += ", 3x " + cipher;
+                    prog += ")";
+                }
+                DrawStatusScreen("Downloading Update", label, prog, pct, true);
+            }
+        }
+
+        for (int i = 0; i < kParts; ++i) {
+            if (!flushWorker(i)) {
+                mbedtls_sha256_free(&shaCtx);
+                cleanupWorkers();
+                return false;
+            }
+            w[i].tls.reset();
+        }
+        w[1].file.Close();
+        w[2].file.Close();
+
+        // Stitch .p1 and .p2 onto tmpPath while hashing them into shaCtx
+        DrawStatusScreen("Verifying Update", label, "Combining & hashing...", 99, false);
+        std::vector<uint8_t> stitchBuf(131072);
+        for (int i = 1; i < kParts; ++i) {
+            File partFile;
+            if (File::Open(partFile, w[i].path, File::READ) != File::SUCCESS) {
+                mbedtls_sha256_free(&shaCtx);
+                cleanupWorkers();
+                err = "Failed reading downloaded part";
+                return false;
+            }
+            uint64_t rem = w[i].wantBytes;
+            while (rem > 0) {
+                u32 take = (u32)std::min<uint64_t>(rem, stitchBuf.size());
+                if (partFile.Read(stitchBuf.data(), take) != File::SUCCESS ||
+                    w[0].file.Write(stitchBuf.data(), take) != File::SUCCESS) {
+                    partFile.Close();
+                    mbedtls_sha256_free(&shaCtx);
+                    cleanupWorkers();
+                    err = "Failed combining downloaded parts";
+                    return false;
+                }
+                mbedtls_sha256_update_ret(&shaCtx, stitchBuf.data(), take);
+                rem -= take;
+            }
+            partFile.Close();
+            File::Remove(w[i].path);
+        }
+
+        w[0].file.Flush();
+        w[0].file.Close();
+
+        uint8_t digest[SHA256_DIGEST_SIZE];
+        mbedtls_sha256_finish_ret(&shaCtx, digest);
+        mbedtls_sha256_free(&shaCtx);
+        static const char kHex[] = "0123456789abcdef";
+        outSha256Hex.reserve(SHA256_DIGEST_SIZE * 2);
+        for (size_t i = 0; i < SHA256_DIGEST_SIZE; ++i) {
+            outSha256Hex.push_back(kHex[(digest[i] >> 4) & 0xF]);
+            outSha256Hex.push_back(kHex[digest[i] & 0xF]);
+        }
+
+        DrawStatusScreen("Downloading Update", label, FormatBytes(expectedSize) + " complete", 100, false);
+        return true;
+    }
+
     static bool HttpsDownloadToFile(const std::string &url, const std::string &tmpPath,
                                     uint64_t expectedSize, const std::string &label,
                                     std::string &outSha256Hex, std::string &err)
     {
+        if (expectedSize >= 1024ULL * 1024ULL) {
+            return HttpsDownloadMultiRange(url, tmpPath, expectedSize, label, outSha256Hex, err);
+        }
         outSha256Hex.clear();
         File outFile;
         if (File::Open(outFile, tmpPath, File::WRITE | File::CREATE | File::TRUNCATE) != File::SUCCESS) {
