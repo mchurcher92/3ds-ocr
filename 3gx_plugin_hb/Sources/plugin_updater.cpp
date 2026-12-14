@@ -1383,9 +1383,9 @@ namespace
         return false;
     }
 
-    static const uint64_t kMtChunkSizeN3ds = 524288ULL;
+    static const uint64_t kMtChunkSizeN3ds = 262144ULL;
     static const uint64_t kMtChunkSizeO3ds = 262144ULL;
-    static const size_t   kMtMaxSlots      = 6;
+    static const size_t   kMtMaxSlots      = 12;
     static const int      kMtMaxWorkers    = 4;
 
     struct MtChunkSlot {
