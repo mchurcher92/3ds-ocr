@@ -148,6 +148,12 @@ SECTIONS
 		__tls_start = .;
 		. += SIZEOF(.tdata) + SIZEOF(.tbss);
 		__tls_end = .;
+
+		. = ALIGN(0x1000);
+		__payload_arena_start = .;
+		KEEP(*(.bss.payload_arena))
+		. = ALIGN(0x1000);
+		__payload_arena_end = .;
 	} : data
 	__bss_end__ = .;
 

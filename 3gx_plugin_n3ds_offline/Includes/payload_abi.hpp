@@ -1,0 +1,74 @@
+#ifndef PAYLOAD_ABI_HPP
+#define PAYLOAD_ABI_HPP
+
+#include <3ds.h>
+#include <CTRPluginFramework.hpp>
+#include <cstdint>
+#include <string>
+
+#include "ocr_client.hpp"
+
+namespace OcrPayload
+{
+    static const uint32_t kPayloadMagic      = 0x314C504F; // "OPL1"
+    static const uint32_t kPayloadAbiVersion = 1;
+    static const uint32_t kPayloadArenaSize  = 1536U * 1024U; // 1.5 MiB (0x180000)
+    static const char    *kPayloadSdPath     = "/luma/ocr_offline/ocr_payload.bin";
+    static const char    *kPayloadSdBakPath  = "/luma/ocr_offline/ocr_payload.bin.bak";
+
+    struct PayloadHeader {
+        uint32_t magic;
+        uint32_t abiVersion;
+        uint32_t hostBuildId;
+        uint32_t loadAddr;
+        uint32_t imageSize;
+        uint32_t bssStart;
+        uint32_t bssEnd;
+        uint32_t initArrayStart;
+        uint32_t initArrayEnd;
+        uint32_t entryPoint;
+    };
+
+    struct PayloadApi {
+        uint32_t abiVersion;
+
+        void        (*Initialize)(void);
+        void        (*Cleanup)(void);
+        void        (*UpdateFrame)(void);
+        void        (*OnProcessEvent)(int event);
+
+        bool        (*TestServerConnection)(std::string &outMsg);
+        bool        (*ScanQrCode)(void);
+        bool        (*IsNew3DS)(void);
+        bool        (*IsOfflineModeEnabled)(void);
+        void        (*SetOfflineModeEnabled)(bool enabled);
+        bool        (*TestOfflineAssets)(std::string &outMsg);
+
+        std::string (*GetAnkiCredentialsLabel)(void);
+        std::string (*GetAnkiModeLabel)(void);
+        std::string (*GetAnkiConnectLabel)(void);
+        int         (*GetQueuedAnkiCount)(void);
+        bool        (*OpenAnkiCredentialsDialog)(void);
+        bool        (*OpenAnkiModeDialog)(void);
+        bool        (*OpenAnkiConnectDialog)(void);
+        void        (*SyncQueuedAnkiCards)(std::string &outSummary);
+
+        std::string (*GetInstructionsText)(void);
+        void        (*CheckForUpdatesInteractive)(bool *outReloadPayload);
+
+        CTRPluginFramework::OcrKeyBindings *(*GetKeyBindings)(void);
+        void        (*SaveKeyBindings)(void);
+        void        (*ResetKeyBindings)(void);
+        std::string (*KeyToString)(u32 keys);
+
+        void        (*RunPayloadDestructors)(void);
+        const char *(*GetBuildStamp)(void);
+    };
+
+    typedef const PayloadApi *(*PayloadEntryFn)(void);
+}
+
+extern "C" bool Host_ProbeCoreSchedulable(int core);
+extern "C" uint32_t Host_GetBuildId(void);
+
+#endif // PAYLOAD_ABI_HPP

@@ -221,6 +221,8 @@ bool RunRegion(const uint8_t *rgb, int imgW, int imgH,
                int x1, int y1, int x2, int y2,
                const char *modelPath, std::vector<OcrLine> &outLines, std::string &err);
 
+void ShutdownThreads(void);
+
 } // namespace OfflineOcr
 
 #endif // OFFLINE_OCR_HPP

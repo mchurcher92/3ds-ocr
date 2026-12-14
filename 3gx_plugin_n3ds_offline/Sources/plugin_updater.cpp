@@ -1347,6 +1347,13 @@ namespace
         return false;
     }
 
+#ifdef OCR_PAYLOAD_BUILD
+    extern "C" bool Host_ProbeCoreSchedulable(int core);
+    static bool ProbeCoreSchedulable(int core)
+    {
+        return Host_ProbeCoreSchedulable(core);
+    }
+#else
     static void ProbePingEntry(void *arg)
     {
         std::atomic<bool> *pong = (std::atomic<bool> *)arg;
@@ -1382,6 +1389,7 @@ namespace
         s_probeState[core].store(-1, std::memory_order_release);
         return false;
     }
+#endif
 
     static const uint64_t kMtChunkSize1MB   = 1048576ULL;
     static const uint64_t kMtChunkSize512KB = 524288ULL;
@@ -2766,10 +2774,22 @@ namespace
         return okCount > 0;
     }
 
+    static const ReleaseAsset *FindPayloadAssetForVariant(const ReleaseInfo &rel, const char *variantId)
+    {
+        if (!variantId || std::strcmp(variantId, "n3ds_offline") != 0) return nullptr;
+        for (size_t i = 0; i < rel.assets.size(); ++i) {
+            if (ToLowerAscii(rel.assets[i].name) == "ocr_payload_n3ds_offline.bin") {
+                return &rel.assets[i];
+            }
+        }
+        return nullptr;
+    }
+
 } // anonymous namespace
 
     void CheckForUpdatesInteractive(const Config &cfg)
     {
+        if (cfg.outReloadPayload) *cfg.outReloadPayload = false;
         if (OCR_ShouldAbortUpdater()) return;
 
         std::string netDiag;
@@ -2927,6 +2947,8 @@ namespace
         }
 
         bool anyUpdated = false;
+        bool hostRestartNeeded = false;
+        bool wantPayloadReload = false;
         std::string summary;
 
         if (sel == optResourcesOnly) {
@@ -2939,14 +2961,6 @@ namespace
                 return;
             }
 
-            std::string destPath = ResolvePluginInstallPath();
-            std::string tmpPath  = destPath + ".tmp";
-            EnsureDirExists(kPluginsDir);
-            size_t lastSlash = destPath.rfind('/');
-            if (lastSlash != std::string::npos) {
-                EnsureDirExists(destPath.substr(0, lastSlash).c_str());
-            }
-
             std::map<std::string, std::string> releaseHashes;
             bool manifestFound = false;
             std::string dlErr;
@@ -2955,37 +2969,111 @@ namespace
                 return;
             }
 
-            std::string actualHex;
-            if (!HttpsDownloadToFile(pluginAsset->downloadUrl, tmpPath, pluginAsset->size,
-                                     pluginAsset->name, actualHex, dlErr)) {
-                MessageBox("Download Failed",
-                           "Failed to download plugin:\n" + dlErr,
-                           DialogType::DialogOk)();
-                return;
+            const ReleaseAsset *payloadAsset =
+                (cfg.variantId && targetVariantId == cfg.variantId)
+                    ? FindPayloadAssetForVariant(chosen, targetVariantId.c_str())
+                    : nullptr;
+
+            bool isSameOfflineVariant = (payloadAsset != nullptr);
+            bool hostUpToDate = false;
+            if (isSameOfflineVariant && manifestFound) {
+                auto hit = releaseHashes.find(ToLowerAscii(pluginAsset->name));
+                if (hit != releaseHashes.end() &&
+                    !state["host_3gx_sha256"].empty() &&
+                    state["host_3gx_sha256"] == hit->second) {
+                    hostUpToDate = true;
+                }
             }
 
-            if (!VerifyAssetChecksum(pluginAsset->name, actualHex, releaseHashes, manifestFound, dlErr)) {
-                File::Remove(tmpPath);
-                MessageBox("Verification Failed", dlErr, DialogType::DialogOk)();
-                return;
+            if (!hostUpToDate) {
+                std::string destPath = ResolvePluginInstallPath();
+                std::string tmpPath  = destPath + ".tmp";
+                EnsureDirExists(kPluginsDir);
+                size_t lastSlash = destPath.rfind('/');
+                if (lastSlash != std::string::npos) {
+                    EnsureDirExists(destPath.substr(0, lastSlash).c_str());
+                }
+
+                std::string actualHex;
+                if (!HttpsDownloadToFile(pluginAsset->downloadUrl, tmpPath, pluginAsset->size,
+                                         pluginAsset->name, actualHex, dlErr)) {
+                    MessageBox("Download Failed",
+                               "Failed to download plugin:\n" + dlErr,
+                               DialogType::DialogOk)();
+                    return;
+                }
+
+                if (!VerifyAssetChecksum(pluginAsset->name, actualHex, releaseHashes, manifestFound, dlErr)) {
+                    File::Remove(tmpPath);
+                    MessageBox("Verification Failed", dlErr, DialogType::DialogOk)();
+                    return;
+                }
+
+                if (!Validate3gxHeader(tmpPath.c_str(), dlErr)) {
+                    File::Remove(tmpPath);
+                    MessageBox("Verification Failed", dlErr, DialogType::DialogOk)();
+                    return;
+                }
+
+                if (!AtomicReplaceFile(tmpPath.c_str(), destPath.c_str(), dlErr)) {
+                    MessageBox("Install Failed", dlErr, DialogType::DialogOk)();
+                    return;
+                }
+
+                state["host_3gx_sha256"] = actualHex;
+                state["plugin_tag"] = chosen.tagName;
+                state["plugin_variant"] = targetVariantId;
+                SaveUpdateState(state);
+                anyUpdated = true;
+                hostRestartNeeded = true;
+                summary += "- Host Plugin (" + targetVariantLabel + "): " + chosen.tagName + " -> " + destPath + "\n";
+            } else {
+                state["plugin_tag"] = chosen.tagName;
+                state["plugin_variant"] = targetVariantId;
+                SaveUpdateState(state);
             }
 
-            if (!Validate3gxHeader(tmpPath.c_str(), dlErr)) {
-                File::Remove(tmpPath);
-                MessageBox("Verification Failed", dlErr, DialogType::DialogOk)();
-                return;
-            }
+            if (payloadAsset != nullptr) {
+                EnsureDirExists(kOfflineDir);
+                std::string payloadDest = "/luma/ocr_offline/ocr_payload.bin";
+                std::string payloadTmp  = payloadDest + ".tmp";
+                std::string payloadHex;
+                bool payloadAlreadyCurrent = false;
+                if (manifestFound && FileExists(payloadDest.c_str())) {
+                    auto pit = releaseHashes.find(ToLowerAscii(payloadAsset->name));
+                    if (pit != releaseHashes.end() &&
+                        !state["payload_sha256"].empty() &&
+                        state["payload_sha256"] == pit->second) {
+                        payloadAlreadyCurrent = true;
+                    }
+                }
 
-            if (!AtomicReplaceFile(tmpPath.c_str(), destPath.c_str(), dlErr)) {
-                MessageBox("Install Failed", dlErr, DialogType::DialogOk)();
-                return;
+                if (!payloadAlreadyCurrent) {
+                    if (!HttpsDownloadToFile(payloadAsset->downloadUrl, payloadTmp, payloadAsset->size,
+                                             payloadAsset->name, payloadHex, dlErr)) {
+                        MessageBox("Download Failed",
+                                   "Failed to download hot-reload payload:\n" + dlErr,
+                                   DialogType::DialogOk)();
+                        return;
+                    }
+                    if (!VerifyAssetChecksum(payloadAsset->name, payloadHex, releaseHashes, manifestFound, dlErr)) {
+                        File::Remove(payloadTmp);
+                        MessageBox("Verification Failed", dlErr, DialogType::DialogOk)();
+                        return;
+                    }
+                    if (!AtomicReplaceFile(payloadTmp.c_str(), payloadDest.c_str(), dlErr)) {
+                        MessageBox("Install Failed", dlErr, DialogType::DialogOk)();
+                        return;
+                    }
+                    state["payload_sha256"] = payloadHex;
+                    SaveUpdateState(state);
+                    anyUpdated = true;
+                    if (!hostRestartNeeded) {
+                        wantPayloadReload = true;
+                    }
+                    summary += "- Hot-Reload Payload: " + chosen.tagName + " -> " + payloadDest + "\n";
+                }
             }
-
-            state["plugin_tag"] = chosen.tagName;
-            state["plugin_variant"] = targetVariantId;
-            SaveUpdateState(state);
-            anyUpdated = true;
-            summary += "- Plugin (" + targetVariantLabel + "): " + chosen.tagName + " -> " + destPath + "\n";
 
             // Also check offline dictionaries / hosted resources in this release
             if (cfg.isOfflinePlugin || targetVariantId == "n3ds_offline" || targetVariantId == "o3ds_offline") {
@@ -2995,13 +3083,20 @@ namespace
             }
         }
 
+        if (wantPayloadReload && cfg.outReloadPayload) {
+            *cfg.outReloadPayload = true;
+            return;
+        }
+
         if (anyUpdated) {
+            std::string tailMsg = hostRestartNeeded
+                ? "\nPlease restart the game for Host .3gx changes to take effect."
+                : "\nChanges are active immediately (no restart needed).";
             MessageBox("Update Complete",
-                       "Installed updates:\n" + summary +
-                       "\nPlease restart the game for changes to take effect.",
+                       "Installed updates:\n" + summary + tailMsg,
                        DialogType::DialogOk)();
         } else {
-            OSD::Notify("No updates were installed.");
+            OSD::Notify("Already up to date.");
         }
     }
 

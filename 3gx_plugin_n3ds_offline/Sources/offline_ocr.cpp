@@ -487,6 +487,7 @@ struct PersistentHelper {
     std::atomic<bool> inited{false};
     std::atomic<bool> failed{false};
     std::atomic<bool> inUse{false};
+    std::atomic<bool> stopFlag{false};
     std::atomic<uint64_t> busyTicks{0};
     std::atomic<uint32_t> dispatches{0};
     void (*fn)(void *){nullptr};
@@ -497,6 +498,7 @@ struct PersistentHelper {
         PersistentHelper *self = (PersistentHelper *)selfPtr;
         for (;;) {
             LightEvent_Wait(&self->wakeEvent);
+            if (self->stopFlag.load(std::memory_order_acquire)) break;
             uint64_t t0 = NowTicks();
             if (self->fn) self->fn(self->arg);
             self->busyTicks.fetch_add(NowTicks() - t0, std::memory_order_relaxed);
@@ -536,6 +538,20 @@ struct PersistentHelper {
         arg = nullptr;
         inUse.store(false, std::memory_order_release);
     }
+
+    void Shutdown() {
+        if (!inited.load(std::memory_order_acquire) || !thread) return;
+        stopFlag.store(true, std::memory_order_release);
+        fn = nullptr;
+        arg = nullptr;
+        LightEvent_Signal(&wakeEvent);
+        thread->Join(true);
+        delete thread;
+        thread = nullptr;
+        inited.store(false, std::memory_order_release);
+        stopFlag.store(false, std::memory_order_release);
+        inUse.store(false, std::memory_order_release);
+    }
 };
 
 static PersistentHelper &GetPersistentHelper(int core) {
@@ -544,6 +560,12 @@ static PersistentHelper &GetPersistentHelper(int core) {
     return s_helpers[idx];
 }
 
+#ifdef OCR_PAYLOAD_BUILD
+extern "C" bool Host_ProbeCoreSchedulable(int core);
+static bool ProbeCoreSchedulable(int core) {
+    return Host_ProbeCoreSchedulable(core);
+}
+#else
 static void ProbePingEntry(void *arg) {
     std::atomic<bool> *pong = (std::atomic<bool> *)arg;
     pong->store(true, std::memory_order_release);
@@ -578,6 +600,7 @@ static bool ProbeCoreSchedulable(int core) {
     s_probeState[core].store(-1, std::memory_order_release);
     return false;
 }
+#endif
 
 static void DispatchHelpers(int effCore, void (*fn)(void *), void *arg,
                             int outCores[3], int &outCount)
@@ -4873,6 +4896,15 @@ bool RunRegion(const uint8_t *rgb, int imgW, int imgH,
     LoadedModel model;
     if (!LoadModel(modelPath, model, err)) return false;
     return RunRegion(rgb, imgW, imgH, x1, y1, x2, y2, model, outLines, err, true, nullptr);
+}
+
+void ShutdownThreads(void)
+{
+#ifdef __3DS__
+    for (int c = 0; c < 4; ++c) {
+        GetPersistentHelper(c).Shutdown();
+    }
+#endif
 }
 
 } // namespace OfflineOcr

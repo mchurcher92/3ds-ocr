@@ -1550,6 +1550,7 @@ namespace CTRPluginFramework
         WipeStringBuffer(s_ankiPass);
         s_ankiUser.clear();
         OCR_FreeSessionBuffers();
+        OfflineOcr::ShutdownThreads();
     }
 
     void OCR_ReleaseOfflineAssetsForUpdate(void)
