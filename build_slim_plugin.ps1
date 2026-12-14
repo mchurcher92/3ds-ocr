@@ -3,16 +3,17 @@ $ErrorActionPreference = "Stop"
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Definition
 $PluginDir = Join-Path $ScriptDir "3gx_plugin_slim"
+$FullPluginDir = Join-Path $ScriptDir "3gx_plugin"
 $TargetName = "default.3gx"
 $LocalSlimDir = Join-Path $ScriptDir "slim"
 $LocalTarget = Join-Path $LocalSlimDir $TargetName
-$GDriveRoot = if ($env:GDRIVE_DIR) { $env:GDRIVE_DIR } else { $null }
+$GDriveRoot = if ($env:GDRIVE_DIR -and [System.IO.Path]::IsPathRooted($env:GDRIVE_DIR) -and (Test-Path -LiteralPath $env:GDRIVE_DIR -PathType Container)) { $env:GDRIVE_DIR } else { $null }
 $GDriveSlimDir = if ($GDriveRoot) { Join-Path $GDriveRoot "slim" } else { $null }
 $GDriveTarget = if ($GDriveSlimDir) { Join-Path $GDriveSlimDir $TargetName } else { $null }
 
 Write-Host "=== Building 3DS CTRPF Slim Plugin ($TargetName) ==="
 
-docker run --rm -v "${ScriptDir}:/workspace" -w /workspace/3gx_plugin_slim pablomk7/libctrpf:0.8.0@sha256:9fcb41206d6dbd0e68e76fde51bff5cd8cef16fcc1bdefdf5246a3d6096a83a5 make clean all
+docker run --rm --network=none --cap-drop=ALL -v "${PluginDir}:/workspace/3gx_plugin_slim" -v "${FullPluginDir}:/workspace/3gx_plugin:ro" -w /workspace/3gx_plugin_slim pablomk7/libctrpf:0.8.0@sha256:9fcb41206d6dbd0e68e76fde51bff5cd8cef16fcc1bdefdf5246a3d6096a83a5 make clean all
 if ($LASTEXITCODE -ne 0) {
     Write-Error "Docker build failed with exit code $LASTEXITCODE"
     exit $LASTEXITCODE

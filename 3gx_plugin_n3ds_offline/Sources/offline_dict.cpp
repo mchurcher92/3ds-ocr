@@ -710,7 +710,9 @@ bool DictionaryEngine::Open(const char *jmdictPath, const char *kanjidicPath, st
     uint32_t numSparse = RdU32(hdr + 16);
     uint32_t sparseBytes = RdU32(hdr + 20);
     keyBlobBytes_ = RdU32(hdr + 24);
-    if (ver != 1 || numSparse == 0) {
+    if (ver != 1 || numSparse == 0 || numSparse > 200000 ||
+        sparseBytes > 4U * 1024U * 1024U ||
+        28ULL + (uint64_t)sparseBytes + (uint64_t)keyBlobBytes_ > jmdictFile_.GetSize()) {
         jmdictFile_.Close();
         err = "Unsupported JMdict version";
         return false;

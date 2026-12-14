@@ -18,6 +18,7 @@ import os
 import re
 import secrets
 import subprocess
+import tempfile
 import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -41,20 +42,53 @@ def _now_str() -> str:
     return time.strftime("%Y-%m-%d %H:%M:%S")
 
 
+def _get_windows_principal() -> str:
+    """Resolve current Windows user SID (preferred) or DOMAIN\\USERNAME, falling back to USERNAME."""
+    sys_root = os.environ.get("SystemRoot") or r"C:\Windows"
+    whoami_exe = os.path.join(sys_root, "System32", "whoami.exe")
+    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        res = subprocess.run(
+            [whoami_exe, "/user", "/fo", "csv", "/nh"],
+            capture_output=True,
+            text=True,
+            check=False,
+            creationflags=creation_flags,
+        )
+        if res.returncode == 0 and res.stdout:
+            # Output format: "DOMAIN\User","S-1-5-21-..."
+            parts = [p.strip().strip('"') for p in res.stdout.strip().split(",")]
+            if len(parts) >= 2 and re.match(r"^S-\d+(?:-\d+)+$", parts[1]):
+                return f"*{parts[1]}"
+    except Exception:
+        pass
+
+    user = os.environ.get("USERNAME", "").strip()
+    if not user or not re.match(r"^[\w\-. ]+$", user):
+        return ""
+    domain = os.environ.get("USERDOMAIN", "").strip()
+    if domain and re.match(r"^[\w\-. ]+$", domain):
+        return f"{domain}\\{user}"
+    return user
+
+
 def apply_restricted_permissions(path: str, is_dir: bool = False) -> bool:
     """Restrict file or directory permissions to the current user and log any failure."""
     try:
         if os.name == "nt":
-            user = os.environ.get("USERNAME", "").strip()
-            if not user or not re.match(r"^[\w\-. ]+$", user):
-                logger.warning("Cannot restrict permissions on %s: invalid or missing USERNAME.", path)
+            principal = _get_windows_principal()
+            if not principal:
+                logger.warning("Cannot restrict permissions on %s: invalid or missing user principal.", path)
                 return False
-            grant = f"{user}:(OI)(CI)(F)" if is_dir else f"{user}:(R,W)"
+            sys_root = os.environ.get("SystemRoot") or r"C:\Windows"
+            icacls_exe = os.path.join(sys_root, "System32", "icacls.exe")
+            grant = f"{principal}:(OI)(CI)(F)" if is_dir else f"{principal}:(R,W)"
             res = subprocess.run(
-                ["icacls", path, "/inheritance:r", "/grant:r", grant],
+                [icacls_exe, path, "/inheritance:r", "/grant:r", grant],
                 capture_output=True,
                 text=True,
                 check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             if res.returncode != 0:
                 detail = (res.stderr or res.stdout or "").strip()
@@ -82,25 +116,35 @@ def _atomic_write_json(path: str, data: Dict[str, Any]) -> None:
     parent = os.path.dirname(os.path.abspath(path))
     if parent:
         os.makedirs(parent, exist_ok=True)
-    tmp_path = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-        f.flush()
-        os.fsync(f.fileno())
-    _apply_restricted_permissions(tmp_path)
+    tmp_fd, tmp_path = tempfile.mkstemp(
+        prefix=f".{os.path.basename(path)}.",
+        suffix=".tmp",
+        dir=parent or None,
+    )
+    try:
+        if os.name != "nt":
+            os.chmod(tmp_path, 0o600)
+        with os.fdopen(tmp_fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        _apply_restricted_permissions(tmp_path)
 
-    for attempt in range(5):
+        for attempt in range(5):
+            try:
+                os.replace(tmp_path, path)
+                break
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.03 * (attempt + 1))
+    except Exception:
         try:
-            os.replace(tmp_path, path)
-            break
-        except PermissionError:
-            if attempt == 4:
-                try:
-                    os.remove(tmp_path)
-                except OSError:
-                    pass
-                raise
-            time.sleep(0.03 * (attempt + 1))
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
 
     _apply_restricted_permissions(path)
     _LAST_GOOD_STORE[path] = copy.deepcopy(data)
@@ -263,7 +307,11 @@ def is_psk_valid(app_dir: str, psk_str: str) -> bool:
     with _CACHE_LOCK:
         cached = _VALID_PSK_CACHE.get(path)
         if cached is not None and cached[0] == mtime_ns:
-            return psk_str in cached[1]
+            matched = False
+            for k in cached[1]:
+                if hmac.compare_digest(psk_str, k):
+                    matched = True
+            return matched
 
     store = load_or_init_store(app_dir)
     valid_set = set()
@@ -282,7 +330,11 @@ def is_psk_valid(app_dir: str, psk_str: str) -> bool:
     with _CACHE_LOCK:
         _VALID_PSK_CACHE[path] = (new_mtime_ns, valid_set)
 
-    return psk_str in valid_set
+    matched = False
+    for k in valid_set:
+        if hmac.compare_digest(psk_str, k):
+            matched = True
+    return matched
 
 
 def claim_pairing_psk(
@@ -308,23 +360,27 @@ def claim_pairing_psk(
         store = _load_or_init_locked(app_dir)
         path = get_store_path(app_dir)
 
-        if matched_psk == store.get("pending_psk"):
+        pending_val = str(store.get("pending_psk", "") or "")
+        if pending_val and hmac.compare_digest(matched_psk, pending_val):
             target: Optional[Dict[str, Any]] = None
             for dev in store["devices"]:
                 if dev.get("device_id") == clean_id:
                     target = dev
                     break
 
-            if target is not None:
-                target["psk"] = matched_psk
+            if target is not None and hmac.compare_digest(str(target.get("psk", "") or ""), matched_psk):
                 target["model"] = clean_model
                 target["paired_at"] = now
                 target["last_seen"] = now
                 if not target.get("custom_name"):
                     target["name"] = clean_name
             else:
+                assigned_id = clean_id
+                if target is not None:
+                    suffix = hashlib.sha256(matched_psk.encode("utf-8")).hexdigest()[:8]
+                    assigned_id = f"{clean_id[:55]}_{suffix}"
                 target = {
-                    "device_id": clean_id,
+                    "device_id": assigned_id,
                     "name": clean_name,
                     "model": clean_model,
                     "psk": matched_psk,
@@ -340,7 +396,8 @@ def claim_pairing_psk(
             return True, new_pending, dict(target)
 
         for dev in store["devices"]:
-            if dev.get("psk") == matched_psk:
+            dev_psk = str(dev.get("psk", "") or "")
+            if dev_psk and hmac.compare_digest(dev_psk, matched_psk):
                 old_id = str(dev.get("device_id", "") or "")
                 if old_id == "legacy" or old_id.startswith("unregistered_"):
                     dev["device_id"] = clean_id
@@ -368,12 +425,14 @@ def touch_device_last_seen(
         path = get_store_path(app_dir)
 
         for dev in store["devices"]:
-            if dev.get("psk") == matched_psk:
+            dev_psk = str(dev.get("psk", "") or "")
+            if dev_psk and hmac.compare_digest(dev_psk, matched_psk):
                 dev["last_seen"] = now
                 _atomic_write_json(path, store)
                 return dict(dev)
 
-        if matched_psk == store.get("pending_psk"):
+        pending_val = str(store.get("pending_psk", "") or "")
+        if pending_val and hmac.compare_digest(matched_psk, pending_val):
             placeholder_id = "unregistered_" + hashlib.sha256(matched_psk.encode("utf-8")).hexdigest()[:8]
             label = f"3DS ({fallback_ip})" if fallback_ip else "3DS"
             rec = {
@@ -413,7 +472,8 @@ def invalidate_device_psk(app_dir: str, psk_or_device_id: str) -> Optional[Dict[
         removed: Optional[Dict[str, Any]] = None
         kept: List[Dict[str, Any]] = []
         for dev in store["devices"]:
-            if removed is None and (dev.get("psk") == key or dev.get("device_id") == key):
+            dev_psk = str(dev.get("psk", "") or "")
+            if removed is None and ((dev_psk and hmac.compare_digest(dev_psk, key)) or dev.get("device_id") == key):
                 removed = dict(dev)
             else:
                 kept.append(dev)

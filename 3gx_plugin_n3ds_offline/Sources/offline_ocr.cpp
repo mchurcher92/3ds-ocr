@@ -51,12 +51,16 @@ static inline float ReadF32(const uint8_t *p) {
     return v;
 }
 
-static inline void ReadF32Vec(const uint8_t *buf, size_t &pos, size_t count, std::vector<float> &out) {
+static inline bool ReadF32Vec(const uint8_t *buf, size_t len, size_t &pos, size_t count, std::vector<float> &out) {
+    if (pos > len || (uint64_t)count * 4ULL > (uint64_t)(len - pos)) {
+        return false;
+    }
     out.resize(count);
     if (count > 0) {
         std::memcpy(out.data(), buf + pos, count * 4);
         pos += count * 4;
     }
+    return true;
 }
 
 static inline float FastExpf(float x) {
@@ -2713,7 +2717,7 @@ bool LoadModel(const char *modelPath, LoadedModel &outModel, std::string &err)
     uint32_t ver = ReadU32(buf + pos); pos += 4;
     outModel.numOps = ReadU32(buf + pos); pos += 4;
     uint32_t vocabSz = ReadU32(buf + pos); pos += 4;
-    if ((ver != 1 && ver != 2) || vocabSz == 0 || vocabSz > 16384) {
+    if ((ver != 1 && ver != 2) || outModel.numOps == 0 || outModel.numOps > 4096 || vocabSz == 0 || vocabSz > 16384) {
         outModel.modelBuf.clear();
         err = "Unsupported OCR model version";
         return false;
@@ -2728,14 +2732,15 @@ bool LoadModel(const char *modelPath, LoadedModel &outModel, std::string &err)
         pos += slen;
     }
     if (ver == 2) {
-        if (pos + (size_t)outModel.numOps * 4 > len) {
+        uint64_t scBytes = (uint64_t)outModel.numOps * 4ULL;
+        if (pos > len || scBytes > (uint64_t)(len - pos)) {
             outModel.modelBuf.clear();
             err = "Truncated activation scales";
             return false;
         }
         outModel.actOutScales.resize(outModel.numOps);
-        std::memcpy(outModel.actOutScales.data(), buf + pos, (size_t)outModel.numOps * 4);
-        pos += (size_t)outModel.numOps * 4;
+        std::memcpy(outModel.actOutScales.data(), buf + pos, (size_t)scBytes);
+        pos += (size_t)scBytes;
     }
     outModel.opsOffset = pos;
     outModel.loaded = true;
@@ -2902,14 +2907,26 @@ bool RunPreprocessed(const float *nchw, int width, const LoadedModel &model,
 
             std::vector<float> &scalesVec = sc.scalesVec;
             std::vector<float> &biasVec = sc.biasVec;
-            ReadF32Vec(buf, pos, cout, scalesVec);
-            ReadF32Vec(buf, pos, cout, biasVec);
-            const size_t wCnt = (size_t)cout * (cin / grp) * kh * kw;
-            const size_t wBytes = (opType == OP_CONV_S16) ? (wCnt * 2) : wCnt;
-            if (pos + wBytes > len) { err = "Truncated conv weights"; return false; }
+            if (!ReadF32Vec(buf, len, pos, cout, scalesVec) ||
+                !ReadF32Vec(buf, len, pos, cout, biasVec)) {
+                err = "Truncated conv params";
+                return false;
+            }
+            if (grp == 0 || sh == 0 || sw == 0 || (cin % grp) != 0) {
+                err = "Invalid conv parameters";
+                return false;
+            }
+            const uint64_t wCnt = (uint64_t)cout * (uint64_t)(cin / grp) * (uint64_t)kh * (uint64_t)kw;
+            const uint64_t wBytes = (opType == OP_CONV_S16) ? (wCnt * 2ULL) : wCnt;
+            if (pos > len || wBytes > (uint64_t)(len - pos)) { err = "Truncated conv weights"; return false; }
 
             const int hout = (curH + 2 * ph - kh) / sh + 1;
             const int wout = (curW + 2 * pw - kw) / sw + 1;
+            if (hout <= 0 || wout <= 0 ||
+                (uint64_t)cout * (uint64_t)hout * (uint64_t)wout > (uint64_t)maxActFloats) {
+                err = "Invalid conv output dimensions";
+                return false;
+            }
             TensorLayout outLayout = LAY_F32_CHW;
             float outScale = 0.0f;
             int16_t *outS16 = nullptr;
@@ -3096,19 +3113,28 @@ bool RunPreprocessed(const float *nchw, int width, const LoadedModel &model,
             pos += 11;
 
             std::vector<float> ln1G, ln1B, ln2G, ln2B;
-            ReadF32Vec(buf, pos, dim, ln1G);
-            ReadF32Vec(buf, pos, dim, ln1B);
-            ReadF32Vec(buf, pos, dim, ln2G);
-            ReadF32Vec(buf, pos, dim, ln2B);
+            if (!ReadF32Vec(buf, len, pos, dim, ln1G) ||
+                !ReadF32Vec(buf, len, pos, dim, ln1B) ||
+                !ReadF32Vec(buf, len, pos, dim, ln2G) ||
+                !ReadF32Vec(buf, len, pos, dim, ln2B)) {
+                err = "Truncated transformer norm params";
+                return false;
+            }
 
             struct Lin { uint16_t od, id; std::vector<float> sc, bv; const int8_t *wq; } lins[4];
             for (int l = 0; l < 4; ++l) {
+                if (pos > len || 4 > len - pos) { err = "Truncated transformer linear"; return false; }
                 lins[l].od = ReadU16(buf + pos);
                 lins[l].id = ReadU16(buf + pos + 2);
                 pos += 4;
-                ReadF32Vec(buf, pos, lins[l].od, lins[l].sc);
-                ReadF32Vec(buf, pos, lins[l].od, lins[l].bv);
-                lins[l].wq = (const int8_t *)(buf + pos); pos += (size_t)lins[l].od * lins[l].id;
+                if (!ReadF32Vec(buf, len, pos, lins[l].od, lins[l].sc) ||
+                    !ReadF32Vec(buf, len, pos, lins[l].od, lins[l].bv)) {
+                    err = "Truncated transformer linear params";
+                    return false;
+                }
+                uint64_t lBytes = (uint64_t)lins[l].od * (uint64_t)lins[l].id;
+                if (pos > len || lBytes > (uint64_t)(len - pos)) { err = "Truncated transformer linear weights"; return false; }
+                lins[l].wq = (const int8_t *)(buf + pos); pos += (size_t)lBytes;
             }
 
             if (curH > 0 && seqT == 0) {
@@ -3194,12 +3220,15 @@ bool RunPreprocessed(const float *nchw, int width, const LoadedModel &model,
             }
         } else if (opType == OP_LAYERNORM) {
             uint64_t tOther0 = prof ? NowTicks() : 0;
+            if (pos > len || 6 > len - pos) { err = "Truncated layernorm"; return false; }
             uint16_t dim = ReadU16(buf + pos);
             float eps = ReadF32(buf + pos + 2);
             pos += 6;
             std::vector<float> g, b;
-            ReadF32Vec(buf, pos, dim, g);
-            ReadF32Vec(buf, pos, dim, b);
+            if (!ReadF32Vec(buf, len, pos, dim, g) || !ReadF32Vec(buf, len, pos, dim, b)) {
+                err = "Truncated layernorm params";
+                return false;
+            }
             RunLayerNorm(curPtr, nxtPtr, seqT, dim, g.data(), b.data(), eps);
             // Transpose back [T, C] -> [C, 1, W=T]
             for (int c = 0; c < dim; ++c) {
@@ -3212,13 +3241,18 @@ bool RunPreprocessed(const float *nchw, int width, const LoadedModel &model,
             if (prof) prof->otherTicks += NowTicks() - tOther0;
         } else if (opType == OP_CTC_HEAD) {
             uint64_t tCtc0 = prof ? NowTicks() : 0;
+            if (pos > len || 4 > len - pos) { err = "Truncated ctc head"; return false; }
             uint16_t od = ReadU16(buf + pos);
             uint16_t id = ReadU16(buf + pos + 2);
             pos += 4;
             std::vector<float> sc, bv;
-            ReadF32Vec(buf, pos, od, sc);
-            ReadF32Vec(buf, pos, od, bv);
-            const int8_t *wq = (const int8_t *)(buf + pos); pos += (size_t)od * id;
+            if (!ReadF32Vec(buf, len, pos, od, sc) || !ReadF32Vec(buf, len, pos, od, bv)) {
+                err = "Truncated ctc head params";
+                return false;
+            }
+            uint64_t wBytes = (uint64_t)od * (uint64_t)id;
+            if (pos > len || wBytes > (uint64_t)(len - pos)) { err = "Truncated ctc head weights"; return false; }
+            const int8_t *wq = (const int8_t *)(buf + pos); pos += (size_t)wBytes;
 
             // curPtr is [C=120, 1, W=T] -> argmax CTC directly per timestep t using DotS16
             const int T = curW;
@@ -3687,7 +3721,9 @@ bool LoadDetModel(const char *detModelPath, LoadedDetModel &outModel, std::strin
     outModel.numSlots = DetRdU32(mb + 16);
     outModel.inputSlot = DetRdU32(mb + 20);
     outModel.outputSlot = DetRdU32(mb + 24);
-    if (ver != 1 || numOps == 0 || outModel.numSlots == 0) {
+    if (ver != 1 || numOps == 0 || numOps > 4096 ||
+        outModel.numSlots == 0 || outModel.numSlots > 256 ||
+        outModel.inputSlot >= outModel.numSlots || outModel.outputSlot >= outModel.numSlots) {
         outModel.modelBuf.clear();
         err = "Unsupported det model version";
         return false;
@@ -3702,7 +3738,7 @@ bool LoadDetModel(const char *detModelPath, LoadedDetModel &outModel, std::strin
         DetOp op;
         op.type = opType;
         if (op.type == 1) { // DET_OP_CONV2D
-            if (p + 32 > fsz) { err = "Truncated det conv"; return false; }
+            if (32 > fsz - p) { err = "Truncated det conv"; return false; }
             const uint8_t *tmp = mb + p;
             op.in0 = DetRdU16(tmp + 0);
             op.out = DetRdU16(tmp + 2);
@@ -3719,13 +3755,18 @@ bool LoadDetModel(const char *detModelPath, LoadedDetModel &outModel, std::strin
             std::memcpy(&op.postScale, tmp + 24, 4);
             std::memcpy(&op.postBias, tmp + 28, 4);
             p += 32;
+            if (op.in0 >= outModel.numSlots || op.out >= outModel.numSlots || op.sH == 0 || op.sW == 0) {
+                err = "Invalid det conv slot or stride";
+                return false;
+            }
             op.dataOffset = p;
-            size_t cinG = op.inC / std::max<uint16_t>(1, op.groups);
-            op.dataSize = (size_t)op.outC * 8 + (size_t)op.outC * cinG * op.kH * op.kW;
-            if (p + op.dataSize > fsz) { err = "Truncated det conv weights"; return false; }
+            uint64_t cinG = op.inC / std::max<uint16_t>(1, op.groups);
+            uint64_t dsz = (uint64_t)op.outC * 8ULL + (uint64_t)op.outC * cinG * (uint64_t)op.kH * (uint64_t)op.kW;
+            if (dsz > fsz - p) { err = "Truncated det conv weights"; return false; }
+            op.dataSize = (size_t)dsz;
             p += op.dataSize;
         } else if (op.type == 2) { // DET_OP_CONV_T2X2
-            if (p + 10 > fsz) { err = "Truncated det convT"; return false; }
+            if (10 > fsz - p) { err = "Truncated det convT"; return false; }
             const uint8_t *tmp = mb + p;
             op.in0 = DetRdU16(tmp + 0);
             op.out = DetRdU16(tmp + 2);
@@ -3733,32 +3774,49 @@ bool LoadDetModel(const char *detModelPath, LoadedDetModel &outModel, std::strin
             op.outC = DetRdU16(tmp + 6);
             op.act = DetRdU16(tmp + 8);
             p += 10;
+            if (op.in0 >= outModel.numSlots || op.out >= outModel.numSlots) {
+                err = "Invalid det convT slot";
+                return false;
+            }
             op.dataOffset = p;
-            op.dataSize = (size_t)op.outC * 4 + (size_t)op.inC * op.outC * 16;
-            if (p + op.dataSize > fsz) { err = "Truncated det convT weights"; return false; }
+            uint64_t dsz = (uint64_t)op.outC * 4ULL + (uint64_t)op.inC * (uint64_t)op.outC * 16ULL;
+            if (dsz > fsz - p) { err = "Truncated det convT weights"; return false; }
+            op.dataSize = (size_t)dsz;
             p += op.dataSize;
         } else if (op.type == 3 || op.type == 4) { // ADD / MUL_CH
-            if (p + 6 > fsz) { err = "Truncated det binary"; return false; }
+            if (6 > fsz - p) { err = "Truncated det binary"; return false; }
             const uint8_t *tmp = mb + p;
             op.in0 = DetRdU16(tmp + 0);
             op.in1 = DetRdU16(tmp + 2);
             op.out = DetRdU16(tmp + 4);
             p += 6;
+            if (op.in0 >= outModel.numSlots || op.in1 >= outModel.numSlots || op.out >= outModel.numSlots) {
+                err = "Invalid det binary slot";
+                return false;
+            }
         } else if (op.type == 5) { // GAP
-            if (p + 4 > fsz) { err = "Truncated det GAP"; return false; }
+            if (4 > fsz - p) { err = "Truncated det GAP"; return false; }
             const uint8_t *tmp = mb + p;
             op.in0 = DetRdU16(tmp + 0);
             op.out = DetRdU16(tmp + 2);
             p += 4;
+            if (op.in0 >= outModel.numSlots || op.out >= outModel.numSlots) {
+                err = "Invalid det GAP slot";
+                return false;
+            }
         } else if (op.type == 6) { // RESIZE_NEAREST
-            if (p + 6 > fsz) { err = "Truncated det resize"; return false; }
+            if (6 > fsz - p) { err = "Truncated det resize"; return false; }
             const uint8_t *tmp = mb + p;
             op.in0 = DetRdU16(tmp + 0);
             op.out = DetRdU16(tmp + 2);
             op.scale = DetRdU16(tmp + 4);
             p += 6;
+            if (op.in0 >= outModel.numSlots || op.out >= outModel.numSlots) {
+                err = "Invalid det resize slot";
+                return false;
+            }
         } else if (op.type == 7) { // CONCAT4
-            if (p + 10 > fsz) { err = "Truncated det concat"; return false; }
+            if (10 > fsz - p) { err = "Truncated det concat"; return false; }
             const uint8_t *tmp = mb + p;
             op.in0 = DetRdU16(tmp + 0);
             op.in1 = DetRdU16(tmp + 2);
@@ -3766,6 +3824,12 @@ bool LoadDetModel(const char *detModelPath, LoadedDetModel &outModel, std::strin
             op.in3 = DetRdU16(tmp + 6);
             op.out = DetRdU16(tmp + 8);
             p += 10;
+            if (op.in0 >= outModel.numSlots || op.in1 >= outModel.numSlots ||
+                op.in2 >= outModel.numSlots || op.in3 >= outModel.numSlots ||
+                op.out >= outModel.numSlots) {
+                err = "Invalid det concat slot";
+                return false;
+            }
         } else {
             err = "Unknown det op";
             return false;

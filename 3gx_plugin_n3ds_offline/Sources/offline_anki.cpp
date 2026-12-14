@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <zlib.h>
 
 #ifdef __3DS__
@@ -30,6 +31,16 @@
 #endif
 
 namespace OfflineAnki {
+
+static inline void WipeString(std::string &s) {
+    if (!s.empty()) {
+        volatile char *p = &s[0];
+        for (size_t i = 0; i < s.size(); ++i) {
+            p[i] = '\0';
+        }
+        s.clear();
+    }
+}
 
 static std::string JsonEscape(const std::string &s) {
     std::string out;
@@ -1272,11 +1283,13 @@ static int TcpConnectTimeout(const std::string &host, uint16_t port, int timeout
             addr.sin_addr.s_addr = cachedIp;
         } else {
             struct hostent *he = gethostbyname(host.c_str());
-            if (!he || !he->h_addr_list || !he->h_addr_list[0]) {
+            if (!he || he->h_addrtype != AF_INET ||
+                he->h_length != (int)sizeof(addr.sin_addr) ||
+                !he->h_addr_list || !he->h_addr_list[0]) {
                 err = "DNS failed: " + host;
                 return -1;
             }
-            std::memcpy(&addr.sin_addr, he->h_addr_list[0], (size_t)he->h_length);
+            std::memcpy(&addr.sin_addr, he->h_addr_list[0], sizeof(addr.sin_addr));
             if (host == "ankiweb.net") s_ankiWebIp = addr.sin_addr.s_addr;
             else if (host == "ankiuser.net") s_ankiUserIp = addr.sin_addr.s_addr;
         }
@@ -1348,10 +1361,12 @@ static bool DecodeChunkedBody(const std::string &raw, std::string &out) {
         std::string hexLen = raw.substr(pos, crlf - pos);
         size_t semi = hexLen.find(';');
         if (semi != std::string::npos) hexLen.resize(semi);
-        unsigned long chunkSz = std::strtoul(hexLen.c_str(), nullptr, 16);
+        char *endPtr = nullptr;
+        unsigned long chunkSz = std::strtoul(hexLen.c_str(), &endPtr, 16);
+        if (endPtr == hexLen.c_str()) return false;
         pos = crlf + 2;
         if (chunkSz == 0) return true;
-        if (pos + chunkSz > raw.size()) return false;
+        if ((size_t)chunkSz > raw.size() - pos) return false;
         out.append(raw, pos, (size_t)chunkSz);
         pos += (size_t)chunkSz;
         if (pos + 2 <= raw.size() && raw[pos] == '\r' && raw[pos + 1] == '\n') pos += 2;
@@ -1408,7 +1423,8 @@ static bool IsHttpResponseComplete(const std::string &raw) {
         size_t valStart = clPos + 15;
         while (valStart < hdrLow.size() && (hdrLow[valStart] == ' ' || hdrLow[valStart] == '\t')) ++valStart;
         unsigned long cl = std::strtoul(hdrLow.c_str() + valStart, nullptr, 10);
-        return raw.size() >= hdrEnd + 4 + (size_t)cl;
+        if (raw.size() < hdrEnd + 4) return false;
+        return (raw.size() - (hdrEnd + 4)) >= (size_t)cl;
     }
     if (hdrLow.find("transfer-encoding: chunked") != std::string::npos) {
         size_t bodyStart = hdrEnd + 4;
@@ -1450,7 +1466,7 @@ static bool HttpPlainPost(const std::string &host, uint16_t port,
     }
 
     std::string raw;
-    char buf[2048];
+    char buf[1024];
     for (;;) {
         short revents = 0;
         if (PollSliced(sock, POLLIN, recvTimeoutMs, revents) <= 0) break;
@@ -1546,9 +1562,9 @@ static int Entropy3ds(void *data, unsigned char *output, size_t len, size_t *ole
         sslcExit();
     }
     if (!got_hw_rng) {
-        for (size_t i = 0; i < sizeof(raw.hw_rng); ++i) {
-            raw.hw_rng[i] = (uint8_t)(svcGetSystemTick() ^ (std::rand() & 0xFF));
-        }
+        mbedtls_platform_zeroize(&raw, sizeof(raw));
+        mbedtls_platform_zeroize(seed, sizeof(seed));
+        return MBEDTLS_ERR_ENTROPY_SOURCE_FAILED;
     }
 
     raw.t1 = svcGetSystemTick();
@@ -1690,12 +1706,13 @@ static bool HttpsRequestKeepAlive(HttpsSession &sess, const std::string &host, u
         if (ioErr) {
             sess.Close();
             if (attempt == 0) continue;
+            WipeString(req);
             err = "TLS write failed";
             return false;
         }
 
         std::string raw;
-        unsigned char rbuf[2048];
+        unsigned char rbuf[1024];
         for (;;) {
             int r = mbedtls_ssl_read(&sess.ssl, rbuf, sizeof(rbuf));
             if (r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE) continue;
@@ -1708,12 +1725,14 @@ static bool HttpsRequestKeepAlive(HttpsSession &sess, const std::string &host, u
         if (raw.empty()) {
             sess.Close();
             if (attempt == 0) continue;
+            WipeString(req);
             err = "TLS empty response";
             return false;
         }
 
         if (!ParseHttpResponse(raw, status, respBody, setCookieOut)) {
             sess.Close();
+            WipeString(req);
             err = "Bad HTTPS response";
             return false;
         }
@@ -1722,8 +1741,10 @@ static bool HttpsRequestKeepAlive(HttpsSession &sess, const std::string &host, u
         if (hdrLow.find("connection: close") != std::string::npos) {
             sess.Close();
         }
+        WipeString(req);
         return true;
     }
+    WipeString(req);
     return false;
 }
 
@@ -1742,8 +1763,8 @@ static bool HttpsRequest(const std::string &host, uint16_t port,
         return HttpsRequestKeepAlive(s_ankiWebSession, host, port, method, path,
                                      contentType, cookie, body, status, respBody, setCookieOut, err);
     }
-    HttpsSession tmp;
-    if (!OpenHttpsSession(tmp, host, port, err)) return false;
+    std::unique_ptr<HttpsSession> tmp(new HttpsSession());
+    if (!OpenHttpsSession(*tmp, host, port, err)) return false;
 
     std::string req = std::string(method) + " " + path + " HTTP/1.1\r\n"
                       "Host: " + host + "\r\n"
@@ -1759,26 +1780,28 @@ static bool HttpsRequest(const std::string &host, uint16_t port,
     bool ok = false;
     size_t sent = 0;
     while (sent < req.size()) {
-        int w = mbedtls_ssl_write(&tmp.ssl, (const unsigned char *)req.data() + sent, req.size() - sent);
+        int w = mbedtls_ssl_write(&tmp->ssl, (const unsigned char *)req.data() + sent, req.size() - sent);
         if (w <= 0) {
             if (w == MBEDTLS_ERR_SSL_WANT_READ || w == MBEDTLS_ERR_SSL_WANT_WRITE) continue;
             err = "TLS write failed";
-            tmp.Close();
+            tmp->Close();
+            WipeString(req);
             return false;
         }
         sent += (size_t)w;
     }
+    WipeString(req);
     std::string raw;
-    unsigned char rbuf[2048];
+    unsigned char rbuf[1024];
     for (;;) {
-        int r = mbedtls_ssl_read(&tmp.ssl, rbuf, sizeof(rbuf));
+        int r = mbedtls_ssl_read(&tmp->ssl, rbuf, sizeof(rbuf));
         if (r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE) continue;
         if (r <= 0) break;
         raw.append((const char *)rbuf, (size_t)r);
         if (IsHttpResponseComplete(raw)) break;
         if (raw.size() > 256 * 1024) break;
     }
-    tmp.Close();
+    tmp->Close();
     if (!ParseHttpResponse(raw, status, respBody, setCookieOut)) {
         err = "Bad HTTPS response";
         return false;

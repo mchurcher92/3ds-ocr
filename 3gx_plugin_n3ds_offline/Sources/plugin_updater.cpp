@@ -1,6 +1,7 @@
 #include "plugin_updater.hpp"
 #include "ocr_client.hpp"
 #include "github_ca_bundle.hpp"
+#include "sha256.h"
 
 #include <3ds.h>
 #include <3ds/services/sslc.h>
@@ -120,11 +121,27 @@ namespace
 
     static bool AtomicReplaceFile(const char *tmpPath, const char *destPath, std::string &err)
     {
-        std::remove(destPath);
+        std::string bakPath = std::string(destPath) + ".bak";
+        bool hadExisting = FileExists(destPath, nullptr);
+        if (hadExisting) {
+            std::remove(bakPath.c_str());
+            if (std::rename(destPath, bakPath.c_str()) != 0) {
+                err = "Failed to back up " + std::string(destPath) + " (errno " + std::to_string(errno) + ")";
+                std::remove(tmpPath);
+                return false;
+            }
+        }
         if (std::rename(tmpPath, destPath) == 0) {
+            if (hadExisting) {
+                std::remove(bakPath.c_str());
+            }
             return true;
         }
-        err = "Failed to replace " + std::string(destPath) + " (errno " + std::to_string(errno) + ")";
+        int renameErr = errno;
+        if (hadExisting) {
+            std::rename(bakPath.c_str(), destPath);
+        }
+        err = "Failed to replace " + std::string(destPath) + " (errno " + std::to_string(renameErr) + ")";
         std::remove(tmpPath);
         return false;
     }
@@ -268,7 +285,7 @@ namespace
         int rc = connect(sock, res->ai_addr, res->ai_addrlen);
         freeaddrinfo(res);
 
-        if (rc < 0 && errno != EINPROGRESS) {
+        if (rc < 0 && errno != EINPROGRESS && errno != EWOULDBLOCK && errno != EAGAIN) {
             err = "TCP connect failed to " + host;
             close(sock);
             return -1;
@@ -284,10 +301,13 @@ namespace
             }
             int soErr = 0;
             socklen_t soLen = sizeof(soErr);
-            if (getsockopt(sock, SOL_SOCKET, SO_ERROR, &soErr, &soLen) < 0 || soErr != 0) {
-                err = "TCP connect error to " + host;
-                close(sock);
-                return -1;
+            if (getsockopt(sock, SOL_SOCKET, SO_ERROR, &soErr, &soLen) == 0) {
+                // On Nintendo 3DS soc:u, SO_ERROR retains raw -26 (SOC EINPROGRESS) upon connect completion
+                if (soErr != 0 && soErr != -26 && soErr != EINPROGRESS) {
+                    err = "TCP connect error (" + std::to_string(soErr) + ") to " + host;
+                    close(sock);
+                    return -1;
+                }
             }
         }
         return sock;
@@ -361,9 +381,7 @@ namespace
             sslcExit();
         }
         if (!got_hw_rng) {
-            for (size_t i = 0; i < sizeof(raw.hw_rng); ++i) {
-                raw.hw_rng[i] = (uint8_t)(svcGetSystemTick() ^ (std::rand() & 0xFF));
-            }
+            return MBEDTLS_ERR_ENTROPY_SOURCE_FAILED;
         }
 
         raw.t1 = svcGetSystemTick();
@@ -535,11 +553,34 @@ namespace
         std::string path;
     };
 
+    static bool IsAllowedUpdateHost(const std::string &host)
+    {
+        std::string h = ToLowerAscii(host);
+        if (h == "api.github.com" || h == "github.com") {
+            return true;
+        }
+        const std::string ghUserSuffix = ".githubusercontent.com";
+        if (h.size() > ghUserSuffix.size() &&
+            h.compare(h.size() - ghUserSuffix.size(), ghUserSuffix.size(), ghUserSuffix) == 0) {
+            char before = h[h.size() - ghUserSuffix.size() - 1];
+            if (before != '.') {
+                return true;
+            }
+        }
+        return false;
+    }
+
     static bool ParseHttpsUrl(const std::string &url, ParsedUrl &out)
     {
         const std::string prefix = "https://";
         if (url.size() <= prefix.size() || url.compare(0, prefix.size(), prefix) != 0) {
             return false;
+        }
+        for (size_t i = 0; i < url.size(); ++i) {
+            unsigned char ch = (unsigned char)url[i];
+            if (ch <= 0x20 || ch >= 0x7F) {
+                return false;
+            }
         }
         size_t hostStart = prefix.size();
         size_t slashPos = url.find('/', hostStart);
@@ -552,11 +593,12 @@ namespace
         if (colonPos != std::string::npos) {
             out.host = hostPort.substr(0, colonPos);
             int p = std::atoi(hostPort.substr(colonPos + 1).c_str());
-            if (p > 0 && p <= 65535) out.port = (uint16_t)p;
+            if (p <= 0 || p > 65535) return false;
+            out.port = (uint16_t)p;
         } else {
             out.host = hostPort;
         }
-        return !out.host.empty();
+        return !out.host.empty() && IsAllowedUpdateHost(out.host);
     }
 
     struct HttpHeaderInfo {
@@ -741,6 +783,10 @@ namespace
                 while (!done) {
                     size_t crlf = std::string::npos;
                     while ((crlf = cbuf.find("\r\n", curPos)) == std::string::npos) {
+                        if (cbuf.size() - curPos > 128) {
+                            err = "Chunk header line too long";
+                            return false;
+                        }
                         if (curPos > 4096) {
                             cbuf.erase(0, curPos);
                             curPos = 0;
@@ -755,7 +801,17 @@ namespace
                     std::string sizeLine = cbuf.substr(curPos, crlf - curPos);
                     size_t semi = sizeLine.find(';');
                     if (semi != std::string::npos) sizeLine.resize(semi);
-                    uint64_t chunkLen = std::strtoull(sizeLine.c_str(), nullptr, 16);
+                    char *endPtr = nullptr;
+                    uint64_t chunkLen = std::strtoull(sizeLine.c_str(), &endPtr, 16);
+                    if (endPtr == sizeLine.c_str()) {
+                        err = "Malformed chunk size";
+                        return false;
+                    }
+                    while (*endPtr == ' ' || *endPtr == '\t') ++endPtr;
+                    if (*endPtr != '\0') {
+                        err = "Malformed chunk size";
+                        return false;
+                    }
                     curPos = crlf + 2;
 
                     if (chunkLen == 0) {
@@ -784,6 +840,10 @@ namespace
                     }
                     if (!ensureBytes(2)) {
                         if (err.empty()) err = "Missing chunk CRLF";
+                        return false;
+                    }
+                    if (cbuf[curPos] != '\r' || cbuf[curPos + 1] != '\n') {
+                        err = "Malformed chunk terminator";
                         return false;
                     }
                     curPos += 2;
@@ -818,14 +878,17 @@ namespace
 
     static bool HttpsDownloadToFile(const std::string &url, const std::string &tmpPath,
                                     uint64_t expectedSize, const std::string &label,
-                                    std::string &err)
+                                    std::string &outSha256Hex, std::string &err)
     {
+        outSha256Hex.clear();
         FILE *fp = std::fopen(tmpPath.c_str(), "wb");
         if (!fp) {
             err = "Cannot create " + tmpPath;
             return false;
         }
 
+        sha256_ctx_t shaCtx;
+        sha256_init(&shaCtx);
         uint64_t downloaded = 0;
         u64 lastDrawTick = 0;
         bool writeFailed = false;
@@ -840,6 +903,7 @@ namespace
                     writeFailed = true;
                     return false;
                 }
+                sha256_update(&shaCtx, data, len);
                 downloaded += len;
                 uint64_t total = (hdrLen > 0) ? (uint64_t)hdrLen : expectedSize;
                 u64 now = osGetTime();
@@ -864,6 +928,22 @@ namespace
             std::remove(tmpPath.c_str());
             return false;
         }
+        if (expectedSize > 0 && downloaded != expectedSize) {
+            err = "Downloaded size mismatch (" + std::to_string(downloaded) +
+                  " vs expected " + std::to_string(expectedSize) + ")";
+            std::remove(tmpPath.c_str());
+            return false;
+        }
+
+        uint8_t digest[SHA256_DIGEST_SIZE];
+        sha256_final(&shaCtx, digest);
+        static const char kHex[] = "0123456789abcdef";
+        outSha256Hex.reserve(SHA256_DIGEST_SIZE * 2);
+        for (size_t i = 0; i < SHA256_DIGEST_SIZE; ++i) {
+            outSha256Hex.push_back(kHex[(digest[i] >> 4) & 0xF]);
+            outSha256Hex.push_back(kHex[digest[i] & 0xF]);
+        }
+
         DrawStatusScreen("Downloading Update", label, FormatBytes(downloaded) + " complete", 100, false);
         return true;
     }
@@ -1120,11 +1200,26 @@ namespace
         return nullptr;
     }
 
+    static bool IsSafeBasename(const std::string &name)
+    {
+        if (name.empty() || name[0] == '.' || name.find("..") != std::string::npos) {
+            return false;
+        }
+        for (size_t i = 0; i < name.size(); ++i) {
+            unsigned char c = (unsigned char)name[i];
+            bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                      (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.';
+            if (!ok) return false;
+        }
+        return true;
+    }
+
     static bool IsResourceAssetName(const std::string &name)
     {
+        if (!IsSafeBasename(name)) return false;
         std::string lower = ToLowerAscii(name);
         if (EndsWithNoCase(lower, ".3gx")) return false;
-        if (lower == "user_param.bin") return false;
+        if (lower == "user_param.bin" || lower == "sha256sums.txt") return false;
         for (size_t i = 0; i < sizeof(kKnownOfflineFiles) / sizeof(kKnownOfflineFiles[0]); ++i) {
             if (lower == kKnownOfflineFiles[i]) return true;
         }
@@ -1132,6 +1227,80 @@ namespace
                EndsWithNoCase(lower, ".tsv") ||
                EndsWithNoCase(lower, ".json") ||
                EndsWithNoCase(lower, ".ttf");
+    }
+
+    static bool FetchReleaseChecksums(const ReleaseInfo &rel,
+                                      std::map<std::string, std::string> &outHashes,
+                                      bool &outManifestFound,
+                                      std::string &err)
+    {
+        outHashes.clear();
+        outManifestFound = false;
+        const ReleaseAsset *sumAsset = nullptr;
+        for (size_t i = 0; i < rel.assets.size(); ++i) {
+            if (ToLowerAscii(rel.assets[i].name) == "sha256sums.txt") {
+                sumAsset = &rel.assets[i];
+                break;
+            }
+        }
+        if (!sumAsset) {
+            return true;
+        }
+        outManifestFound = true;
+        std::string body;
+        if (!HttpsGetToString(sumAsset->downloadUrl, body, err, 65536)) {
+            err = "Failed to download SHA256SUMS.txt: " + err;
+            return false;
+        }
+        size_t pos = 0;
+        while (pos < body.size()) {
+            size_t nl = body.find('\n', pos);
+            std::string line = (nl == std::string::npos) ? body.substr(pos) : body.substr(pos, nl - pos);
+            pos = (nl == std::string::npos) ? body.size() : nl + 1;
+            while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) {
+                line.pop_back();
+            }
+            if (line.size() < 66) continue;
+            std::string hex = ToLowerAscii(line.substr(0, 64));
+            bool validHex = true;
+            for (size_t j = 0; j < 64; ++j) {
+                char c = hex[j];
+                if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+                    validHex = false;
+                    break;
+                }
+            }
+            if (!validHex) continue;
+            size_t fnameStart = 64;
+            while (fnameStart < line.size() && (line[fnameStart] == ' ' || line[fnameStart] == '\t' || line[fnameStart] == '*')) {
+                ++fnameStart;
+            }
+            if (fnameStart >= line.size()) continue;
+            std::string fname = line.substr(fnameStart);
+            outHashes[ToLowerAscii(fname)] = hex;
+        }
+        return !outHashes.empty();
+    }
+
+    static bool VerifyAssetChecksum(const std::string &assetName,
+                                    const std::string &actualHex,
+                                    const std::map<std::string, std::string> &hashes,
+                                    bool manifestFound,
+                                    std::string &err)
+    {
+        if (!manifestFound) {
+            return true;
+        }
+        std::map<std::string, std::string>::const_iterator it = hashes.find(ToLowerAscii(assetName));
+        if (it == hashes.end()) {
+            err = "Asset '" + assetName + "' missing from SHA256SUMS.txt";
+            return false;
+        }
+        if (it->second != actualHex) {
+            err = "SHA-256 mismatch for '" + assetName + "'";
+            return false;
+        }
+        return true;
     }
 
     static std::vector<const ReleaseAsset *> CollectResourceAssets(const ReleaseInfo &rel)
@@ -1367,15 +1536,29 @@ namespace
         EnsureDirExists(kOfflineDir);
 
         int okCount = 0;
+        std::map<std::string, std::string> releaseHashes;
+        bool manifestFound = false;
+        std::string sumErr;
+        if (!FetchReleaseChecksums(rel, releaseHashes, manifestFound, sumErr)) {
+            MessageBox("Verification Failed", sumErr, DialogType::DialogOk)();
+            return false;
+        }
+
         for (size_t k = 0; k < toDownload.size(); ++k) {
             const ReleaseAsset *a = resources[toDownload[k]];
             std::string destPath = std::string(kOfflineDir) + "/" + a->name;
             std::string tmpPath  = destPath + ".tmp";
             std::string dlErr;
-            if (!HttpsDownloadToFile(a->downloadUrl, tmpPath, a->size, a->name, dlErr)) {
+            std::string actualHex;
+            if (!HttpsDownloadToFile(a->downloadUrl, tmpPath, a->size, a->name, actualHex, dlErr)) {
                 MessageBox("Resource Download Failed",
                            "Failed to download " + a->name + ":\n" + dlErr,
                            DialogType::DialogOk)();
+                break;
+            }
+            if (!VerifyAssetChecksum(a->name, actualHex, releaseHashes, manifestFound, dlErr)) {
+                std::remove(tmpPath.c_str());
+                MessageBox("Verification Failed", dlErr, DialogType::DialogOk)();
                 break;
             }
             if (!AtomicReplaceFile(tmpPath.c_str(), destPath.c_str(), dlErr)) {
@@ -1423,14 +1606,10 @@ namespace
 
         std::vector<ReleaseInfo> releases = ParseReleasesJson(relJson);
         if (releases.empty()) {
-            ReleaseInfo mainRel;
-            if (!FetchMainFallbackRelease(cfg, mainRel, err)) {
-                MessageBox("Update Check Failed",
-                           "No GitHub Releases found and failed to query main branch:\n" + err,
-                           DialogType::DialogOk)();
-                return;
-            }
-            releases.push_back(mainRel);
+            MessageBox("Update Check Failed",
+                       "No published GitHub Releases were found for " + std::string(kGitHubOwnerRepo) + ".",
+                       DialogType::DialogOk)();
+            return;
         }
 
         std::map<std::string, std::string> state = LoadUpdateState();
@@ -1503,12 +1682,26 @@ namespace
                 EnsureDirExists(destPath.substr(0, lastSlash).c_str());
             }
 
+            std::map<std::string, std::string> releaseHashes;
+            bool manifestFound = false;
             std::string dlErr;
+            if (!FetchReleaseChecksums(chosen, releaseHashes, manifestFound, dlErr)) {
+                MessageBox("Verification Failed", dlErr, DialogType::DialogOk)();
+                return;
+            }
+
+            std::string actualHex;
             if (!HttpsDownloadToFile(pluginAsset->downloadUrl, tmpPath, pluginAsset->size,
-                                     pluginAsset->name, dlErr)) {
+                                     pluginAsset->name, actualHex, dlErr)) {
                 MessageBox("Download Failed",
                            "Failed to download plugin:\n" + dlErr,
                            DialogType::DialogOk)();
+                return;
+            }
+
+            if (!VerifyAssetChecksum(pluginAsset->name, actualHex, releaseHashes, manifestFound, dlErr)) {
+                std::remove(tmpPath.c_str());
+                MessageBox("Verification Failed", dlErr, DialogType::DialogOk)();
                 return;
             }
 

@@ -57,7 +57,8 @@ bool FontPack::Open(const char *fontPackPath, std::string &err) {
     }
     uint32_t ver = RdU32(hdr + 8);
     count_ = RdU32(hdr + 12);
-    if (ver != 1 || count_ == 0) {
+    if (ver != 1 || count_ == 0 || count_ > 200000 ||
+        16ULL + (uint64_t)count_ * 14ULL > file_.GetSize()) {
         file_.Close();
         err = "Unsupported font_pack version";
         return false;
@@ -65,7 +66,7 @@ bool FontPack::Open(const char *fontPackPath, std::string &err) {
 
     // Build sparse index (every 64th record) in RAM (~5 KB) via sequential 14B*64*16 chunks
     sparseKeys_.clear();
-    const uint32_t numSparse = (count_ + 63) / 64;
+    const uint32_t numSparse = (uint32_t)(((uint64_t)count_ + 63ULL) / 64ULL);
     sparseKeys_.reserve(numSparse);
     const size_t chunkRecs = 1024;
     std::vector<uint8_t> buf(chunkRecs * 14);
@@ -131,6 +132,8 @@ bool FontPack::FindGlyph(uint64_t key, GlyphData &out) {
             out.offsetX = (int8_t)blob[2];
             out.offsetY = (int8_t)blob[3];
             out.advanceX = blob[4];
+            uint64_t needPacked = ((uint64_t)out.width * (uint64_t)out.height + 1ULL) / 2ULL;
+            if ((uint64_t)(blob.size() - 5) < needPacked) return false;
             out.packed.assign(blob.begin() + 5, blob.end());
             if (cache_.size() < 1024) {
                 cache_.emplace(key, out);

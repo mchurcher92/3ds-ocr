@@ -347,6 +347,8 @@ class JapaneseWordMetaAnalyzer:
         """
         if not headword or not reading:
             return ""
+        if len(headword) > 16 or len(reading) > 48:
+            return ""
         if not any(_is_kanji(ch) for ch in headword):
             return ""
 
@@ -362,7 +364,8 @@ class JapaneseWordMetaAnalyzer:
         n_hw = len(headword)
         n_rd = len(rd_hira)
 
-        memo: Dict[Tuple[int, int, Optional[str]], List[Tuple[Tuple[str, ...], int]]] = {}
+        # State summary: (has_on, has_kun, first_three_types) -> constant O(1) states
+        memo: Dict[Tuple[int, int, Optional[str]], List[Tuple[Tuple[bool, bool, Tuple[str, ...]], int]]] = {}
 
         def _match_kanji(
             ch: str,
@@ -438,48 +441,55 @@ class JapaneseWordMetaAnalyzer:
 
             return candidates
 
-        def _dp(hw_idx: int, rd_idx: int, prev_kanji: Optional[str]) -> List[Tuple[Tuple[str, ...], int]]:
+        def _dp(
+            hw_idx: int, rd_idx: int, prev_kanji: Optional[str]
+        ) -> List[Tuple[Tuple[bool, bool, Tuple[str, ...]], int]]:
             key = (hw_idx, rd_idx, prev_kanji)
             if key in memo:
                 return memo[key]
 
             if hw_idx == n_hw:
-                res = [((), 0)] if rd_idx == n_rd else []
+                res = [((False, False, ()), 0)] if rd_idx == n_rd else []
                 memo[key] = res
                 return res
 
             ch = headword[hw_idx]
-            out: List[Tuple[Tuple[str, ...], int]] = []
+            out: List[Tuple[Tuple[bool, bool, Tuple[str, ...]], int]] = []
 
             if _is_kanji(ch) or (ch == "々" and prev_kanji is not None):
                 next_prev = prev_kanji if ch == "々" else ch
                 for next_rd, rtype, s_delta in _match_kanji(ch, hw_idx, rd_idx, prev_kanji):
-                    for tail_types, tail_score in _dp(hw_idx + 1, next_rd, next_prev):
-                        out.append(((rtype,) + tail_types, s_delta + tail_score))
+                    for (has_on, has_kun, tail_first), tail_score in _dp(hw_idx + 1, next_rd, next_prev):
+                        new_state = (
+                            has_on or (rtype == "on"),
+                            has_kun or (rtype == "kun"),
+                            ((rtype,) + tail_first)[:3],
+                        )
+                        out.append((new_state, s_delta + tail_score))
             elif ch in ("ヶ", "ヵ"):
                 for k_lit in ("か", "が", "け"):
                     if rd_hira.startswith(k_lit, rd_idx):
-                        for tail_types, tail_score in _dp(hw_idx + 1, rd_idx + 1, prev_kanji):
-                            out.append((tail_types, tail_score))
+                        for state, tail_score in _dp(hw_idx + 1, rd_idx + 1, prev_kanji):
+                            out.append((state, tail_score))
             elif _is_hiragana(ch) or _is_katakana(ch):
                 ch_hira = _to_hiragana(ch)
                 if rd_hira.startswith(ch_hira, rd_idx):
-                    for tail_types, tail_score in _dp(hw_idx + 1, rd_idx + 1, prev_kanji):
-                        out.append((tail_types, tail_score))
+                    for state, tail_score in _dp(hw_idx + 1, rd_idx + 1, prev_kanji):
+                        out.append((state, tail_score))
             elif ch == "ー":
                 if rd_idx < n_rd and rd_hira[rd_idx] in ("あ", "い", "う", "え", "お", "ー"):
-                    for tail_types, tail_score in _dp(hw_idx + 1, rd_idx + 1, prev_kanji):
-                        out.append((tail_types, tail_score))
+                    for state, tail_score in _dp(hw_idx + 1, rd_idx + 1, prev_kanji):
+                        out.append((state, tail_score))
             else:
                 # Unexpected symbol in headword: cannot reliably align
                 out = []
 
-            # Keep only top distinct type tuples to bound combinatorics
-            best_by_types: Dict[Tuple[str, ...], int] = {}
-            for t_tuple, sc in out:
-                if t_tuple not in best_by_types or sc > best_by_types[t_tuple]:
-                    best_by_types[t_tuple] = sc
-            pruned = list(best_by_types.items())
+            # Keep only top score per constant-size summary state
+            best_by_state: Dict[Tuple[bool, bool, Tuple[str, ...]], int] = {}
+            for st, sc in out:
+                if st not in best_by_state or sc > best_by_state[st]:
+                    best_by_state[st] = sc
+            pruned = list(best_by_state.items())
             memo[key] = pruned
             return pruned
 
@@ -488,24 +498,23 @@ class JapaneseWordMetaAnalyzer:
             return ""
 
         # Score alignments: prefer okurigana-confirmed kun and uniform (all-on or all-kun) parses
-        def _final_score(item: Tuple[Tuple[str, ...], int]) -> Tuple[int, int]:
-            types, raw_score = item
-            is_uniform = 1 if len(set(types)) == 1 else 0
+        def _final_score(item: Tuple[Tuple[bool, bool, Tuple[str, ...]], int]) -> Tuple[int, int]:
+            (has_on, has_kun, _), raw_score = item
+            is_uniform = 1 if (has_on != has_kun) else 0
             return (raw_score + (3 if is_uniform else 0), is_uniform)
 
-        best_types, _ = max(alignments, key=_final_score)
-        if not best_types:
+        (has_on, has_kun, first_types), _ = max(alignments, key=_final_score)
+        if not has_on and not has_kun:
             return ""
 
-        unique_types = set(best_types)
-        if unique_types == {"on"}:
+        if has_on and not has_kun:
             return "音読み"
-        if unique_types == {"kun"}:
+        if has_kun and not has_on:
             return "訓読み"
-        if len(best_types) == 2:
-            if best_types == ("on", "kun"):
+        if len(first_types) == 2:
+            if first_types == ("on", "kun"):
                 return "重箱読み"
-            if best_types == ("kun", "on"):
+            if first_types == ("kun", "on"):
                 return "湯桶読み"
         return "音訓混用"
 

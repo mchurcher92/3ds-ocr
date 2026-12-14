@@ -26,8 +26,10 @@ import io
 import json
 import lzma
 import os
+import re
 import sys
 import tarfile
+import tempfile
 import threading
 import time
 import unicodedata
@@ -207,12 +209,20 @@ def save_manifest(app_dir: str, data: Dict[str, Any]) -> None:
     dict_dir = get_dictionaries_dir(app_dir)
     os.makedirs(dict_dir, exist_ok=True)
     path = _get_manifest_path(app_dir)
-    tmp_path = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-        f.flush()
-        os.fsync(f.fileno())
-    _atomic_replace(tmp_path, path)
+    tmp_fd, tmp_path = tempfile.mkstemp(prefix=".manifest.", suffix=".tmp", dir=dict_dir)
+    try:
+        with os.fdopen(tmp_fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        _atomic_replace(tmp_path, path)
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
 
 
 def _atomic_replace(src_tmp: str, dst: str) -> None:
@@ -303,12 +313,17 @@ class _HTTPSOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
 _HTTPS_OPENER = urllib.request.build_opener(_HTTPSOnlyRedirectHandler)
 
 
-def _http_get_bytes(url: str, timeout: float = DOWNLOAD_TIMEOUT_SEC) -> bytes:
+def _http_get_bytes(
+    url: str, timeout: float = DOWNLOAD_TIMEOUT_SEC, max_bytes: int = 5 * 1024 * 1024
+) -> bytes:
     _require_https(url)
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     with _HTTPS_OPENER.open(req, timeout=timeout) as resp:
         _require_https(resp.geturl())
-        return resp.read()
+        data = resp.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            raise RuntimeError(f"HTTP response exceeded maximum allowed size ({max_bytes} bytes).")
+        return data
 
 
 def _download_to_file(
@@ -318,6 +333,7 @@ def _download_to_file(
     cancel_event: Optional[threading.Event] = None,
     label: str = "Downloading...",
     expected_sha256: Optional[str] = None,
+    max_bytes: int = 250 * 1024 * 1024,
 ) -> None:
     _require_https(url)
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
@@ -328,6 +344,8 @@ def _download_to_file(
         _require_https(resp.geturl())
         total_hdr = resp.headers.get("Content-Length")
         total = int(total_hdr) if (total_hdr and total_hdr.isdigit()) else 0
+        if total > max_bytes:
+            raise RuntimeError(f"Remote file size ({total} bytes) exceeds maximum allowed ({max_bytes} bytes).")
         with open(dest_path, "wb") as out:
             while True:
                 if cancel_event is not None and cancel_event.is_set():
@@ -335,10 +353,12 @@ def _download_to_file(
                 chunk = resp.read(CHUNK_SIZE)
                 if not chunk:
                     break
+                downloaded += len(chunk)
+                if downloaded > max_bytes:
+                    raise RuntimeError(f"Downloaded file exceeds maximum allowed size ({max_bytes} bytes).")
                 out.write(chunk)
                 if hasher is not None:
                     hasher.update(chunk)
-                downloaded += len(chunk)
                 if progress_cb is not None:
                     progress_cb(downloaded, total, label)
             out.flush()
@@ -362,7 +382,9 @@ def _extract_single_tar_member(
     max_bytes: int = 512 * 1024 * 1024,
 ) -> None:
     """Safely extract a single matched file from a tar archive without path traversal or unbounded decompression."""
-    tmp_out = f"{dest_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    dest_dir = os.path.dirname(os.path.abspath(dest_path)) or "."
+    tmp_fd, tmp_out = tempfile.mkstemp(prefix=f".{os.path.basename(dest_path)}.", suffix=".tmp", dir=dest_dir)
+    os.close(tmp_fd)
     try:
         with tarfile.open(archive_path, "r:*") as tf:
             target_member = None
@@ -454,12 +476,16 @@ def _update_jamdict(
         raise RuntimeError("Could not find a downloadable jamdict-data tarball on PyPI.")
 
     dl_url = str(chosen["url"])
+    parsed_dl = urllib.parse.urlparse(dl_url)
+    if parsed_dl.scheme != "https" or (parsed_dl.hostname or "").lower() != "files.pythonhosted.org":
+        raise RuntimeError(f"Refusing untrusted jamdict-data download host: {parsed_dl.hostname!r}")
     sha256 = str((chosen.get("digests") or {}).get("sha256", "") or "").strip()
-    if not sha256:
-        raise RuntimeError("PyPI jamdict-data release metadata missing required SHA-256 digest.")
+    if not re.match(r"^[0-9a-fA-F]{64}$", sha256):
+        raise RuntimeError("PyPI jamdict-data release metadata missing valid SHA-256 digest.")
     dict_dir = get_dictionaries_dir(app_dir)
     os.makedirs(dict_dir, exist_ok=True)
-    archive_tmp = os.path.join(dict_dir, f"jamdict_data.{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp_fd, archive_tmp = tempfile.mkstemp(prefix=".jamdict_data.", suffix=".tmp", dir=dict_dir)
+    os.close(tmp_fd)
     dest_db = os.path.join(dict_dir, "jamdict.db")
 
     try:
@@ -501,7 +527,8 @@ def _update_kanji_stroke_font(
 
     dict_dir = get_dictionaries_dir(app_dir)
     os.makedirs(dict_dir, exist_ok=True)
-    archive_tmp = os.path.join(dict_dir, f"kso_font.{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp_fd, archive_tmp = tempfile.mkstemp(prefix=".kso_font.", suffix=".tmp", dir=dict_dir)
+    os.close(tmp_fd)
     dest_ttf = os.path.join(dict_dir, "KanjiStrokeOrders.ttf")
 
     try:
@@ -592,13 +619,21 @@ def _update_kangxi_radicals(
     dict_dir = get_dictionaries_dir(app_dir)
     os.makedirs(dict_dir, exist_ok=True)
     dest_json = os.path.join(dict_dir, "kangxi_radicals.json")
-    tmp_path = f"{dest_json}.{os.getpid()}.{threading.get_ident()}.tmp"
+    tmp_fd, tmp_path = tempfile.mkstemp(prefix=".kangxi_radicals.", suffix=".tmp", dir=dict_dir)
     ordered = {str(k): radicals[str(k)] for k in sorted((int(x) for x in radicals.keys()))}
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(ordered, f, ensure_ascii=False, indent=2)
-        f.flush()
-        os.fsync(f.fileno())
-    _atomic_replace(tmp_path, dest_json)
+    try:
+        with os.fdopen(tmp_fd, "w", encoding="utf-8") as f:
+            json.dump(ordered, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        _atomic_replace(tmp_path, dest_json)
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
     if progress_cb:
         progress_cb(1, 1, f"Saved {len(ordered)} Kangxi radicals.")
     return f"{len(ordered)} radicals"
@@ -615,7 +650,8 @@ def _update_pinned_ocr_model(
     target_dir = os.path.join(app_dir, spec.target_subdir)
     os.makedirs(target_dir, exist_ok=True)
     dest_path = os.path.join(target_dir, spec.filename)
-    tmp_path = f"{dest_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    tmp_fd, tmp_path = tempfile.mkstemp(prefix=f".{spec.filename}.", suffix=".tmp", dir=target_dir)
+    os.close(tmp_fd)
 
     try:
         _download_to_file(

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -73,6 +74,7 @@ class GitUpdateStatus:
     upstream: str = ""
     local_commit: str = ""
     remote_commit: str = ""
+    remote_full_commit: str = ""
     behind_count: int = 0
     dirty_tracked: bool = False
     commits: List[str] = field(default_factory=list)
@@ -189,6 +191,26 @@ def get_local_git_info(repo_dir: str) -> Tuple[bool, str, str]:
     return True, (branch if rc_b == 0 else ""), (commit if rc_c == 0 else "")
 
 
+def _is_safe_ref_name(ref: str) -> bool:
+    if not ref or ref.startswith("-"):
+        return False
+    return not any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in ref)
+
+
+def _validate_remote_url(repo_dir: str, upstream: str) -> Optional[str]:
+    """Return an error string if the git remote URL uses an insecure network protocol."""
+    remote_name = upstream.split("/", 1)[0] if "/" in upstream else "origin"
+    if not _is_safe_ref_name(remote_name):
+        return f"Invalid git remote name: {remote_name!r}"
+    rc, url, err = _run_git(repo_dir, ["remote", "get-url", remote_name], timeout=5)
+    if rc != 0 or not url:
+        return err or f"Could not inspect URL for remote '{remote_name}'."
+    low = url.strip().lower()
+    if low.startswith(("http://", "git://", "ftp://", "ftps://")):
+        return f"Refusing insecure git remote URL protocol: {url}"
+    return None
+
+
 def check_for_updates(
     repo_dir: str, fetch: bool = True, timeout: int = 15
 ) -> GitUpdateStatus:
@@ -210,6 +232,23 @@ def check_for_updates(
     if rc_u != 0 or not upstream:
         upstream = f"origin/{branch}"
 
+    if not _is_safe_ref_name(upstream):
+        return GitUpdateStatus(
+            ok=False,
+            error=f"Unsafe upstream ref name: {upstream!r}",
+            branch=branch,
+            upstream=upstream,
+        )
+
+    url_err = _validate_remote_url(repo_dir, upstream)
+    if url_err:
+        return GitUpdateStatus(
+            ok=False,
+            error=url_err,
+            branch=branch,
+            upstream=upstream,
+        )
+
     if fetch:
         rc_f, _, err_f = _run_git(repo_dir, ["fetch", "--quiet"], timeout=timeout)
         if rc_f != 0:
@@ -221,20 +260,23 @@ def check_for_updates(
             )
 
     rc_l, local_sha, _ = _run_git(repo_dir, ["rev-parse", "--short", "HEAD"], timeout=5)
-    rc_r, remote_sha, err_r = _run_git(
-        repo_dir, ["rev-parse", "--short", upstream], timeout=5
+    rc_rf, remote_full_sha, err_rf = _run_git(
+        repo_dir, ["rev-parse", "--verify", "--end-of-options", upstream], timeout=5
     )
-    if rc_r != 0:
+    rc_r, remote_sha, err_r = _run_git(
+        repo_dir, ["rev-parse", "--short", "--verify", "--end-of-options", upstream], timeout=5
+    )
+    if rc_r != 0 or rc_rf != 0:
         return GitUpdateStatus(
             ok=False,
-            error=err_r or f"Remote tracking branch '{upstream}' not found.",
+            error=err_r or err_rf or f"Remote tracking branch '{upstream}' not found.",
             branch=branch,
             upstream=upstream,
             local_commit=local_sha if rc_l == 0 else "",
         )
 
     rc_cnt, cnt_str, err_cnt = _run_git(
-        repo_dir, ["rev-list", "--count", f"HEAD..{upstream}"], timeout=5
+        repo_dir, ["rev-list", "--count", f"HEAD..{remote_full_sha}"], timeout=5
     )
     if rc_cnt != 0:
         return GitUpdateStatus(
@@ -244,6 +286,7 @@ def check_for_updates(
             upstream=upstream,
             local_commit=local_sha,
             remote_commit=remote_sha,
+            remote_full_commit=remote_full_sha,
         )
     try:
         behind_count = int(cnt_str or "0")
@@ -263,13 +306,13 @@ def check_for_updates(
 
     if behind_count > 0:
         rc_log, log_out, _ = _run_git(
-            repo_dir, ["log", "--oneline", f"HEAD..{upstream}"], timeout=10
+            repo_dir, ["log", "--oneline", f"HEAD..{remote_full_sha}"], timeout=10
         )
         if rc_log == 0 and log_out:
             commits = [ln.strip() for ln in log_out.splitlines() if ln.strip()]
 
         rc_diff, diff_out, _ = _run_git(
-            repo_dir, ["diff", "--name-only", f"HEAD..{upstream}"], timeout=10
+            repo_dir, ["diff", "--name-only", f"HEAD..{remote_full_sha}"], timeout=10
         )
         if rc_diff == 0 and diff_out:
             changed_files = [ln.strip() for ln in diff_out.splitlines() if ln.strip()]
@@ -282,6 +325,7 @@ def check_for_updates(
         upstream=upstream,
         local_commit=local_sha,
         remote_commit=remote_sha,
+        remote_full_commit=remote_full_sha,
         behind_count=behind_count,
         dirty_tracked=dirty_tracked,
         commits=commits,
@@ -322,11 +366,25 @@ def apply_updates(
             ),
         )
 
-    rc_p, _, err_p = _run_git(repo_dir, ["pull", "--ff-only"], timeout=timeout)
+    target_sha = (status.remote_full_commit or "").strip()
+    if not target_sha and status.upstream:
+        if not _is_safe_ref_name(status.upstream):
+            return GitApplyResult(ok=False, error=f"Unsafe upstream ref name: {status.upstream!r}")
+        rc_rf, resolved, _ = _run_git(
+            repo_dir, ["rev-parse", "--verify", "--end-of-options", status.upstream], timeout=5
+        )
+        if rc_rf == 0:
+            target_sha = resolved.strip()
+
+    if not re.match(r"^[0-9a-fA-F]{40}$", target_sha):
+        return GitApplyResult(ok=False, error="Missing or invalid reviewed target commit SHA.")
+
+    # Merge the exact commit SHA that check_for_updates() reviewed (no second fetch / TOCTOU).
+    rc_p, _, err_p = _run_git(repo_dir, ["merge", "--ff-only", "--", target_sha], timeout=timeout)
     if rc_p != 0:
         return GitApplyResult(
             ok=False,
-            error=err_p or "git pull --ff-only failed.",
+            error=err_p or "git merge --ff-only failed.",
         )
 
     rc_c, new_sha, _ = _run_git(repo_dir, ["rev-parse", "--short", "HEAD"], timeout=5)

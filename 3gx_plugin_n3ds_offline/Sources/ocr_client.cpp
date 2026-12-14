@@ -1701,7 +1701,7 @@ namespace CTRPluginFramework
         uint8_t recv_mac[STREAM_MAC_SIZE];
         uint8_t calc_mac[32];
         uint8_t aad[9];
-        uint8_t drainBuf[4096];
+        uint8_t drainBuf[1024];
         hmac_sha256_ctx_t hctx;
 
         aad[0] = rx->dir;
@@ -1755,12 +1755,10 @@ namespace CTRPluginFramework
             static bool s_warnedWeakRng = false;
             if (!s_warnedWeakRng) {
                 s_warnedWeakRng = true;
-                OSD::Notify("Warning: 3DS HW RNG unavailable (weak PFS)", Color::Orange);
+                OSD::Notify("Security: 3DS HW RNG unavailable; aborting connect", Color::Red);
             }
-            // Software entropy fallback when both ps:ps and ssl:C are restricted
-            for (size_t i = 0; i < sizeof(entropy.hw_rng); ++i) {
-                entropy.hw_rng[i] = (uint8_t)(svcGetSystemTick() ^ (rand() & 0xFF));
-            }
+            crypto_wipe(&entropy, sizeof(entropy));
+            return false;
         }
 
         entropy.sys_tick = svcGetSystemTick();
@@ -2794,6 +2792,7 @@ namespace CTRPluginFramework
         }
         e.found = (fFlag != 0);
         e.ocrDisagreement = (dFlag != 0);
+        if (numLines > 2048 || (size_t)numLines * 2 > len - off) return false;
         e.wrappedLines.reserve(numLines);
         for (uint16_t li = 0; li < numLines; ++li) {
             std::string ln;
@@ -2830,6 +2829,7 @@ namespace CTRPluginFramework
                 !ReadU16(buf, len, off, numEntries)) {
                 return false;
             }
+            if (numEntries > 2048 || (size_t)numEntries * 10 > len - off) return false;
             v.entries.reserve(numEntries);
             for (uint16_t ei = 0; ei < numEntries; ++ei) {
                 PopupEntry e;
@@ -2891,6 +2891,7 @@ namespace CTRPluginFramework
 
         uint16_t numCtx = 0;
         if (!ReadU16(raw, rLen, pOff, numCtx)) return false;
+        if (numCtx > 2048 || (size_t)numCtx * 2 > rLen - pOff) return false;
         b.contexts.resize(numCtx);
         for (uint16_t i = 0; i < numCtx; ++i) {
             if (!ReadStrU16(raw, rLen, pOff, b.contexts[i])) return false;
@@ -2909,6 +2910,7 @@ namespace CTRPluginFramework
 
         uint16_t numSpots = 0;
         if (!ReadU16(raw, rLen, pOff, numSpots)) return false;
+        if (numSpots > 2048 || (size_t)numSpots * 9 > rLen - pOff) return false;
         b.spots.resize(numSpots);
         for (uint16_t i = 0; i < numSpots; ++i) {
             ScreenSpot &sp = b.spots[i];
@@ -2927,6 +2929,7 @@ namespace CTRPluginFramework
                     !ReadU16(raw, rLen, pOff, nE)) {
                     return false;
                 }
+                if (nE > 2048 || (size_t)nE * 2 > rLen - pOff) return false;
                 sv.entryIndices.reserve(nE);
                 for (uint16_t k = 0; k < nE; ++k) {
                     uint16_t eIdx = 0;
@@ -2939,6 +2942,7 @@ namespace CTRPluginFramework
 
         uint16_t numParas = 0;
         if (!ReadU16(raw, rLen, pOff, numParas)) return false;
+        if (numParas > 2048 || (size_t)numParas * 12 > rLen - pOff) return false;
         b.paragraphs.reserve(numParas);
         for (uint16_t i = 0; i < numParas; ++i) {
             ScreenParagraph sp;
@@ -3977,6 +3981,8 @@ namespace CTRPluginFramework
             if (IsValidPsk(psk)) {
                 OCR_SavePskToSd(psk);
             } else {
+                WipeStringBuffer(psk);
+                WipeStringBuffer(payload);
                 OSD::Notify("Security: Scanned PSK invalid, discarded!", Color::Red);
                 return;
             }
@@ -4002,14 +4008,8 @@ namespace CTRPluginFramework
         OCR_SaveConfig(s_serverLanHost + ":" + std::to_string(s_serverLanPort),
                        s_serverWanHost + ":" + std::to_string(s_serverWanPort));
 
-        if (!psk.empty()) {
-            std::fill(psk.begin(), psk.end(), '\0');
-            psk.clear();
-        }
-        if (!payload.empty()) {
-            std::fill(payload.begin(), payload.end(), '\0');
-            payload.clear();
-        }
+        WipeStringBuffer(psk);
+        WipeStringBuffer(payload);
 
         OSD::Notify("QR Code Scanned! Config Saved.", Color::Green);
         OSD::Notify("LAN: " + s_serverLanHost + ":" + std::to_string(s_serverLanPort), Color::Cyan);

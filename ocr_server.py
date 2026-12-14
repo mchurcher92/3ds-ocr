@@ -30,6 +30,7 @@ import socket
 import sqlite3
 import struct
 import sys
+import tempfile
 import textwrap
 import threading
 import time
@@ -148,18 +149,27 @@ def find_jamdict_db_path() -> Optional[str]:
 
 def secure_write_psk(new_psk: str) -> None:
     """Write new PSK to ocr_psk.txt and lock down NTFS / POSIX permissions."""
-    tmp_path = OCR_PSK_PATH + ".tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        f.write(new_psk + "\n")
-
-    psk_store.apply_restricted_permissions(tmp_path)
-
+    parent = os.path.dirname(os.path.abspath(OCR_PSK_PATH)) or APP_DIR
+    os.makedirs(parent, exist_ok=True)
+    tmp_fd, tmp_path = tempfile.mkstemp(prefix=".ocr_psk.", suffix=".tmp", dir=parent)
     try:
+        if os.name != "nt":
+            os.chmod(tmp_path, 0o600)
+        with os.fdopen(tmp_fd, "w", encoding="utf-8") as f:
+            f.write(new_psk + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        psk_store.apply_restricted_permissions(tmp_path)
         os.replace(tmp_path, OCR_PSK_PATH)
     except Exception:
-        with open(OCR_PSK_PATH, "w", encoding="utf-8") as f:
-            f.write(new_psk + "\n")
-    psk_store.apply_restricted_permissions(OCR_PSK_PATH)
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
+    if not psk_store.apply_restricted_permissions(OCR_PSK_PATH):
+        logger.warning("Failed to restrict permissions on %s.", OCR_PSK_PATH)
 
 
 _hardened_dirs_lock = threading.Lock()
@@ -179,8 +189,10 @@ def _ensure_hardened_dir(path: str) -> None:
 
 
 def _harden_sensitive_paths() -> None:
-    """Restrict filesystem permissions on credential files, PSK, and Anki sync directory."""
-    for path in (ANKI_CREDENTIALS_PATH, GEMINI_CREDENTIALS_PATH, OCR_PSK_PATH):
+    """Restrict filesystem permissions on credential files, PSK, logs, dumps, and Anki sync directory."""
+    psk_store_path = psk_store.get_store_path(APP_DIR)
+    log_path = os.path.join(APP_DIR, "ocr_server.log")
+    for path in (ANKI_CREDENTIALS_PATH, GEMINI_CREDENTIALS_PATH, OCR_PSK_PATH, psk_store_path, log_path):
         if os.path.isfile(path):
             psk_store.apply_restricted_permissions(path)
     if os.path.isfile(ANKI_CONFIG_PATH):
@@ -197,6 +209,9 @@ def _harden_sensitive_paths() -> None:
             psk_store.apply_restricted_permissions(ANKI_CONFIG_PATH)
     if os.path.isdir(ANKI_SYNC_DIR):
         _ensure_hardened_dir(ANKI_SYNC_DIR)
+    dumps_dir = os.path.join(APP_DIR, "dumps")
+    if os.path.isdir(dumps_dir):
+        _ensure_hardened_dir(dumps_dir)
 
 
 def load_ocr_psk() -> bytes:
@@ -1315,7 +1330,8 @@ class YomitanDictionaryManager:
     def _open_cached_db(self, db_path: str, terms_path: str, dict_title: str, count: int) -> bool:
         """Open an existing cached SQLite database and load known terms set."""
         try:
-            conn = sqlite3.connect(f"file:{os.path.abspath(db_path)}?mode=ro", uri=True, check_same_thread=False)
+            from pathlib import Path
+            conn = sqlite3.connect(Path(os.path.abspath(db_path)).as_uri() + "?mode=ro", uri=True, check_same_thread=False)
             self._db_conns.append(conn)
             terms_set = None
             if os.path.isfile(terms_path):
@@ -1435,7 +1451,8 @@ class YomitanDictionaryManager:
                 logger.warning("Failed saving terms cache: %s", e)
 
             # Open in read-only mode
-            ro_conn = sqlite3.connect(f"file:{os.path.abspath(db_path)}?mode=ro", uri=True, check_same_thread=False)
+            from pathlib import Path
+            ro_conn = sqlite3.connect(Path(os.path.abspath(db_path)).as_uri() + "?mode=ro", uri=True, check_same_thread=False)
             self._db_conns.append(ro_conn)
             self.known_terms.update(dict_known)
             self.loaded_dicts.append((dict_title, entry_id))
@@ -1453,7 +1470,8 @@ class YomitanDictionaryManager:
         if not (os.path.isfile(db_path) and os.path.getmtime(db_path) >= src_mtime):
             return False
         try:
-            test_conn = sqlite3.connect(f"file:{os.path.abspath(db_path)}?mode=ro", uri=True)
+            from pathlib import Path
+            test_conn = sqlite3.connect(Path(os.path.abspath(db_path)).as_uri() + "?mode=ro", uri=True)
             cur = test_conn.cursor()
             cur.execute("SELECT dict_title, COUNT(*) FROM entries LIMIT 1")
             row = cur.fetchone()
@@ -1485,10 +1503,23 @@ class YomitanDictionaryManager:
                     dict_title = base_name
 
                 def entry_gen():
+                    max_entry_bytes = 64 * 1024 * 1024
+                    max_total_bytes = 256 * 1024 * 1024
+                    total_read = 0
                     term_banks = [n for n in names if n.startswith("term_bank_") and n.endswith(".json")]
                     for tb in term_banks:
                         try:
-                            data = json.loads(z.read(tb).decode("utf-8"))
+                            info = z.getinfo(tb)
+                            if info.file_size > max_entry_bytes:
+                                raise RuntimeError(f"Zip entry {tb} exceeds {max_entry_bytes} bytes")
+                            with z.open(info, "r") as zf:
+                                raw_bytes = zf.read(max_entry_bytes + 1)
+                            if len(raw_bytes) > max_entry_bytes:
+                                raise RuntimeError(f"Zip entry {tb} decompressed past {max_entry_bytes} bytes")
+                            total_read += len(raw_bytes)
+                            if total_read > max_total_bytes:
+                                raise RuntimeError(f"Yomitan zip exceeds total {max_total_bytes} bytes")
+                            data = json.loads(raw_bytes.decode("utf-8"))
                             for item in data:
                                 ent = self._parse_entry(item, dict_title)
                                 if ent:
@@ -1674,7 +1705,8 @@ class WordMetaManager:
     def _init_db(self) -> None:
         if os.path.isfile(self._db_path):
             try:
-                self._conn = sqlite3.connect(f"file:{self._db_path}?mode=ro", uri=True, check_same_thread=False)
+                from pathlib import Path
+                self._conn = sqlite3.connect(Path(os.path.abspath(self._db_path)).as_uri() + "?mode=ro", uri=True, check_same_thread=False)
             except Exception as e:
                 logger.warning("Could not open word_meta.db in read-only mode: %s; trying normal connect", e)
                 try:
@@ -3503,7 +3535,7 @@ class JapaneseOCRDictionaryPipeline:
             try:
                 conn.request("POST", path, body=payload, headers=headers)
                 resp = conn.getresponse()
-                body = resp.read()
+                body = resp.read(8 * 1024 * 1024)
                 if resp.status >= 400:
                     err_txt = body.decode("utf-8", errors="replace")[:200]
                     raise urllib.error.HTTPError(
@@ -3624,7 +3656,7 @@ class JapaneseOCRDictionaryPipeline:
                         op_label,
                         key_idx + 1,
                         model_name,
-                        exc,
+                        _sanitize_log_str(str(exc)),
                         cooldown_sec,
                     )
                     return None, is_timeout, is_503
@@ -6930,7 +6962,7 @@ class JapaneseOCRDictionaryPipeline:
                     headers={"Content-Type": "application/json"},
                 )
                 with urllib.request.urlopen(req, timeout=6.0) as resp:
-                    resp_obj = json.loads(resp.read().decode("utf-8"))
+                    resp_obj = json.loads(resp.read(4 * 1024 * 1024).decode("utf-8"))
                     llm_out = str(resp_obj.get("response", "")).strip()
                     if llm_out:
                         return [l.strip() for l in llm_out.splitlines() if l.strip()], glossary_terms
@@ -6954,7 +6986,7 @@ class JapaneseOCRDictionaryPipeline:
                 )
                 req = urllib.request.Request(url, headers=headers)
                 with urllib.request.urlopen(req, timeout=5.0) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
+                    data = json.loads(resp.read(4 * 1024 * 1024).decode("utf-8"))
                 translated_raw = "".join(part[0] for part in (data[0] or []) if part and part[0])
                 en_lines = [re.sub(r"\s+", " ", l).strip() for l in translated_raw.splitlines() if l.strip()]
 
@@ -6972,7 +7004,7 @@ class JapaneseOCRDictionaryPipeline:
                             )
                             qc_req = urllib.request.Request(qc_url, headers=headers)
                             with urllib.request.urlopen(qc_req, timeout=4.0) as qc_resp:
-                                qc_data = json.loads(qc_resp.read().decode("utf-8"))
+                                qc_data = json.loads(qc_resp.read(4 * 1024 * 1024).decode("utf-8"))
                             qc_tr = "".join(p[0] for p in (qc_data[0] or []) if p and p[0])
                             qc_lines = [re.sub(r"\s+", " ", l).strip() for l in qc_tr.splitlines() if l.strip()]
                             if qc_lines:
@@ -8689,10 +8721,16 @@ def validate_ankiconnect_url(url: str) -> Tuple[bool, str]:
         parsed = urllib.parse.urlparse(url.strip())
         if parsed.scheme not in ("http", "https"):
             return False, "Invalid URL scheme: Must be http:// or https://"
-        if not parsed.netloc:
+        if parsed.username or parsed.password:
+            return False, "Invalid URL: Embedded credentials are not allowed"
+        if not parsed.netloc or not parsed.hostname:
             return False, "Invalid URL: Missing host"
-        if not re.match(r"^[a-zA-Z0-9.\-_:]+$", parsed.netloc):
+        if not re.match(r"^[a-zA-Z0-9.\-_:\[\]]+$", parsed.netloc):
             return False, "Invalid characters in URL host"
+        host = parsed.hostname.lower()
+        is_loopback = host in ("127.0.0.1", "localhost", "::1")
+        if parsed.scheme == "http" and not is_loopback:
+            return False, "Plaintext http:// is only allowed for loopback hosts (use https:// for remote hosts)"
         return True, ""
     except Exception as exc:
         return False, f"Malformed URL: {exc}"
@@ -8759,17 +8797,32 @@ def resolve_3ds_game_name(title_id: Union[int, str]) -> str:
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "3DS-OCR-Server/1.0"})
             with urllib.request.urlopen(req, timeout=3.5) as resp:
-                items = json.loads(resp.read().decode("utf-8", errors="replace"))
+                items = json.loads(resp.read(16 * 1024 * 1024).decode("utf-8", errors="replace"))
                 if isinstance(items, list):
                     for item in items:
                         if str(item.get("TitleID", "")).upper() == tid_hex:
-                            name = str(item.get("Name", "")).strip()
+                            raw_name = str(item.get("Name", "")).strip()
+                            name = "".join(ch for ch in raw_name if ch.isprintable())[:120].strip()
                             if name:
                                 with _title_cache_lock:
                                     _title_cache_mem[tid_hex] = name
                                     _ensure_hardened_dir(ANKI_SYNC_DIR)
-                                    with open(TITLE_CACHE_PATH, "w", encoding="utf-8") as f:
-                                        json.dump(_title_cache_mem, f, ensure_ascii=False, indent=2)
+                                    tmp_fd, tmp_cache = tempfile.mkstemp(
+                                        prefix=".title_cache.", suffix=".tmp", dir=ANKI_SYNC_DIR
+                                    )
+                                    try:
+                                        with os.fdopen(tmp_fd, "w", encoding="utf-8") as f:
+                                            json.dump(_title_cache_mem, f, ensure_ascii=False, indent=2)
+                                            f.flush()
+                                            os.fsync(f.fileno())
+                                        os.replace(tmp_cache, TITLE_CACHE_PATH)
+                                    except Exception:
+                                        try:
+                                            if os.path.exists(tmp_cache):
+                                                os.remove(tmp_cache)
+                                        except OSError:
+                                            pass
+                                        raise
                                 return name
         except Exception:
             continue
@@ -8817,6 +8870,9 @@ class AnkiExporter:
     ANKICONNECT_RETRY_BUDGET_SEC = 15.0
     ANKICONNECT_RETRY_DELAYS = (0.35, 0.5, 0.75, 1.0, 1.25, 1.5, 1.5, 2.0, 2.0)
 
+    MAX_QUEUE_SIZE = 64
+    MAX_CACHED_AUTHS = 16
+
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._cached_auths: Dict[Tuple[str, str], Any] = {}
@@ -8826,6 +8882,12 @@ class AnkiExporter:
         self._active_item: Optional[_AnkiQueueItem] = None
         self._worker_thread: Optional[threading.Thread] = None
         self._pending_syncs: Dict[str, Tuple[str, Tuple[Any, ...]]] = {}
+
+    def _cache_auth(self, auth_key: Tuple[str, str], auth: Any) -> None:
+        if auth_key not in self._cached_auths and len(self._cached_auths) >= self.MAX_CACHED_AUTHS:
+            oldest = next(iter(self._cached_auths))
+            self._cached_auths.pop(oldest, None)
+        self._cached_auths[auth_key] = auth
 
     @staticmethod
     def _account_key_for_creds(anki_creds: Optional[Tuple[str, str]]) -> str:
@@ -8942,16 +9004,25 @@ class AnkiExporter:
             )
         return False
 
-    @staticmethod
-    def _ankiconnect_invoke(url: str, action: str, timeout: float = 5.0, **params: object) -> object:
+    class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            raise urllib.error.HTTPError(req.full_url, code, "Redirects are disabled for AnkiConnect", headers, fp)
+
+    _ANKICONNECT_OPENER = urllib.request.build_opener(_NoRedirectHandler)
+
+    @classmethod
+    def _ankiconnect_invoke(cls, url: str, action: str, timeout: float = 5.0, **params: object) -> object:
+        valid, err_msg = validate_ankiconnect_url(url)
+        if not valid:
+            raise RuntimeError(err_msg)
         payload = json.dumps({"action": action, "version": 6, "params": params}).encode("utf-8")
         req = urllib.request.Request(
             url,
             data=payload,
             headers={"Content-Type": "application/json", "Connection": "close"},
         )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            body = json.loads(resp.read().decode("utf-8"))
+        with cls._ANKICONNECT_OPENER.open(req, timeout=timeout) as resp:
+            body = json.loads(resp.read(4 * 1024 * 1024).decode("utf-8"))
             if body.get("error"):
                 raise RuntimeError(str(body["error"]))
             return body.get("result")
@@ -9284,20 +9355,20 @@ class AnkiExporter:
                     auth = self._cached_auths.get(auth_key)
                     if auth is None:
                         auth = col.sync_login(username, password, None)
-                        self._cached_auths[auth_key] = auth
+                        self._cache_auth(auth_key, auth)
                     if is_fresh_mirror or col.note_count() == 0:
                         try:
                             sync_out = col.sync_collection(auth, sync_media=False)
                         except Exception as first_sync_exc:
                             if "sync again" in str(first_sync_exc).lower():
                                 auth = col.sync_login(username, password, None)
-                                self._cached_auths[auth_key] = auth
+                                self._cache_auth(auth_key, auth)
                                 sync_out = col.sync_collection(auth, sync_media=False)
                             else:
                                 raise
                         if sync_out.new_endpoint:
                             auth = SyncAuth(hkey=auth.hkey, endpoint=sync_out.new_endpoint)
-                            self._cached_auths[auth_key] = auth
+                            self._cache_auth(auth_key, auth)
                         if sync_out.required in (SyncOutput.FULL_DOWNLOAD, SyncOutput.FULL_SYNC):
                             col.full_upload_or_download(
                                 auth=auth, server_usn=sync_out.server_media_usn, upload=False
@@ -9386,6 +9457,9 @@ class AnkiExporter:
                     existing.done_events.append(done_event)
                 target_item = existing
             else:
+                if len(self._queue) >= self.MAX_QUEUE_SIZE:
+                    logger.warning("Anki queue full (%d items); dropping '%s'.", len(self._queue), result.headword)
+                    return len(self._queue), "Anki queue full; please wait", None
                 target_item = _AnkiQueueItem(
                     result=result,
                     title_id=title_id,
@@ -9476,20 +9550,20 @@ class AnkiExporter:
                 auth = self._cached_auths.get(auth_key)
                 if auth is None:
                     auth = col.sync_login(username, password, None)
-                    self._cached_auths[auth_key] = auth
+                    self._cache_auth(auth_key, auth)
 
                 try:
                     sync_out = col.sync_collection(auth, sync_media=False)
                 except Exception as first_sync_exc:
                     if "sync again" in str(first_sync_exc).lower():
                         auth = col.sync_login(username, password, None)
-                        self._cached_auths[auth_key] = auth
+                        self._cache_auth(auth_key, auth)
                         sync_out = col.sync_collection(auth, sync_media=False)
                     else:
                         raise
                 if sync_out.new_endpoint:
                     auth = SyncAuth(hkey=auth.hkey, endpoint=sync_out.new_endpoint)
-                    self._cached_auths[auth_key] = auth
+                    self._cache_auth(auth_key, auth)
 
                 if sync_out.required in (SyncOutput.FULL_UPLOAD, SyncOutput.FULL_SYNC):
                     col.full_upload_or_download(
@@ -9555,24 +9629,49 @@ def _zstd_raw_frame(data: bytes) -> bytes:
     return bytes(out)
 
 
-def _read_http_body(handler: http.server.BaseHTTPRequestHandler) -> bytes:
-    """Read an HTTP request body, supporting both chunked transfer encoding and Content-Length."""
+def _read_http_body(handler: http.server.BaseHTTPRequestHandler, max_bytes: int = 32 * 1024 * 1024) -> bytes:
+    """Read an HTTP request body with size bounds, supporting chunked transfer encoding and Content-Length."""
     te = handler.headers.get("Transfer-Encoding", "").lower()
     if "chunked" in te:
         chunks = []
+        total = 0
         while True:
-            line = handler.rfile.readline().strip()
-            if not line:
+            line = handler.rfile.readline(128)
+            if not line.endswith(b"\n"):
+                raise ValueError("Chunked header line too long")
+            stripped = line.strip()
+            if not stripped:
                 break
-            size = int(line.split(b";", 1)[0], 16)
+            size = int(stripped.split(b";", 1)[0], 16)
+            if size < 0 or total + size > max_bytes:
+                raise OverflowError("Request body exceeds limit")
             if size == 0:
-                handler.rfile.readline()
+                handler.rfile.readline(128)
                 break
-            chunks.append(handler.rfile.read(size))
-            handler.rfile.readline()
+            data = handler.rfile.read(size)
+            if len(data) != size:
+                raise ValueError("Truncated chunked body")
+            chunks.append(data)
+            total += size
+            handler.rfile.readline(128)
         return b"".join(chunks)
-    length = int(handler.headers.get("Content-Length", 0))
+    length_raw = handler.headers.get("Content-Length", "0").strip()
+    length = int(length_raw) if length_raw else 0
+    if length < 0:
+        raise ValueError("Negative Content-Length")
+    if length > max_bytes:
+        raise OverflowError("Request body exceeds limit")
     return handler.rfile.read(length) if length > 0 else b""
+
+
+def _validate_media_proxy_upstream(upstream_endpoint: str) -> str:
+    parsed = urllib.parse.urlparse((upstream_endpoint or "").strip())
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme == "https" and host:
+        return upstream_endpoint.rstrip("/")
+    if parsed.scheme == "http" and host in ("127.0.0.1", "localhost", "::1"):
+        return upstream_endpoint.rstrip("/")
+    raise ValueError(f"Refusing untrusted media proxy upstream endpoint: {upstream_endpoint!r}")
 
 
 @contextmanager
@@ -9584,7 +9683,7 @@ def _upload_only_media_proxy(upstream_endpoint: str):
     """
     import requests
 
-    upstream = upstream_endpoint.rstrip("/")
+    upstream = _validate_media_proxy_upstream(upstream_endpoint)
     sess = requests.Session()
     token = secrets.token_urlsafe(24)
     token_prefix = f"/{token}"
@@ -9592,10 +9691,17 @@ def _upload_only_media_proxy(upstream_endpoint: str):
     class ProxyHandler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
+        def setup(self) -> None:
+            super().setup()
+            try:
+                self.connection.settimeout(30.0)
+            except OSError:
+                pass
+
         def handle(self) -> None:
             try:
                 super().handle()
-            except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
+            except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError, socket.timeout):
                 pass
 
         def _send_zstd_json(self, raw_json: bytes) -> None:
@@ -9607,15 +9713,32 @@ def _upload_only_media_proxy(upstream_endpoint: str):
             self.end_headers()
             self.wfile.write(resp_body)
 
+        def _send_reject(self, code: int) -> None:
+            self.close_connection = True
+            self.send_response(code)
+            self.send_header("Connection", "close")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            self.wfile.flush()
+            try:
+                self.connection.settimeout(0.05)
+                self.connection.recv(4096)
+            except OSError:
+                pass
+
         def do_POST(self) -> None:
             raw_path = self.path or ""
             seg = raw_path.lstrip("/").split("/", 1)[0]
-            body = _read_http_body(self)
             if not (raw_path.startswith(token_prefix + "/") and hmac.compare_digest(seg, token)):
-                self.send_response(403)
-                self.send_header("Connection", "close")
-                self.send_header("Content-Length", "0")
-                self.end_headers()
+                self._send_reject(403)
+                return
+            try:
+                body = _read_http_body(self)
+            except OverflowError:
+                self._send_reject(413)
+                return
+            except ValueError:
+                self._send_reject(400)
                 return
             upstream_path = raw_path[len(token_prefix):]
             if upstream_path.endswith("/msync/mediaChanges"):
@@ -9819,7 +9942,9 @@ _auth_lock = threading.Lock()
 _auth_failures: Dict[str, Tuple[List[float], float]] = {}  # ip -> (failure_timestamps, ban_until_epoch)
 _session_semaphore = threading.BoundedSemaphore(MAX_CONCURRENT_CONNECTIONS)
 _active_sessions_lock = threading.Lock()
-_active_session_socks: List[Tuple[socket.socket, str]] = []
+_active_session_socks: List[Tuple[socket.socket, str, str]] = []
+_DUMPS_LOCK = threading.Lock()
+MAX_SESSIONS_PER_DEVICE = 4
 
 _preauth_lock = threading.Lock()
 _preauth_active: List[Tuple[socket.socket, str, float]] = []  # [(conn, ip, start_time), ...]
@@ -9987,26 +10112,24 @@ def authenticate_client(
 
     try:
         conn.sendall(s_pub)
-        client_reply = recv_exact(
-            conn,
-            X25519_KEY_SIZE + SHA256_SIZE,
-            max_total_sec=AUTH_TIMEOUT_SEC,
-        )
+        conn.settimeout(AUTH_TIMEOUT_SEC)
+        expected_len = X25519_KEY_SIZE + SHA256_SIZE
+        first_chunk = conn.recv(expected_len)
     except (socket.timeout, OSError):
         _record_auth_result(ip, False)
         logger.warning("Authentication timed out or failed (>%.1fs) for %s:%d", AUTH_TIMEOUT_SEC, *addr)
         return None
 
-    if client_reply is None:
+    if not first_chunk:
         _record_auth_result(ip, False)
         logger.warning("Authentication failed (incomplete handshake) from %s:%d", *addr)
         return None
 
-    # Immediate port scanner / crawler probe filter
+    # Immediate port scanner / crawler probe filter (works even on short probes < 64 bytes)
     probe_prefixes = (b"GET ", b"POST ", b"HEAD ", b"CONNECT ", b"OPTIONS ", b"\x16\x03", b"SSH-")
-    if client_reply.startswith(probe_prefixes):
+    if first_chunk.startswith(probe_prefixes):
         _instant_ban_scanner(ip)
-        probe_data = client_reply
+        probe_data = first_chunk
         try:
             conn.settimeout(0.05)
             extra = conn.recv(512)
@@ -10020,6 +10143,21 @@ def authenticate_client(
             probe_data[:512],
         )
         return None
+
+    if len(first_chunk) < expected_len:
+        try:
+            rest = recv_exact(conn, expected_len - len(first_chunk), max_total_sec=AUTH_TIMEOUT_SEC)
+        except (socket.timeout, OSError):
+            _record_auth_result(ip, False)
+            logger.warning("Authentication timed out or failed (>%.1fs) for %s:%d", AUTH_TIMEOUT_SEC, *addr)
+            return None
+        if rest is None:
+            _record_auth_result(ip, False)
+            logger.warning("Authentication failed (incomplete handshake) from %s:%d", *addr)
+            return None
+        client_reply = first_chunk + rest
+    else:
+        client_reply = first_chunk
 
     if len(client_reply) != (X25519_KEY_SIZE + SHA256_SIZE):
         _record_auth_result(ip, False)
@@ -10085,66 +10223,76 @@ def export_latest_ocr_state(
     """Export the latest 3DS screen lines, bboxes, and active cursor lookup to dumps/latest_ocr.json."""
     try:
         dumps_dir = dumps_dir or os.path.join(APP_DIR, "dumps")
-        os.makedirs(dumps_dir, exist_ok=True)
+        _ensure_hardened_dir(dumps_dir)
         out_path = os.path.join(dumps_dir, "latest_ocr.json")
-        tmp_path = out_path + ".tmp"
 
-        prev_data: Dict[str, Any] = {}
-        if os.path.isfile(out_path):
+        with _DUMPS_LOCK:
+            prev_data: Dict[str, Any] = {}
+            if os.path.isfile(out_path):
+                try:
+                    with open(out_path, "r", encoding="utf-8") as f:
+                        prev_data = json.load(f)
+                except Exception:
+                    prev_data = {}
+
+            top_data = []
+            if top_lines is not None:
+                for ln in top_lines:
+                    top_data.append({
+                        "bbox": list(ln.bbox),
+                        "text": ln.text,
+                        "engines": ln.engine_texts,
+                        "is_vertical": ln.is_vertical,
+                    })
+            elif "screens" in prev_data and "top" in prev_data["screens"]:
+                top_data = prev_data["screens"]["top"].get("lines", [])
+
+            bot_data = []
+            if bot_lines is not None:
+                for ln in bot_lines:
+                    bot_data.append({
+                        "bbox": list(ln.bbox),
+                        "text": ln.text,
+                        "engines": ln.engine_texts,
+                        "is_vertical": ln.is_vertical,
+                    })
+            elif "screens" in prev_data and "bot" in prev_data["screens"]:
+                bot_data = prev_data["screens"]["bot"].get("lines", [])
+
+            click_data = last_click if last_click is not None else prev_data.get("last_click", None)
+
+            payload = {
+                "timestamp": time.time(),
+                "title_id": f"0x{active_title_id:016X}" if active_title_id is not None else prev_data.get("title_id", ""),
+                "game_name": active_game_name if active_game_name is not None else prev_data.get("game_name", ""),
+                "screens": {
+                    "top": {
+                        "width": 400,
+                        "height": 240,
+                        "lines": top_data,
+                    },
+                    "bot": {
+                        "width": 320,
+                        "height": 240,
+                        "lines": bot_data,
+                    },
+                },
+                "last_click": click_data,
+            }
+
+            tmp_fd, tmp_path = tempfile.mkstemp(prefix=".latest_ocr.", suffix=".tmp", dir=dumps_dir)
             try:
-                with open(out_path, "r", encoding="utf-8") as f:
-                    prev_data = json.load(f)
+                with os.fdopen(tmp_fd, "w", encoding="utf-8") as f:
+                    json.dump(payload, f, ensure_ascii=False, indent=2)
+                    f.flush()
+                os.replace(tmp_path, out_path)
             except Exception:
-                prev_data = {}
-
-        top_data = []
-        if top_lines is not None:
-            for ln in top_lines:
-                top_data.append({
-                    "bbox": list(ln.bbox),
-                    "text": ln.text,
-                    "engines": ln.engine_texts,
-                    "is_vertical": ln.is_vertical,
-                })
-        elif "screens" in prev_data and "top" in prev_data["screens"]:
-            top_data = prev_data["screens"]["top"].get("lines", [])
-
-        bot_data = []
-        if bot_lines is not None:
-            for ln in bot_lines:
-                bot_data.append({
-                    "bbox": list(ln.bbox),
-                    "text": ln.text,
-                    "engines": ln.engine_texts,
-                    "is_vertical": ln.is_vertical,
-                })
-        elif "screens" in prev_data and "bot" in prev_data["screens"]:
-            bot_data = prev_data["screens"]["bot"].get("lines", [])
-
-        click_data = last_click if last_click is not None else prev_data.get("last_click", None)
-
-        payload = {
-            "timestamp": time.time(),
-            "title_id": f"0x{active_title_id:016X}" if active_title_id is not None else prev_data.get("title_id", ""),
-            "game_name": active_game_name if active_game_name is not None else prev_data.get("game_name", ""),
-            "screens": {
-                "top": {
-                    "width": 400,
-                    "height": 240,
-                    "lines": top_data,
-                },
-                "bot": {
-                    "width": 320,
-                    "height": 240,
-                    "lines": bot_data,
-                },
-            },
-            "last_click": click_data,
-        }
-
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            json.dump(payload, f, ensure_ascii=False, indent=2)
-        os.replace(tmp_path, out_path)
+                try:
+                    if os.path.exists(tmp_path):
+                        os.remove(tmp_path)
+                except OSError:
+                    pass
+                raise
     except Exception as e:
         logger.debug("Failed exporting latest OCR state: %s", e)
 
@@ -10169,17 +10317,35 @@ def handle_3ds_session(
             if streams is None:
                 return
 
-            # If all session slots are occupied by stale half-open sockets (e.g., dropped mobile hotspot),
-            # evict the oldest active session (preferring same IP first) so a newly authenticated 3DS never locks itself out.
+            rx_stream, tx_stream, matched_psk_str, matched_role = streams
+            device_key = hashlib.sha256(matched_psk_str.encode("utf-8")).hexdigest()[:16]
+
+            # Evict stale sessions only for the same device/PSK or same IP, and enforce per-device concurrency cap.
+            with _active_sessions_lock:
+                same_dev_indices = [
+                    idx for idx, (_, s_ip, s_dev) in enumerate(_active_session_socks)
+                    if s_dev == device_key
+                ]
+                if len(same_dev_indices) >= MAX_SESSIONS_PER_DEVICE:
+                    stale_sock, _, _ = _active_session_socks.pop(same_dev_indices[0])
+                    try:
+                        stale_sock.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                    try:
+                        stale_sock.close()
+                    except OSError:
+                        pass
+
             if not _session_semaphore.acquire(blocking=False):
                 with _active_sessions_lock:
-                    if _active_session_socks:
-                        evict_idx = 0
-                        for idx, (_, s_ip) in enumerate(_active_session_socks):
-                            if s_ip == ip:
-                                evict_idx = idx
-                                break
-                        stale_sock, _ = _active_session_socks.pop(evict_idx)
+                    evict_idx = -1
+                    for idx, (_, s_ip, s_dev) in enumerate(_active_session_socks):
+                        if s_dev == device_key or s_ip == ip:
+                            evict_idx = idx
+                            break
+                    if evict_idx >= 0:
+                        stale_sock, _, _ = _active_session_socks.pop(evict_idx)
                         try:
                             stale_sock.shutdown(socket.SHUT_RDWR)
                         except OSError:
@@ -10194,9 +10360,7 @@ def handle_3ds_session(
 
             session_acquired = True
             with _active_sessions_lock:
-                _active_session_socks.append((conn, ip))
-
-            rx_stream, tx_stream, matched_psk_str, matched_role = streams
+                _active_session_socks.append((conn, ip, device_key))
 
             title_raw = rx_stream.recv_frame(conn, TITLE_ID_SIZE, max_total_sec=FB_TRANSFER_TIMEOUT_SEC)
             if title_raw is None:
@@ -10262,13 +10426,14 @@ def handle_3ds_session(
             logger.info("Decrypted & verified Top (%dx%d) and Bottom (%dx%d) PIL Images.", *top_img.size, *bot_img.size)
             try:
                 dumps_dir = os.path.join(APP_DIR, "dumps")
-                os.makedirs(dumps_dir, exist_ok=True)
-                top_img.save(os.path.join(dumps_dir, "latest_top.png"))
-                bot_img.save(os.path.join(dumps_dir, "latest_bot.png"))
-                both_img = Image.new("RGB", (400, 484), color=(18, 20, 26))
-                both_img.paste(top_img, (0, 0))
-                both_img.paste(bot_img, (40, 244))
-                both_img.save(os.path.join(dumps_dir, "latest_both.png"))
+                _ensure_hardened_dir(dumps_dir)
+                with _DUMPS_LOCK:
+                    top_img.save(os.path.join(dumps_dir, "latest_top.png"))
+                    bot_img.save(os.path.join(dumps_dir, "latest_bot.png"))
+                    both_img = Image.new("RGB", (400, 484), color=(18, 20, 26))
+                    both_img.paste(top_img, (0, 0))
+                    both_img.paste(bot_img, (40, 244))
+                    both_img.save(os.path.join(dumps_dir, "latest_both.png"))
             except Exception as dump_err:
                 logger.debug("Failed saving debug screen frames: %s", dump_err)
 
@@ -10305,6 +10470,9 @@ def handle_3ds_session(
             last_kanji_hotspots: List[Tuple[int, int, int, int, int]] = []
             status_banner: str = ""
             last_ocr_time: float = 0.0
+            last_anki_add_time: float = 0.0
+            last_anki_creds_time: float = 0.0
+            last_dev_info_time: float = 0.0
             active_footer_keys = ["A", "SEL", "X"]
             client_supports_bundle: bool = False
             client_supports_screen_bundle: bool = False
@@ -10907,6 +11075,10 @@ def handle_3ds_session(
                         pos_scroll_x,
                     )
                 elif cmd_or_screen in (CMD_ADD_ANKI, CMD_ADD_ANKI_TOP, CMD_ADD_ANKI_BOT):
+                    now_ts = time.monotonic()
+                    if now_ts - last_anki_add_time < 0.5:
+                        continue
+                    last_anki_add_time = now_ts
                     if cmd_or_screen in (CMD_ADD_ANKI_TOP, CMD_ADD_ANKI_BOT):
                         src_scr = SCREEN_ID_TOP if cmd_or_screen == CMD_ADD_ANKI_TOP else SCREEN_ID_BOTTOM
                         t_scr = SCREEN_ID_BOTTOM if src_scr == SCREEN_ID_TOP else SCREEN_ID_TOP
@@ -11189,6 +11361,10 @@ def handle_3ds_session(
                     if cred_raw is None:
                         logger.warning("Connection closed while receiving Anki credentials from %s:%d.", *addr)
                         break
+                    now_ts = time.monotonic()
+                    if now_ts - last_anki_creds_time < 1.0:
+                        continue
+                    last_anki_creds_time = now_ts
                     u_str = cred_raw[:u_len].decode("utf-8", errors="replace").strip()
                     p_str = cred_raw[u_len:].decode("utf-8", errors="replace")
                     with anki_state_lock:
@@ -11215,6 +11391,10 @@ def handle_3ds_session(
                     if info_raw is None:
                         logger.warning("Connection closed while receiving device info from %s:%d.", *addr)
                         break
+                    now_ts = time.monotonic()
+                    if now_ts - last_dev_info_time < 2.0:
+                        continue
+                    last_dev_info_time = now_ts
                     lines = info_raw.decode("utf-8", errors="replace").split("\n")
                     dev_id = lines[0].strip() if len(lines) > 0 else ""
                     dev_name = lines[1].strip() if len(lines) > 1 else "3DS"
@@ -11248,7 +11428,7 @@ def handle_3ds_session(
         if session_acquired:
             with _active_sessions_lock:
                 _active_session_socks[:] = [
-                    (s, s_ip) for (s, s_ip) in _active_session_socks if s is not conn
+                    entry for entry in _active_session_socks if entry[0] is not conn
                 ]
             _session_semaphore.release()
 
@@ -11286,6 +11466,7 @@ class ServerManager:
 
     def _run(self) -> None:
         try:
+            _harden_sensitive_paths()
             if self.status_callback:
                 self.status_callback("starting", self.port)
 

@@ -6,14 +6,14 @@ $PluginDir = Join-Path $ScriptDir "3gx_plugin"
 $TargetName = "default.3gx"
 $LocalFullDir = Join-Path $ScriptDir "full"
 $LocalTarget = Join-Path $LocalFullDir $TargetName
-$GDriveRoot = if ($env:GDRIVE_DIR) { $env:GDRIVE_DIR } else { $null }
+$GDriveRoot = if ($env:GDRIVE_DIR -and [System.IO.Path]::IsPathRooted($env:GDRIVE_DIR) -and (Test-Path -LiteralPath $env:GDRIVE_DIR -PathType Container)) { $env:GDRIVE_DIR } else { $null }
 $GDriveFullDir = if ($GDriveRoot) { Join-Path $GDriveRoot "full" } else { $null }
 $GDriveTarget = if ($GDriveFullDir) { Join-Path $GDriveFullDir $TargetName } else { $null }
 
 Write-Host "=== Building 3DS CTRPF Full Plugin ($TargetName) ==="
 
 # Run libctrpf docker builder
-docker run --rm -v "${PluginDir}:/build" -w /build pablomk7/libctrpf:0.8.0@sha256:9fcb41206d6dbd0e68e76fde51bff5cd8cef16fcc1bdefdf5246a3d6096a83a5 make clean all
+docker run --rm --network=none --cap-drop=ALL -v "${PluginDir}:/build" -w /build pablomk7/libctrpf:0.8.0@sha256:9fcb41206d6dbd0e68e76fde51bff5cd8cef16fcc1bdefdf5246a3d6096a83a5 make clean all
 if ($LASTEXITCODE -ne 0) {
     Write-Error "Docker build failed with exit code $LASTEXITCODE"
     exit $LASTEXITCODE

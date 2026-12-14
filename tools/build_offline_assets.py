@@ -41,36 +41,48 @@ CUSTOM_DICT_PATH = os.path.join(ROOT_DIR, "dictionaries", "custom_dict.json")
 # Minimal ONNX Protobuf Parser (no `onnx` package required)
 # ---------------------------------------------------------------------------
 
-def _read_varint(buf: bytes, pos: int):
+def _read_varint(buf: bytes, pos: int, end: Optional[int] = None):
+    limit = len(buf) if end is None else min(len(buf), end)
     val = 0
     shift = 0
     while True:
+        if pos >= limit:
+            raise ValueError("Truncated varint in protobuf stream")
         b = buf[pos]
         pos += 1
         val |= (b & 0x7F) << shift
         if not (b & 0x80):
             return val, pos
         shift += 7
+        if shift > 63:
+            raise ValueError("Varint overflow in protobuf stream")
 
 
 def _parse_msg(buf: bytes, start: int, end: int):
+    end = min(len(buf), end)
     fields = []
     pos = start
     while pos < end:
-        tag, pos = _read_varint(buf, pos)
+        tag, pos = _read_varint(buf, pos, end)
         fn = tag >> 3
         wt = tag & 7
         if wt == 0:
-            v, pos = _read_varint(buf, pos)
+            v, pos = _read_varint(buf, pos, end)
             fields.append((fn, wt, v))
         elif wt == 1:
+            if pos + 8 > end:
+                raise ValueError("Truncated 64-bit field in protobuf stream")
             fields.append((fn, wt, buf[pos : pos + 8]))
             pos += 8
         elif wt == 2:
-            ln, pos = _read_varint(buf, pos)
+            ln, pos = _read_varint(buf, pos, end)
+            if ln < 0 or ln > end - pos:
+                raise ValueError("Truncated length-delimited field in protobuf stream")
             fields.append((fn, wt, (pos, pos + ln)))
             pos += ln
         elif wt == 5:
+            if pos + 4 > end:
+                raise ValueError("Truncated 32-bit field in protobuf stream")
             fields.append((fn, wt, buf[pos : pos + 4]))
             pos += 4
         else:
@@ -102,26 +114,33 @@ def _parse_tensor(buf: bytes, start: int, end: int) -> np.ndarray:
             elif wt == 2:
                 p, pe = v
                 while p < pe:
-                    iv, p = _read_varint(buf, p)
+                    iv, p = _read_varint(buf, p, pe)
                     ints.append(iv)
         elif fn == 9:
             raw = buf[v[0] : v[1]]
+
+    def _safe_reshape(arr: np.ndarray) -> np.ndarray:
+        if not dims:
+            return arr
+        if any(d <= 0 for d in dims):
+            raise ValueError(f"Invalid non-positive tensor dims: {dims}")
+        expected = 1
+        for d in dims:
+            expected *= d
+        if expected != arr.size:
+            raise ValueError(f"Tensor dims {dims} (size={expected}) do not match element count {arr.size}")
+        return arr.reshape(dims)
+
     if raw:
         dt_map = {1: np.float32, 6: np.int32, 7: np.int64}
         arr = np.frombuffer(raw, dtype=dt_map[dtype]).copy()
-        if dims:
-            arr = arr.reshape(dims)
-        return arr
+        return _safe_reshape(arr)
     if floats:
         arr = np.array(floats, dtype=np.float32)
-        if dims:
-            arr = arr.reshape(dims)
-        return arr
+        return _safe_reshape(arr)
     if ints:
         arr = np.array(ints, dtype=np.int64)
-        if dims:
-            arr = arr.reshape(dims)
-        return arr
+        return _safe_reshape(arr)
     return np.array([], dtype=np.float32)
 
 
@@ -1051,11 +1070,11 @@ def build_jmdict(out_path: str):
                 gl_s = "\n".join(str(g) for g in gl_list)
                 if not gl_s:
                     continue
-                hw_b = hw.encode("utf-8")[:255]
-                rd_b = rd.encode("utf-8")[:255]
-                pos_b = pos_s.encode("utf-8")[:255]
+                hw_b = _utf8_trunc(hw, 255)
+                rd_b = _utf8_trunc(rd, 255)
+                pos_b = _utf8_trunc(pos_s, 255)
                 jlpt_b = b""
-                gl_b = gl_s.encode("utf-8")[:4000]
+                gl_b = _utf8_trunc(gl_s, 4000)
                 rec = struct.pack("<IBBBBH", 0, len(hw_b), len(rd_b), len(pos_b), 0, len(gl_b))
                 rec += hw_b + rd_b + pos_b + jlpt_b + gl_b
                 if len(cur_block) + len(rec) > BLOCK_TARGET and len(cur_block) > 0:
@@ -1092,10 +1111,10 @@ def build_jmdict(out_path: str):
         for jp_cat, en_cats in poke_cats.items():
             full_key = jp_cat + "ポケモン"
             full_gl = "1. " + "; ".join(en_cats)
-            hw_b = full_key.encode("utf-8")[:255]
-            rd_b = full_key.encode("utf-8")[:255]
-            pos_b = "Pokémon Category".encode("utf-8")[:255]
-            gl_b = full_gl.encode("utf-8")[:4000]
+            hw_b = _utf8_trunc(full_key, 255)
+            rd_b = _utf8_trunc(full_key, 255)
+            pos_b = _utf8_trunc("Pokémon Category", 255)
+            gl_b = _utf8_trunc(full_gl, 4000)
             rec = struct.pack("<IBBBBH", 0, len(hw_b), len(rd_b), len(pos_b), 0, len(gl_b))
             rec += hw_b + rd_b + pos_b + gl_b
             if len(cur_block) + len(rec) > BLOCK_TARGET and len(cur_block) > 0:
@@ -1113,9 +1132,9 @@ def build_jmdict(out_path: str):
             if jp_cat not in surface_refs:
                 short_ens = [e[:-8] if e.endswith(" Pokémon") else e for e in en_cats]
                 short_gl = "1. " + "; ".join(short_ens) + f" ({full_key})"
-                shw_b = jp_cat.encode("utf-8")[:255]
-                srd_b = jp_cat.encode("utf-8")[:255]
-                sgl_b = short_gl.encode("utf-8")[:4000]
+                shw_b = _utf8_trunc(jp_cat, 255)
+                srd_b = _utf8_trunc(jp_cat, 255)
+                sgl_b = _utf8_trunc(short_gl, 4000)
                 srec = struct.pack("<IBBBBH", 0, len(shw_b), len(srd_b), len(pos_b), 0, len(sgl_b))
                 srec += shw_b + srd_b + pos_b + sgl_b
                 if len(cur_block) + len(srec) > BLOCK_TARGET and len(cur_block) > 0:
@@ -1193,10 +1212,10 @@ def build_jmdict(out_path: str):
             pos_str = ("Name (" + ", ".join(type_list[:3]) + ")") if type_list else "Proper Name"
             gloss_str = "\n".join(gloss_lines)
 
-            hw_b = headword.encode("utf-8")[:255]
-            rd_b = reading.encode("utf-8")[:255]
-            pos_b = pos_str.encode("utf-8")[:255]
-            gl_b = gloss_str.encode("utf-8")[:4000]
+            hw_b = _utf8_trunc(headword, 255)
+            rd_b = _utf8_trunc(reading, 255)
+            pos_b = _utf8_trunc(pos_str, 255)
+            gl_b = _utf8_trunc(gloss_str, 4000)
             rec = struct.pack("<IBBBBH", 0, len(hw_b), len(rd_b), len(pos_b), 0, len(gl_b))
             rec += hw_b + rd_b + pos_b + gl_b
 

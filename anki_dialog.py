@@ -6,7 +6,9 @@ anki_dialog.py - Anki Integration Settings Dialog for 3DS OCR Launcher
 import json
 import logging
 import os
+import re
 import sys
+import tempfile
 import threading
 import urllib.error
 import urllib.parse
@@ -115,13 +117,29 @@ def _load_anki_config() -> dict:
 def save_anki_config(cfg_updates: dict) -> None:
     current = _load_anki_config()
     current.update(cfg_updates)
+    parent = os.path.dirname(os.path.abspath(ANKI_CONFIG_PATH)) or "."
+    os.makedirs(parent, exist_ok=True)
+    tmp_fd, tmp_path = tempfile.mkstemp(prefix=".anki_config.", suffix=".tmp", dir=parent)
     try:
-        with open(ANKI_CONFIG_PATH, "w", encoding="utf-8") as f:
+        if os.name != "nt" and any(current.get(k) for k in _SENSITIVE_CONFIG_KEYS):
+            os.chmod(tmp_path, 0o600)
+        with os.fdopen(tmp_fd, "w", encoding="utf-8") as f:
             json.dump(current, f, indent=2, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
         if any(current.get(k) for k in _SENSITIVE_CONFIG_KEYS):
-            psk_store.apply_restricted_permissions(ANKI_CONFIG_PATH)
+            psk_store.apply_restricted_permissions(tmp_path)
+        os.replace(tmp_path, ANKI_CONFIG_PATH)
+        if any(current.get(k) for k in _SENSITIVE_CONFIG_KEYS):
+            if not psk_store.apply_restricted_permissions(ANKI_CONFIG_PATH):
+                logger.warning("Failed to restrict permissions on %s", ANKI_CONFIG_PATH)
         logger.info("Saved Anki config to %s", ANKI_CONFIG_PATH)
     except Exception as exc:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
         logger.error("Failed writing %s: %s", ANKI_CONFIG_PATH, exc)
 
 
@@ -144,15 +162,20 @@ def _load_anki_credentials() -> Tuple[str, str]:
 
 
 def save_anki_credentials(username: str, password: str) -> None:
-    tmp_path = f"{ANKI_CREDENTIALS_PATH}.{os.getpid()}.tmp"
+    parent = os.path.dirname(os.path.abspath(ANKI_CREDENTIALS_PATH)) or "."
+    os.makedirs(parent, exist_ok=True)
+    tmp_fd, tmp_path = tempfile.mkstemp(prefix=".anki_creds.", suffix=".tmp", dir=parent)
     try:
-        with open(tmp_path, "w", encoding="utf-8") as f:
+        if os.name != "nt":
+            os.chmod(tmp_path, 0o600)
+        with os.fdopen(tmp_fd, "w", encoding="utf-8") as f:
             json.dump({"ankiweb_username": username, "ankiweb_password": password}, f, indent=2)
             f.flush()
             os.fsync(f.fileno())
         psk_store.apply_restricted_permissions(tmp_path)
         os.replace(tmp_path, ANKI_CREDENTIALS_PATH)
-        psk_store.apply_restricted_permissions(ANKI_CREDENTIALS_PATH)
+        if not psk_store.apply_restricted_permissions(ANKI_CREDENTIALS_PATH):
+            logger.warning("Failed to restrict permissions on %s", ANKI_CREDENTIALS_PATH)
         logger.info("Saved AnkiWeb credentials.")
     except Exception as exc:
         try:
@@ -163,14 +186,29 @@ def save_anki_credentials(username: str, password: str) -> None:
         logger.error("Failed saving credentials: %s", exc)
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, "Redirects are disabled for AnkiConnect", headers, fp)
+
+
+_ANKICONNECT_OPENER = urllib.request.build_opener(_NoRedirectHandler)
+
+
 def validate_ankiconnect_url(url: str) -> Tuple[bool, str]:
     if not url:
         return False, "URL cannot be empty."
-    p = urllib.parse.urlparse(url)
+    p = urllib.parse.urlparse(url.strip())
     if p.scheme not in ("http", "https"):
         return False, "URL scheme must be http or https."
-    if not p.hostname:
+    if p.username or p.password:
+        return False, "Embedded credentials are not allowed in URL."
+    if not p.netloc or not p.hostname:
         return False, "Invalid host in URL."
+    if not re.match(r"^[a-zA-Z0-9.\-_:\[\]]+$", p.netloc):
+        return False, "Invalid characters in URL host."
+    host = p.hostname.lower()
+    if p.scheme == "http" and host not in ("127.0.0.1", "localhost", "::1"):
+        return False, "Plaintext http:// is only allowed for loopback hosts (use https:// for remote hosts)."
     return True, ""
 
 
@@ -181,8 +219,8 @@ def test_ankiconnect_connection(url: str = "http://127.0.0.1:8765") -> Tuple[boo
     try:
         payload = json.dumps({"action": "version", "version": 6}).encode("utf-8")
         req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=2.0) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+        with _ANKICONNECT_OPENER.open(req, timeout=2.0) as resp:
+            data = json.loads(resp.read(1024 * 1024).decode("utf-8"))
             if data.get("error"):
                 return False, f"AnkiConnect error: {data['error']}"
             ver = data.get("result", "?")
@@ -191,8 +229,8 @@ def test_ankiconnect_connection(url: str = "http://127.0.0.1:8765") -> Tuple[boo
         try:
             p_deck = json.dumps({"action": "deckNames", "version": 6}).encode("utf-8")
             r_deck = urllib.request.Request(url, data=p_deck, headers={"Content-Type": "application/json"})
-            with urllib.request.urlopen(r_deck, timeout=2.0) as resp:
-                d_data = json.loads(resp.read().decode("utf-8"))
+            with _ANKICONNECT_OPENER.open(r_deck, timeout=2.0) as resp:
+                d_data = json.loads(resp.read(1024 * 1024).decode("utf-8"))
                 decks = d_data.get("result", [])
                 if isinstance(decks, list):
                     deck_count = len(decks)
@@ -505,10 +543,16 @@ class AnkiSettingsDialog(tk.Toplevel):
 
     def _save_and_close(self) -> None:
         mode = self.mode_var.get()
+        ac_url = self.ac_url_var.get().strip() or "http://127.0.0.1:8765"
+        if mode == "ankiconnect":
+            valid, err_msg = validate_ankiconnect_url(ac_url)
+            if not valid:
+                messagebox.showerror("Invalid AnkiConnect URL", err_msg, parent=self)
+                return
         cfg_updates = {
             "anki_mode": mode,
             "use_ankiconnect": (mode == "ankiconnect"),
-            "ankiconnect_url": self.ac_url_var.get().strip() or "http://127.0.0.1:8765",
+            "ankiconnect_url": ac_url,
             "deck_prefix": self.deck_prefix_var.get().strip(),
             "screenshot_mode": self.ss_mode_var.get(),
             "player_name": self.player_jp_var.get().strip(),

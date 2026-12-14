@@ -88,12 +88,26 @@ MAX_LOG_LINES = 5000
 
 def find_system_python() -> str:
     """Locate a valid Python 3 interpreter with required dependencies."""
+    safe_path = os.pathsep.join(
+        p for p in os.environ.get("PATH", "").split(os.pathsep)
+        if p and p.strip() not in (".", "./", ".\\")
+    )
+    cwd_norm = os.path.normcase(os.path.abspath(os.getcwd()))
+
+    env_py = os.environ.get("PYTHON_EXECUTABLE", "").strip()
+    if env_py and os.path.isabs(env_py):
+        env_parent = os.path.normcase(os.path.dirname(os.path.abspath(env_py)))
+        if env_parent == cwd_norm:
+            env_py = ""
+    else:
+        env_py = ""
+
     candidates = [
         sys.executable if not getattr(sys, "frozen", False) else None,
-        os.environ.get("PYTHON_EXECUTABLE", ""),
-        shutil.which("python"),
-        shutil.which("python3"),
-        shutil.which("py"),
+        env_py,
+        shutil.which("python", path=safe_path) if safe_path else None,
+        shutil.which("python3", path=safe_path) if safe_path else None,
+        shutil.which("py", path=safe_path) if safe_path else None,
     ]
     local_appdata = os.environ.get("LOCALAPPDATA", "")
     if local_appdata:
@@ -102,8 +116,29 @@ def find_system_python() -> str:
         candidates.append(os.path.join(local_appdata, "Programs", "Python", "Python310", "python.exe"))
     for c in candidates:
         if c and os.path.isfile(c) and not c.lower().endswith("ocr_server.exe"):
-            return os.path.abspath(c)
+            abs_c = os.path.abspath(c)
+            if getattr(sys, "frozen", False):
+                if os.path.normcase(os.path.dirname(abs_c)) == cwd_norm:
+                    continue
+            return abs_c
     return "python"
+
+
+class _HTTPSOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        if not resolved.startswith("https://"):
+            raise ValueError(f"Refusing non-HTTPS redirect: {resolved!r}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_HTTPS_OPENER = urllib.request.build_opener(_HTTPSOnlyRedirectHandler)
+
+
+def _is_valid_endpoint_host(host: str) -> bool:
+    if not host or len(host) > 253:
+        return False
+    return bool(re.match(r"^[A-Za-z0-9](?:[A-Za-z0-9.\-]*[A-Za-z0-9])?$", host))
 
 
 def get_local_lan_ip() -> str:
@@ -124,8 +159,10 @@ def get_public_wan_ip() -> str:
     for service in ("https://api.ipify.org", "https://ifconfig.me/ip", "https://icanhazip.com"):
         try:
             req = urllib.request.Request(service, headers={"User-Agent": "3DS-OCR-Server/1.0"})
-            with urllib.request.urlopen(req, timeout=3.0) as resp:
-                ip = resp.read().decode("utf-8").strip()
+            with _HTTPS_OPENER.open(req, timeout=3.0) as resp:
+                if not resp.geturl().startswith("https://"):
+                    continue
+                ip = resp.read(64).decode("utf-8", errors="ignore").strip()
                 if re.match(r"^\d{1,3}(?:\.\d{1,3}){3}$", ip):
                     return ip
         except Exception:
@@ -1686,6 +1723,9 @@ class OcrServerLauncherGui:
             port = int(self.port_var.get().strip())
         except ValueError:
             port = DEFAULT_PORT
+        if not (1 <= port <= 65535):
+            messagebox.showerror("Invalid Port", f"Port must be between 1 and 65535 (got {port}).")
+            return
 
         self._set_server_button("⏳  Starting...", "secondary", state="disabled")
         self.reset_server_btn.configure(state="disabled")
@@ -1765,10 +1805,19 @@ class OcrServerLauncherGui:
             threading.Thread(target=killer, daemon=True).start()
 
     def _copy_psk(self) -> None:
+        copied = self.current_psk
         self.root.clipboard_clear()
-        self.root.clipboard_append(self.current_psk)
+        self.root.clipboard_append(copied)
         self.copy_psk_btn.configure(text="Copied!")
         self.root.after(1500, lambda: self.copy_psk_btn.configure(text="Copy"))
+        self.root.after(45000, lambda: self._clear_clipboard_if_matches(copied))
+
+    def _clear_clipboard_if_matches(self, expected: str) -> None:
+        try:
+            if self.root.clipboard_get() == expected:
+                self.root.clipboard_clear()
+        except Exception:
+            pass
 
     def _toggle_psk_visibility(self) -> None:
         """Toggle PSK text entry masking (hidden by default)."""
@@ -1978,11 +2027,15 @@ class OcrServerLauncherGui:
             self.stat_dicts_var.set("Not found")
 
     def _refresh_qr_code(self) -> None:
-        lan = self.lan_var.get().strip() or get_local_lan_ip()
-        wan = self.wan_var.get().strip()
+        lan_raw = self.lan_var.get().strip()
+        lan = lan_raw if _is_valid_endpoint_host(lan_raw) else get_local_lan_ip()
+        wan_raw = self.wan_var.get().strip()
+        wan = wan_raw if _is_valid_endpoint_host(wan_raw) else ""
         try:
             port = int(self.port_var.get().strip())
         except ValueError:
+            port = DEFAULT_PORT
+        if not (1 <= port <= 65535):
             port = DEFAULT_PORT
 
         payload = f"3DSOCR:lan={lan}:{port}"
