@@ -1122,13 +1122,13 @@ namespace
                                         std::string &outSha256Hex, std::string &err)
     {
         outSha256Hex.clear();
-        static const int kParts = 3;
+        static const int kParts = 2;
         uint64_t chunk = expectedSize / kParts;
-        uint64_t starts[kParts] = {0, chunk, chunk * 2};
-        uint64_t ends[kParts]   = {chunk - 1, chunk * 2 - 1, expectedSize - 1};
-        uint64_t want[kParts]   = {ends[0] - starts[0] + 1, ends[1] - starts[1] + 1, ends[2] - starts[2] + 1};
+        uint64_t starts[kParts] = {0, chunk};
+        uint64_t ends[kParts]   = {chunk - 1, expectedSize - 1};
+        uint64_t want[kParts]   = {ends[0] - starts[0] + 1, ends[1] - starts[1] + 1};
 
-        DrawStatusScreen("Downloading Update", label, "Connecting (3x streams)...", 0, true);
+        DrawStatusScreen("Downloading Update", label, "Connecting (2x streams)...", 0, true);
 
         std::unique_ptr<TlsClient> tls0;
         HttpHeaderInfo hdr0;
@@ -1250,7 +1250,7 @@ namespace
         w[0].wantBytes = want[0];
         w[0].got = 0;
         w[0].done = false;
-        w[0].wbuf.reserve(65536);
+        w[0].wbuf.reserve(262144);
 
         std::string leftovers[kParts];
         leftovers[0] = std::move(leftover0);
@@ -1267,7 +1267,7 @@ namespace
             w[i].wantBytes = want[i];
             w[i].got = 0;
             w[i].done = false;
-            w[i].wbuf.reserve(65536);
+            w[i].wbuf.reserve(262144);
 
             HttpHeaderInfo hdrI;
             std::string dummyUrl;
@@ -1310,7 +1310,7 @@ namespace
             uint64_t rem = w[idx].wantBytes - w[idx].got;
             if (n > rem) n = (size_t)rem;
             if (n == 0) return true;
-            if (w[idx].wbuf.size() + n > 65536) {
+            if (w[idx].wbuf.size() + n > 262144) {
                 if (!flushWorker(idx)) return false;
             }
             w[idx].wbuf.insert(w[idx].wbuf.end(), d, d + n);
@@ -1418,13 +1418,13 @@ namespace
             now = osGetTime();
             if (now - lastDrawTick >= 400) {
                 lastDrawTick = now;
-                uint64_t totalGot = w[0].got + w[1].got + w[2].got;
+                uint64_t totalGot = w[0].got + w[1].got;
                 int pct = (int)((totalGot * 100ULL) / expectedSize);
                 std::string prog = FormatBytes(totalGot) + " / " + FormatBytes(expectedSize);
                 u64 elapsedMs = (now > startTick) ? (now - startTick) : 1;
                 if (elapsedMs >= 500 && totalGot > 0) {
                     prog += " (" + FormatBytes((totalGot * 1000ULL) / elapsedMs) + "/s";
-                    if (!cipher.empty()) prog += ", 3x " + cipher;
+                    if (!cipher.empty()) prog += ", 2x " + cipher;
                     prog += ")";
                 }
                 DrawStatusScreen("Downloading Update", label, prog, pct, true);
@@ -1440,7 +1440,6 @@ namespace
             w[i].tls.reset();
         }
         w[1].file.Close();
-        w[2].file.Close();
 
         // Stitch .p1 and .p2 onto tmpPath while hashing them into shaCtx
         DrawStatusScreen("Verifying Update", label, "Combining & hashing...", 99, false);
@@ -2116,7 +2115,9 @@ namespace
 
     static bool HandleOfflineResourceUpdates(const Config &cfg, const ReleaseInfo &rel,
                                            std::map<std::string, std::string> &state,
-                                           std::string &summaryOut, bool &anyUpdated)
+                                           std::string &summaryOut, bool &anyUpdated,
+                                           const std::map<std::string, std::string> *preFetchedHashes = nullptr,
+                                           bool preFetchedManifestFound = false)
     {
         std::vector<const ReleaseAsset *> resources = CollectResourceAssets(rel);
         bool hasOfflineDir = DirExists(kOfflineDir);
@@ -2208,10 +2209,15 @@ namespace
         int okCount = 0;
         std::map<std::string, std::string> releaseHashes;
         bool manifestFound = false;
-        std::string sumErr;
-        if (!FetchReleaseChecksums(rel, releaseHashes, manifestFound, sumErr)) {
-            MessageBox("Verification Failed", sumErr, DialogType::DialogOk)();
-            return false;
+        if (preFetchedHashes) {
+            releaseHashes = *preFetchedHashes;
+            manifestFound = preFetchedManifestFound;
+        } else {
+            std::string sumErr;
+            if (!FetchReleaseChecksums(rel, releaseHashes, manifestFound, sumErr)) {
+                MessageBox("Verification Failed", sumErr, DialogType::DialogOk)();
+                return false;
+            }
         }
 
         for (size_t k = 0; k < toDownload.size(); ++k) {
@@ -2469,7 +2475,9 @@ namespace
 
             // Also check offline dictionaries / hosted resources in this release
             if (cfg.isOfflinePlugin || targetVariantId == "n3ds_offline" || targetVariantId == "o3ds_offline") {
-                HandleOfflineResourceUpdates(cfg, chosen, state, summary, anyUpdated);
+                DrawStatusScreen("Checking Updates", "Checking offline resources...", "", -1, false);
+                HandleOfflineResourceUpdates(cfg, chosen, state, summary, anyUpdated,
+                                             &releaseHashes, manifestFound);
             }
         }
 
