@@ -1,5 +1,6 @@
 #include "ocr_client.hpp"
 #include "cred_store.hpp"
+#include "payload_abi.hpp"
 #include "csvc.h"
 #include "offline_ocr.hpp"
 #include "offline_dict.hpp"
@@ -88,12 +89,21 @@ namespace CTRPluginFramework
     }
 
     // Global static socket context using Luma3DS system memory allocation
+#ifdef OCR_PAYLOAD_BUILD
+    #define s_socInitialized  (Host_GetNetState()->socInitialized)
+    #define s_socBorrowed     (Host_GetNetState()->socBorrowed)
+    #define s_socBufferAddr   (Host_GetNetState()->socBufferAddr)
+    #define s_socAliasAddr    (Host_GetNetState()->socAliasAddr)
+    #define s_socBufferSize   (Host_GetNetState()->socBufferSize)
+    #define s_socBufferIsHeap (Host_GetNetState()->socBufferIsHeap)
+#else
     static bool s_socInitialized = false;
     static bool s_socBorrowed = false;
     static u32  s_socBufferAddr = 0;
     static u32  s_socAliasAddr = 0;
     static u32  s_socBufferSize = 0;
     static bool s_socBufferIsHeap = false;
+#endif
     static const u32 SOC_BUFFER_SIZE_XL    = 0x100000; // 1 MB
     static const u32 SOC_BUFFER_SIZE_LARGE = 0x80000;  // 512 KB
     static const u32 SOC_BUFFER_SIZE       = 0x48000;  // 288 KB (minimum required by 3DS soc:u service)
@@ -1112,17 +1122,27 @@ namespace CTRPluginFramework
     }
 
     static Mutex s_netMutex;
+#ifdef OCR_PAYLOAD_BUILD
+    #define s_ndmuInitialized (Host_GetNetState()->ndmuInitialized)
+    #define s_ndmuExclusive   (Host_GetNetState()->ndmuExclusive)
+    #define s_ndmuLocked      (Host_GetNetState()->ndmuLocked)
+    #define s_acInitialized   (Host_GetNetState()->acInitialized)
+    #define s_networkLocked   (Host_GetNetState()->networkLocked)
+    #define s_acConnEvent     (Host_GetNetState()->acConnEvent)
+    #define s_acConnecting    (Host_GetNetState()->acConnecting)
+#else
     static bool s_ndmuInitialized = false;
     static bool s_ndmuExclusive = false;
     static bool s_ndmuLocked = false;
     static bool s_acInitialized = false;
     static bool s_networkLocked = false;
+    static Handle s_acConnEvent = 0;
+    static bool s_acConnecting = false;
+#endif
     static volatile bool s_networkSuspended = false;
     static u32 s_bootFrames = 0;
     static u32 s_lockCooldownFrames = 0;
     static u32 s_lockFailures = 0;
-    static Handle s_acConnEvent = 0;
-    static bool s_acConnecting = false;
     static u32 s_acConnFrames = 0;
     static u32 s_acRetryFrames = 0;
     static u32 s_acRetryCount = 0;
@@ -1433,7 +1453,7 @@ namespace CTRPluginFramework
 
         // Defer NDMU/AC locking until the game finishes nnMain boot and begins rendering frames
         OCR_LoadConfig();
-        OCR_LoadAnkiCredentials(true);
+        OCR_LoadAnkiCredentials(false);
         OCR_LoadAnkiModeConfig();
         OCR_InitKeyBindings();
         OCR_LoadOfflineModePref();
@@ -1561,6 +1581,19 @@ namespace CTRPluginFramework
             OCR_CloseSocLocked(true);
         }
         OCR_UnlockNetwork();
+        WipeStringBuffer(s_ankiPass);
+        s_ankiUser.clear();
+        CredStore::LockSession();
+        OCR_FreeSessionBuffers();
+        OfflineOcr::ShutdownThreads();
+    }
+
+    void OCR_PrepareForHotReload(void)
+    {
+        {
+            Lock lock(s_netMutex);
+            OfflineAnki::ResetCachedSession();
+        }
         WipeStringBuffer(s_ankiPass);
         s_ankiUser.clear();
         CredStore::LockSession();

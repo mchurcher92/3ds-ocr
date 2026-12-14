@@ -11,10 +11,26 @@
 namespace OcrPayload
 {
     static const uint32_t kPayloadMagic      = 0x314C504F; // "OPL1"
-    static const uint32_t kPayloadAbiVersion = 1;
+    static const uint32_t kPayloadAbiVersion = 2;
     static const uint32_t kPayloadArenaSize  = 1536U * 1024U; // 1.5 MiB (0x180000)
     static const char    *kPayloadSdPath     = "/luma/ocr_offline/ocr_payload.bin";
     static const char    *kPayloadSdBakPath  = "/luma/ocr_offline/ocr_payload.bin.bak";
+
+    struct HostNetState {
+        bool socInitialized;
+        bool socBorrowed;
+        u32  socBufferAddr;
+        u32  socAliasAddr;
+        u32  socBufferSize;
+        bool socBufferIsHeap;
+        bool ndmuInitialized;
+        bool ndmuExclusive;
+        bool ndmuLocked;
+        bool acInitialized;
+        bool networkLocked;
+        Handle acConnEvent;
+        bool acConnecting;
+    };
 
     struct PayloadHeader {
         uint32_t magic;
@@ -34,6 +50,7 @@ namespace OcrPayload
 
         void        (*Initialize)(void);
         void        (*Cleanup)(void);
+        void        (*PrepareForHotReload)(void);
         void        (*UpdateFrame)(void);
         void        (*OnProcessEvent)(int event);
 
@@ -70,5 +87,6 @@ namespace OcrPayload
 
 extern "C" bool Host_ProbeCoreSchedulable(int core);
 extern "C" uint32_t Host_GetBuildId(void);
+extern "C" OcrPayload::HostNetState *Host_GetNetState(void);
 
 #endif // PAYLOAD_ABI_HPP

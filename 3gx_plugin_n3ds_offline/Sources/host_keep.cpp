@@ -36,6 +36,13 @@ extern "C" uint32_t Host_GetBuildId(void)
     return (uint32_t)HOST_BUILD_ID;
 }
 
+static OcrPayload::HostNetState s_hostNetState = {};
+
+extern "C" OcrPayload::HostNetState *Host_GetNetState(void)
+{
+    return &s_hostNetState;
+}
+
 extern "C" __attribute__((weak)) void Flash(u32 color)
 {
     (void)color;
@@ -188,6 +195,7 @@ static const void * const kHostKeep[] = {
     (const void *)&LightEvent_Wait,
     (const void *)&LightEvent_Signal,
     (const void *)&Host_GetBuildId,
+    (const void *)&Host_GetNetState,
     (const void *)&Host_ProbeCoreSchedulable,
 };
 

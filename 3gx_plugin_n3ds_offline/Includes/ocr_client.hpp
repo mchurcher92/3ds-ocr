@@ -97,6 +97,7 @@ namespace CTRPluginFramework
     // Lifecycle & Interface Functions
     void        OCR_Initialize(void);
     void        OCR_Cleanup(void);
+    void        OCR_PrepareForHotReload(void);
     void        OCR_OnProcessEvent(Process::Event event);
     bool        OCR_IsSleeping(void);
     bool        OCR_EnsureNetworkReady(std::string &diag);

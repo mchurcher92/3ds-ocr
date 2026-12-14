@@ -99,6 +99,7 @@ extern "C" const OcrPayload::PayloadApi *Payload_GetApi(void)
         OcrPayload::kPayloadAbiVersion,
         OCR_Initialize,
         OCR_Cleanup,
+        OCR_PrepareForHotReload,
         OCR_UpdateFrame,
         Payload_OnProcessEvent,
         OCR_TestServerConnection,

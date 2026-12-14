@@ -186,10 +186,14 @@ namespace CTRPluginFramework
             return false;
         }
 
-        // Tear down currently active payload before overwriting arena
+        // Tear down currently active payload before overwriting arena (preserving Host NDM/AC/SOC state)
         if (s_api != nullptr) {
             s_payloadActive.store(false, std::memory_order_release);
-            s_api->Cleanup();
+            if (s_api->PrepareForHotReload) {
+                s_api->PrepareForHotReload();
+            } else {
+                s_api->Cleanup();
+            }
             if (s_api->RunPayloadDestructors) {
                 s_api->RunPayloadDestructors();
             }
