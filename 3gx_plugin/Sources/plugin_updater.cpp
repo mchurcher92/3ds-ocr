@@ -1383,18 +1383,25 @@ namespace
         return false;
     }
 
-    static const uint64_t kMtChunkSizeN3ds = 262144ULL;
-    static const uint64_t kMtChunkSizeO3ds = 262144ULL;
-    static const size_t   kMtMaxSlots      = 12;
-    static const int      kMtMaxWorkers    = 4;
+    static const uint64_t kMtChunkSize1MB   = 1048576ULL;
+    static const uint64_t kMtChunkSize512KB = 524288ULL;
+    static const uint64_t kMtChunkSize256KB = 262144ULL;
+    static const size_t   kMtMaxSlots       = 6;
+    static const int      kMtMaxWorkers     = 4;
 
     struct MtChunkSlot {
-        std::vector<uint8_t> buf;
+        uint8_t *buf;
         size_t len;
         uint64_t chunkIdx;
         std::atomic<int> state; // 0=FREE, 1=DOWNLOADING, 2=READY
 
-        MtChunkSlot() : len(0), chunkIdx(0), state(0) {}
+        MtChunkSlot() : buf(nullptr), len(0), chunkIdx(0), state(0) {}
+        ~MtChunkSlot() {
+            if (buf) {
+                std::free(buf);
+                buf = nullptr;
+            }
+        }
     };
 
     struct MtDownloadState {
@@ -1418,22 +1425,57 @@ namespace
         bool hasSavedSession;
         MtChunkSlot slots[kMtMaxSlots];
 
-        MtDownloadState(uint64_t expSize, uint64_t cSize, size_t nSlots, uint64_t chunks)
-            : expectedSize(expSize), chunkSize(cSize), numSlots(nSlots),
-              totalChunks(chunks), nextToAssign(0), nextToWrite(0),
+        MtDownloadState(uint64_t expSize)
+            : expectedSize(expSize), chunkSize(0), numSlots(0),
+              totalChunks(0), nextToAssign(0), nextToWrite(0),
               hasCachedAddr(false), hasSavedSession(false) {
             std::memset(&cachedAddr, 0, sizeof(cachedAddr));
             mbedtls_ssl_session_init(&savedSession);
             LightLock_Init(&socLock);
             LightLock_Init(&queueLock);
             LightLock_Init(&errLock);
-            for (size_t i = 0; i < numSlots; ++i) {
-                slots[i].buf.resize((size_t)chunkSize);
-            }
         }
 
         ~MtDownloadState() {
+            FreeRing();
             mbedtls_ssl_session_free(&savedSession);
+        }
+
+        void FreeRing() {
+            for (size_t i = 0; i < kMtMaxSlots; ++i) {
+                if (slots[i].buf) {
+                    std::free(slots[i].buf);
+                    slots[i].buf = nullptr;
+                }
+                slots[i].len = 0;
+                slots[i].chunkIdx = 0;
+                slots[i].state.store(0, std::memory_order_relaxed);
+            }
+            chunkSize = 0;
+            numSlots = 0;
+            totalChunks = 0;
+        }
+
+        bool AllocateRing(uint64_t cSize, size_t nSlots) {
+            FreeRing();
+            if (nSlots == 0 || nSlots > kMtMaxSlots) return false;
+            for (size_t i = 0; i < nSlots; ++i) {
+                slots[i].buf = (uint8_t *)std::malloc((size_t)cSize);
+                if (!slots[i].buf) {
+                    FreeRing();
+                    return false;
+                }
+            }
+            void *headroom = std::malloc(524288);
+            if (!headroom) {
+                FreeRing();
+                return false;
+            }
+            std::free(headroom);
+            chunkSize = cSize;
+            numSlots = nSlots;
+            totalChunks = (expectedSize + chunkSize - 1) / chunkSize;
+            return true;
         }
     };
 
@@ -1598,7 +1640,7 @@ namespace
             size_t got = 0;
             if (!leftover.empty()) {
                 size_t take = std::min(leftover.size(), chunkLen);
-                std::memcpy(slot.buf.data(), leftover.data(), take);
+                std::memcpy(slot.buf, leftover.data(), take);
                 got += take;
                 st->totalDownloaded.fetch_add((uint64_t)take, std::memory_order_relaxed);
                 leftover.clear();
@@ -1610,7 +1652,7 @@ namespace
                     return;
                 }
                 size_t wantRead = std::min<size_t>(16384, chunkLen - got);
-                int r = tls->ReadSome(slot.buf.data() + got, wantRead, werr);
+                int r = tls->ReadSome(slot.buf + got, wantRead, werr);
                 if (r <= 0) {
                     if (r == 0) werr = "Incomplete range chunk";
                     MtSetWorkerError(st, werr);
@@ -1640,14 +1682,33 @@ namespace
 
         bool isN3ds = false;
         APT_CheckNew3DS(&isN3ds);
-        uint64_t chunkSize = isN3ds ? kMtChunkSizeN3ds : kMtChunkSizeO3ds;
-        size_t numSlots = isN3ds ? kMtMaxSlots : 4;
         int maxWorkers = isN3ds ? kMtMaxWorkers : 2;
 
-        DrawStatusScreen("Downloading Update", label,
+        std::unique_ptr<MtDownloadState> st(new MtDownloadState(expectedSize));
+        std::string ringTag;
+        if (isN3ds) {
+            if (st->AllocateRing(kMtChunkSize1MB, 6)) {
+                ringTag = "[6x1MB]";
+            } else if (st->AllocateRing(kMtChunkSize512KB, 6)) {
+                ringTag = "[6x512KB]";
+            } else if (st->AllocateRing(kMtChunkSize256KB, 4)) {
+                ringTag = "[4x256KB]";
+            }
+        } else {
+            if (st->AllocateRing(kMtChunkSize256KB, 4)) {
+                ringTag = "[4x256KB]";
+            }
+        }
+        if (ringTag.empty()) {
+            err = "Out of memory for download buffer";
+            return false;
+        }
+
+        std::string displayLabel = label + " " + ringTag;
+        DrawStatusScreen("Downloading Update", displayLabel,
                          "Connecting (" + std::to_string(maxWorkers) + "x MT)...", 0, true);
 
-        uint64_t firstEnd = std::min<uint64_t>(expectedSize - 1, chunkSize - 1);
+        uint64_t firstEnd = std::min<uint64_t>(expectedSize - 1, st->chunkSize - 1);
         std::unique_ptr<TlsClient> tls0;
         HttpHeaderInfo hdr0;
         std::string leftover0, finalUrl;
@@ -1657,6 +1718,7 @@ namespace
 
         // If server returned 200 OK (Range unsupported), fall back to streaming the single connection
         if (hdr0.statusCode == 200) {
+            st->FreeRing();
             File outFile;
             if (File::Open(outFile, tmpPath, File::WRITE | File::CREATE | File::TRUNCATE) != File::SUCCESS) {
                 err = "Cannot create " + tmpPath;
@@ -1751,8 +1813,7 @@ namespace
             return false;
         }
 
-        uint64_t totalChunks = (expectedSize + chunkSize - 1) / chunkSize;
-        std::unique_ptr<MtDownloadState> st(new MtDownloadState(expectedSize, chunkSize, numSlots, totalChunks));
+        uint64_t totalChunks = st->totalChunks;
         if (!ParseHttpsUrl(finalUrl, st->finalPu)) {
             err = "Invalid final HTTPS URL";
             return false;
@@ -1858,13 +1919,13 @@ namespace
             size_t writeSlotIdx = (size_t)(st->nextToWrite % st->numSlots);
             if (st->slots[writeSlotIdx].state.load(std::memory_order_acquire) == 2) {
                 MtChunkSlot &slot = st->slots[writeSlotIdx];
-                if (outFile.Write(slot.buf.data(), (u32)slot.len) != File::SUCCESS) {
+                if (outFile.Write(slot.buf, (u32)slot.len) != File::SUCCESS) {
                     err = "SD card write failed";
                     st->cancelFlag.store(true, std::memory_order_release);
                     ok = false;
                     break;
                 }
-                mbedtls_sha256_update_ret(&shaCtx, slot.buf.data(), slot.len);
+                mbedtls_sha256_update_ret(&shaCtx, slot.buf, slot.len);
                 LightLock_Lock(&st->queueLock);
                 slot.state.store(0, std::memory_order_release);
                 st->nextToWrite++;
@@ -1902,7 +1963,7 @@ namespace
                     }
                     prog += ")";
                 }
-                DrawStatusScreen("Downloading Update", label, prog, pct, true);
+                DrawStatusScreen("Downloading Update", displayLabel, prog, pct, true);
             }
         }
 
@@ -1936,7 +1997,7 @@ namespace
             outSha256Hex.push_back(kHex[digest[i] & 0xF]);
         }
 
-        DrawStatusScreen("Downloading Update", label, FormatBytes(expectedSize) + " complete", 100, false);
+        DrawStatusScreen("Downloading Update", displayLabel, FormatBytes(expectedSize) + " complete", 100, false);
         return true;
     }
 
