@@ -1,4 +1,5 @@
 #include "ocr_client.hpp"
+#include "cred_store.hpp"
 #include "csvc.h"
 #include "offline_ocr.hpp"
 #include "offline_dict.hpp"
@@ -525,21 +526,7 @@ namespace CTRPluginFramework
 
     static bool OCR_SavePskToSd(const std::string &psk)
     {
-        File file;
-        if (File::Open(file, OCR_PSK_SD_PATH, File::WRITE | File::CREATE | File::TRUNCATE) == File::SUCCESS) {
-            file.Write(psk.c_str(), psk.length());
-            file.Write("\n", 1);
-            file.Close();
-            return true;
-        }
-        FILE *fp = fopen(OCR_PSK_SD_PATH, "w");
-        if (fp) {
-            fputs(psk.c_str(), fp);
-            fputc('\n', fp);
-            fclose(fp);
-            return true;
-        }
-        return false;
+        return CredStore::WriteFile(OCR_PSK_SD_PATH, "psk", psk + "\n");
     }
 
     static std::string s_ankiUser;
@@ -685,6 +672,8 @@ namespace CTRPluginFramework
         return OfflineAnki::CountQueued(OCR_OFFLINE_ANKI_PATH);
     }
 
+    static void OCR_LoadAnkiCredentials(bool allowPinPrompt = false);
+
     void OCR_SyncQueuedAnkiCards(std::string &summaryOut)
     {
         std::vector<OfflineAnki::AnkiCard> queued;
@@ -695,6 +684,10 @@ namespace CTRPluginFramework
         if (queued.empty()) {
             summaryOut = "No queued Anki cards waiting.";
             return;
+        }
+        CredStore::MaybePromptFirstTimePin();
+        if (s_ankiUser.empty() && CredStore::HasStoredFile(OCR_ANKI_SD_PATH)) {
+            OCR_LoadAnkiCredentials(true);
         }
         std::string netDiag;
         if (!OCR_EnsureNetwork(netDiag)) {
@@ -749,30 +742,13 @@ namespace CTRPluginFramework
         }
     }
 
-    static void OCR_LoadAnkiCredentials(void)
+    static void OCR_LoadAnkiCredentials(bool allowPinPrompt)
     {
         WipeStringBuffer(s_ankiPass);
         s_ankiUser.clear();
 
-        char buf[640];
-        memset(buf, 0, sizeof(buf));
-        File file;
-        if (File::Open(file, OCR_ANKI_SD_PATH, File::READ) == File::SUCCESS) {
-            u64 size = file.GetSize();
-            if (size > 0 && size < sizeof(buf)) {
-                file.Read(buf, (u32)size);
-            }
-            file.Close();
-        } else {
-            FILE *fp = fopen(OCR_ANKI_SD_PATH, "r");
-            if (fp) {
-                fread(buf, 1, sizeof(buf) - 1, fp);
-                fclose(fp);
-            }
-        }
-
-        if (buf[0] != '\0') {
-            std::string content(buf);
+        std::string content;
+        if (CredStore::ReadFile(OCR_ANKI_SD_PATH, "anki", content, allowPinPrompt) && !content.empty()) {
             size_t start = 0;
             while (start < content.length()) {
                 size_t end = content.find_first_of("\r\n", start);
@@ -799,7 +775,6 @@ namespace CTRPluginFramework
             }
             WipeStringBuffer(content);
         }
-        crypto_wipe(buf, sizeof(buf));
         if (s_ankiUser.empty() || s_ankiPass.empty()) {
             WipeStringBuffer(s_ankiPass);
             s_ankiUser.clear();
@@ -845,30 +820,10 @@ namespace CTRPluginFramework
         if (s_ankiUser.empty() || s_ankiPass.empty()) {
             WipeStringBuffer(s_ankiPass);
             s_ankiUser.clear();
-            if (File::Remove(OCR_ANKI_SD_PATH) == File::SUCCESS) {
-                ok = true;
-            } else {
-                FILE *fp = fopen(OCR_ANKI_SD_PATH, "w");
-                if (fp) {
-                    fclose(fp);
-                    ok = true;
-                }
-            }
+            ok = CredStore::RemoveFile(OCR_ANKI_SD_PATH);
         } else {
             std::string cfg = "user=" + s_ankiUser + "\npass=" + s_ankiPass + "\n";
-            File file;
-            if (File::Open(file, OCR_ANKI_SD_PATH, File::WRITE | File::CREATE | File::TRUNCATE) == File::SUCCESS) {
-                file.Write(cfg.c_str(), cfg.length());
-                file.Close();
-                ok = true;
-            } else {
-                FILE *fp = fopen(OCR_ANKI_SD_PATH, "w");
-                if (fp) {
-                    fputs(cfg.c_str(), fp);
-                    fclose(fp);
-                    ok = true;
-                }
-            }
+            ok = CredStore::WriteFile(OCR_ANKI_SD_PATH, "anki", cfg);
             WipeStringBuffer(cfg);
         }
 
@@ -881,6 +836,9 @@ namespace CTRPluginFramework
     std::string OCR_GetAnkiCredentialsLabel(void)
     {
         if (s_ankiUser.empty() || s_ankiPass.empty()) {
+            if (CredStore::IsPinLocked() && CredStore::HasStoredFile(OCR_ANKI_SD_PATH)) {
+                return "Locked (PIN)";
+            }
             return "Server Default";
         }
         if (s_ankiUser.size() > 24) {
@@ -891,14 +849,29 @@ namespace CTRPluginFramework
 
     bool OCR_OpenAnkiCredentialsDialog(void)
     {
+        CredStore::MaybePromptFirstTimePin();
+        if (s_ankiUser.empty() && CredStore::HasStoredFile(OCR_ANKI_SD_PATH)) {
+            OCR_LoadAnkiCredentials(true);
+        }
+
         std::string statusLine = (!s_ankiUser.empty() && !s_ankiPass.empty())
             ? ("Current: " + s_ankiUser)
-            : "Current: Server Default";
+            : ((CredStore::IsPinLocked() && CredStore::HasStoredFile(OCR_ANKI_SD_PATH))
+                ? "Current: Locked (PIN)"
+                : "Current: Server Default");
         std::vector<std::string> opts = {
             "Set AnkiWeb Login",
-            "Clear (Use Server Default)",
-            "Cancel"
+            "Clear (Use Server Default)"
         };
+        bool pinOn = CredStore::IsPinEnabled();
+        if (pinOn) {
+            opts.push_back("Change Credential PIN");
+            opts.push_back("Disable Credential PIN");
+        } else {
+            opts.push_back("Enable Credential PIN");
+        }
+        opts.push_back("Cancel");
+
         Keyboard menuKbd("AnkiWeb Account Settings\n" + statusLine, opts);
         menuKbd.CanAbort(true);
         int choice = menuKbd.Open();
@@ -939,6 +912,12 @@ namespace CTRPluginFramework
             bool live = (s_activeSessionSock >= 0 && s_activeSessionTx != nullptr);
             OCR_SaveAnkiCredentials("", "");
             OSD::Notify(live ? "Session reset to server default Anki!" : "AnkiWeb login cleared (server default)", Color::Yellow);
+            return true;
+        } else if (choice == 2) {
+            CredStore::ConfigurePinInteractive(false);
+            return true;
+        } else if (pinOn && choice == 3) {
+            CredStore::DisablePinInteractive();
             return true;
         }
         return false;
@@ -1454,7 +1433,7 @@ namespace CTRPluginFramework
 
         // Defer NDMU/AC locking until the game finishes nnMain boot and begins rendering frames
         OCR_LoadConfig();
-        OCR_LoadAnkiCredentials();
+        OCR_LoadAnkiCredentials(true);
         OCR_LoadAnkiModeConfig();
         OCR_InitKeyBindings();
         OCR_LoadOfflineModePref();
@@ -1584,6 +1563,7 @@ namespace CTRPluginFramework
         OCR_UnlockNetwork();
         WipeStringBuffer(s_ankiPass);
         s_ankiUser.clear();
+        CredStore::LockSession();
         OCR_FreeSessionBuffers();
         OfflineOcr::ShutdownThreads();
     }
@@ -1596,33 +1576,23 @@ namespace CTRPluginFramework
 
     static size_t OCR_LoadPskFromSd(char *out_psk, size_t max_len)
     {
-        File file;
-        if (File::Open(file, OCR_PSK_SD_PATH, File::READ) != File::SUCCESS) {
-            FILE *fp = fopen(OCR_PSK_SD_PATH, "r");
-            if (!fp) return 0;
-            size_t n = fread(out_psk, 1, max_len - 1, fp);
-            fclose(fp);
-            if (n == 0) return 0;
-            out_psk[n] = '\0';
-        } else {
-            u64 fileSize = file.GetSize();
-            if (fileSize == 0 || fileSize >= max_len) {
-                file.Close();
-                return 0;
-            }
-            if (file.Read(out_psk, (u32)fileSize) != File::SUCCESS) {
-                file.Close();
-                return 0;
-            }
-            out_psk[fileSize] = '\0';
-            file.Close();
+        if (!out_psk || max_len == 0) return 0;
+        std::string plain;
+        if (!CredStore::ReadFile(OCR_PSK_SD_PATH, "psk", plain, true)) {
+            return 0;
         }
-
-        // Strip trailing whitespace, CR, LF
-        size_t len = strlen(out_psk);
-        while (len > 0 && (out_psk[len - 1] == '\r' || out_psk[len - 1] == '\n' ||
-                           out_psk[len - 1] == ' '  || out_psk[len - 1] == '\t')) {
-            out_psk[--len] = '\0';
+        while (!plain.empty() && (plain.back() == '\r' || plain.back() == '\n' ||
+                                  plain.back() == ' '  || plain.back() == '\t')) {
+            plain.pop_back();
+        }
+        size_t len = std::min(plain.size(), max_len - 1);
+        if (len > 0) {
+            std::memcpy(out_psk, plain.data(), len);
+        }
+        out_psk[len] = '\0';
+        if (!plain.empty()) {
+            crypto_wipe(&plain[0], plain.size());
+            plain.clear();
         }
         return len;
     }
@@ -4566,7 +4536,7 @@ namespace CTRPluginFramework
         } else {
         // Ensure server endpoints and PSK are configured on SD card
         OCR_LoadConfig();
-        OCR_LoadAnkiCredentials();
+        OCR_LoadAnkiCredentials(true);
         char testPsk[OCR_PSK_MAX_LEN];
         size_t pskLen = OCR_LoadPskFromSd(testPsk, sizeof(testPsk));
         crypto_wipe(testPsk, sizeof(testPsk));
