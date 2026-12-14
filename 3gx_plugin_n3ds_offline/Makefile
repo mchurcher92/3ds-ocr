@@ -105,7 +105,7 @@ $(TOPDIR)/ocr_payload.elf: $(OUTPUT).elf $(PAYLOAD_OBJS) $(TOPDIR)/payload.ld
 	if [ "$$PBASE" = "0x" ] || [ "$$PEND" = "0x" ]; then echo "ERROR: __payload_arena symbols not found"; exit 1; fi; \
 	ASIZE=$$(( $$PEND - $$PBASE )); \
 	echo "Payload arena base: $$PBASE (size: $$ASIZE bytes)"; \
-	if [ $$ASIZE -ne 1572864 ]; then echo "ERROR: Arena size $$ASIZE != 1572864!"; exit 1; fi; \
+	if [ $$ASIZE -ne 786432 ]; then echo "ERROR: Arena size $$ASIZE != 786432!"; exit 1; fi; \
 	$(LD) -T $(TOPDIR)/payload.ld -Wl,--defsym=PAYLOAD_BASE=$$PBASE $(ARCH) -Os -nostartfiles \
 		-Wl,--gc-sections,--strip-discarded,--strip-debug \
 		-Wl,--just-symbols=$(OUTPUT).elf $(PAYLOAD_OBJS) $(LIBPATHS) -lstdc++ -lm -lc -lgcc -o $@
@@ -116,8 +116,8 @@ $(TOPDIR)/ocr_payload.bin: $(TOPDIR)/ocr_payload.elf
 	@PSTART=0x$$(arm-none-eabi-nm $< | awk '$$3 == "__payload_load_addr" {print $$1}'); \
 	PBSS=0x$$(arm-none-eabi-nm $< | awk '$$3 == "__payload_bss_end" {print $$1}'); \
 	TOTAL=$$(( $$PBSS - $$PSTART )); \
-	echo "Payload total footprint (image + bss): $$TOTAL bytes (limit 1572864)"; \
-	if [ $$TOTAL -gt 1572864 ]; then echo "ERROR: Payload exceeds 1.5 MiB arena!"; exit 1; fi; \
+	echo "Payload total footprint (image + bss): $$TOTAL bytes (limit 786432)"; \
+	if [ $$TOTAL -gt 786432 ]; then echo "ERROR: Payload exceeds 768 KiB arena!"; exit 1; fi; \
 	DUPES=$$(arm-none-eabi-nm --defined-only $< | awk '$$2 != "A" && $$2 != "a" {print $$3}' | grep -E '^(malloc|free|_impure_ptr|SOCU_handle)$$' || true); \
 	if [ -n "$$DUPES" ]; then echo "ERROR: Duplicate runtime symbols in payload: $$DUPES"; exit 1; fi
 

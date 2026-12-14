@@ -2945,8 +2945,8 @@ bool RunPreprocessed(const float *nchw, int width, const LoadedModel &model,
 
             const int hout = (curH + 2 * ph - kh) / sh + 1;
             const int wout = (curW + 2 * pw - kw) / sw + 1;
-            if (hout <= 0 || wout <= 0 ||
-                (uint64_t)cout * (uint64_t)hout * (uint64_t)wout > (uint64_t)maxActFloats) {
+            const uint64_t outElems = (uint64_t)cout * (uint64_t)hout * (uint64_t)wout;
+            if (hout <= 0 || wout <= 0 || outElems > (8ULL * 1024ULL * 1024ULL)) {
                 err = "Invalid conv output dimensions";
                 return false;
             }
@@ -2975,6 +2975,14 @@ bool RunPreprocessed(const float *nchw, int width, const LoadedModel &model,
                 const size_t needSlot1 = (size_t)cout * (size_t)hout * (size_t)wout;
                 if (slot1.size() < needSlot1) { std::vector<float>().swap(slot1); slot1.resize(needSlot1); }
                 convOut = slot1.data();
+            } else {
+                const uint64_t capElems = (outLayout == LAY_S16_CHW)
+                    ? (uint64_t)maxActFloats * 2ULL
+                    : (outLayout == LAY_F32_CHW ? (uint64_t)maxActFloats : outElems);
+                if (outElems > capElems) {
+                    err = "Invalid conv output dimensions";
+                    return false;
+                }
             }
 
             if (opType == OP_CONV_S16) {
