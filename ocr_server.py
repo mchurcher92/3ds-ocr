@@ -4823,6 +4823,7 @@ class JapaneseOCRDictionaryPipeline:
 
             pos1 = getattr(node.feature, "pos1", "") or ""
             pos2 = getattr(node.feature, "pos2", "") or ""
+            cType = getattr(node.feature, "cType", "") or ""
             cForm = getattr(node.feature, "cForm", "") or ""
             raw_lemma = getattr(node.feature, "lemma", None) or ""
             if "-" in raw_lemma:
@@ -5051,12 +5052,22 @@ class JapaneseOCRDictionaryPipeline:
                     orth_l = getattr(node.feature, "orthBase", None) or raw_l or surf
                     if "-" in orth_l:
                         orth_l = orth_l.split("-")[0]
-                    if (
-                        pos1 == "動詞"
-                        and orth_l.endswith(("せる", "させる"))
-                        and not raw_l.endswith(("せる", "させる"))
-                    ):
-                        init_steps.append("causative")
+                    if pos1 == "動詞" and orth_l != raw_l:
+                        _POT_MAP = {
+                            "える": "う", "ける": "く", "げる": "ぐ",
+                            "せる": "す", "てる": "つ", "ねる": "ぬ",
+                            "べる": "ぶ", "める": "む", "れる": "る",
+                        }
+                        if (
+                            len(orth_l) >= 2
+                            and orth_l[-2:] in _POT_MAP
+                            and raw_l.endswith(_POT_MAP[orth_l[-2:]])
+                            and orth_l[:-2] == raw_l[:-1]
+                            and cType.startswith("下一段")
+                        ):
+                            init_steps.append("potential")
+                        elif orth_l.endswith(("せる", "させる")) and not raw_l.endswith(("せる", "させる")):
+                            init_steps.append("causative")
 
                     if cForm.startswith("命令形"):
                         init_steps.append("imperative")
