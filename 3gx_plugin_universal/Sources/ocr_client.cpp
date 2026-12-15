@@ -4657,15 +4657,13 @@ namespace CTRPluginFramework
             offlineDict.LoadUserDictsForTitle(OCR_OFFLINE_USER_DICT_DIR, Process::GetTitleID());
             localKanjiReady = true;
         } else {
-            if (s_runtimeProfile != 2) {
-                std::string kErr;
-                if (offlineDict.OpenKanjiOnly(OCR_OFFLINE_KANJI_PATH, kErr) &&
-                    offlineFont.Open(OCR_OFFLINE_FONT_PATH, kErr)) {
-                    localKanjiReady = true;
-                } else {
-                    offlineDict.Close();
-                    offlineFont.Close();
-                }
+            std::string kErr;
+            if (offlineDict.OpenKanjiOnly(OCR_OFFLINE_KANJI_PATH, kErr) &&
+                offlineFont.Open(OCR_OFFLINE_FONT_PATH, kErr)) {
+                localKanjiReady = true;
+            } else {
+                offlineDict.Close();
+                offlineFont.Close();
             }
         // Ensure server endpoints and PSK are configured on SD card
         OCR_LoadConfig();

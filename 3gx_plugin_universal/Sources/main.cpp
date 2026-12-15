@@ -14,6 +14,7 @@ namespace CTRPluginFramework
 {
     static constexpr uint32_t kDynamicPayloadBase = 0x07300000u;
     static bool s_payloadArenaMapped = false;
+    static bool s_initialLoadAttempted = false;
 
     static const OcrPayload::PayloadApi *s_api = nullptr;
     static std::atomic<bool> s_payloadActive{false};
@@ -286,8 +287,24 @@ namespace CTRPluginFramework
         return true;
     }
 
+    static void TryInitialPayloadLoad(void)
+    {
+        if (s_initialLoadAttempted) return;
+        s_initialLoadAttempted = true;
+        std::string loadErr;
+        if (!LoadPayloadFromSd(OcrPayload::kPayloadSdPath, loadErr)) {
+            std::string bakErr;
+            if (!LoadPayloadFromSd(OcrPayload::kPayloadSdBakPath, bakErr)) {
+                OSD::Notify("OCR payload missing/invalid: " + loadErr, Color::Red);
+            }
+        }
+    }
+
     static bool EnsurePayloadReady(void)
     {
+        if (!s_api && !s_initialLoadAttempted) {
+            TryInitialPayloadLoad();
+        }
         if (s_api) return true;
         std::string msg = "OCR payload is not loaded.\n\nPath: " + std::string(OcrPayload::kPayloadSdPath);
         if (!s_lastLoadError.empty()) {
@@ -299,6 +316,12 @@ namespace CTRPluginFramework
 
     static void Host_UpdateFrame(void)
     {
+        if (!s_initialLoadAttempted) {
+            static int s_bootFrames = 0;
+            if (++s_bootFrames >= 60) {
+                TryInitialPayloadLoad();
+            }
+        }
         if (s_payloadActive.load(std::memory_order_acquire) && s_api) {
             s_api->UpdateFrame();
         }
@@ -559,14 +582,6 @@ namespace CTRPluginFramework
     int main(void)
     {
         (void)Host_GetKeepTable();
-
-        std::string loadErr;
-        if (!LoadPayloadFromSd(OcrPayload::kPayloadSdPath, loadErr)) {
-            std::string bakErr;
-            if (!LoadPayloadFromSd(OcrPayload::kPayloadSdBakPath, bakErr)) {
-                OSD::Notify("OCR payload missing/invalid: " + loadErr, Color::Red);
-            }
-        }
 
         Process::SetProcessEventCallback(OnProcessEvent);
 
