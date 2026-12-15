@@ -298,11 +298,21 @@ static void SaveUpdateState(const std::map<std::string, std::string> &st)
 static mbedtls_x509_crt s_caCert;
 static mbedtls_entropy_context s_entropy;
 static mbedtls_ctr_drbg_context s_ctrDrbg;
+static LightLock s_drbgLock;
 static bool s_tlsGlobalInited = false;
+
+static int LockedDrbgRandom(void *p_rng, unsigned char *output, size_t output_len)
+{
+    LightLock_Lock(&s_drbgLock);
+    int r = mbedtls_ctr_drbg_random(p_rng, output, output_len);
+    LightLock_Unlock(&s_drbgLock);
+    return r;
+}
 
 static bool InitTlsGlobals(std::string &err)
 {
     if (s_tlsGlobalInited) return true;
+    LightLock_Init(&s_drbgLock);
     mbedtls_x509_crt_init(&s_caCert);
     mbedtls_entropy_init(&s_entropy);
     mbedtls_ctr_drbg_init(&s_ctrDrbg);
@@ -414,7 +424,7 @@ struct TlsConn {
         }
         mbedtls_ssl_conf_authmode(&conf, MBEDTLS_SSL_VERIFY_REQUIRED);
         mbedtls_ssl_conf_ca_chain(&conf, &s_caCert, nullptr);
-        mbedtls_ssl_conf_rng(&conf, mbedtls_ctr_drbg_random, &s_ctrDrbg);
+        mbedtls_ssl_conf_rng(&conf, LockedDrbgRandom, &s_ctrDrbg);
         mbedtls_ssl_conf_read_timeout(&conf, 20000);
 
         if (mbedtls_ssl_setup(&ssl, &conf) != 0 ||
@@ -663,6 +673,7 @@ struct RingSlot {
     size_t len{0};
     u64 chunkIdx{0};
     bool ready{false};
+    bool inUse{false};
 };
 
 struct WorkerCtx {
@@ -678,6 +689,7 @@ struct WorkerCtx {
     std::atomic<bool> *failed{nullptr};
     std::atomic<bool> *cancel{nullptr};
 
+    u64 *nextWriteIdx{nullptr};
     RingSlot *slots{nullptr};
     LightLock *ringLock{nullptr};
     LightEvent *slotFreed{nullptr};
@@ -691,8 +703,10 @@ struct WorkerCtx {
 static bool DownloadRangeIntoBuffer(const std::string &url, u64 startByte, u64 endByte,
                                     u8 *dst, size_t expectedLen,
                                     std::atomic<u64> *bytesDone, std::atomic<bool> *cancel,
+                                    size_t &outBytesAdded,
                                     char *outCipher, size_t outCipherLen, std::string &err)
 {
+    outBytesAdded = 0;
     std::string curUrl = url;
     for (int redir = 0; redir < 4; ++redir) {
         std::string host, port, path;
@@ -740,6 +754,7 @@ static bool DownloadRangeIntoBuffer(const std::string &url, u64 startByte, u64 e
             size_t take = std::min(body.size(), expectedLen);
             std::memcpy(dst, body.data(), take);
             got += take;
+            outBytesAdded += take;
             if (bytesDone) bytesDone->fetch_add(take, std::memory_order_relaxed);
         }
         while (got < expectedLen) {
@@ -751,6 +766,7 @@ static bool DownloadRangeIntoBuffer(const std::string &url, u64 startByte, u64 e
             int r = mbedtls_ssl_read(&conn.ssl, dst + got, want);
             if (r > 0) {
                 got += (size_t)r;
+                outBytesAdded += (size_t)r;
                 if (bytesDone) bytesDone->fetch_add((u64)r, std::memory_order_relaxed);
             } else if (r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE) {
                 continue;
@@ -778,32 +794,38 @@ static void RangeWorkerMain(void *arg)
         size_t expect = (size_t)(endB - startB + 1);
         int slotIdx = (int)(cIdx % (u64)w->numStreams);
 
-        // Wait until slot is free
+        // Wait until slot is free AND this chunk is within the active ring window
         for (;;) {
             if (w->failed->load(std::memory_order_acquire) || w->cancel->load(std::memory_order_acquire)) return;
             LightLock_Lock(w->ringLock);
-            bool isFree = !w->slots[slotIdx].ready;
+            bool canClaim = !w->slots[slotIdx].inUse && !w->slots[slotIdx].ready &&
+                            cIdx < (*w->nextWriteIdx + (u64)w->numStreams);
+            if (canClaim) {
+                w->slots[slotIdx].inUse = true;
+            }
             LightLock_Unlock(w->ringLock);
-            if (isFree) break;
-            LightEvent_Wait(w->slotFreed);
+            if (canClaim) break;
+            LightEvent_WaitTimeout(w->slotFreed, 20000000ULL);
         }
 
         bool ok = false;
         std::string lastErr;
         for (int attempt = 0; attempt < 3 && !ok; ++attempt) {
             if (w->failed->load(std::memory_order_acquire) || w->cancel->load(std::memory_order_acquire)) return;
-            u64 before = w->bytesDone->load(std::memory_order_relaxed);
+            size_t added = 0;
             ok = DownloadRangeIntoBuffer(w->url, startB, endB,
                                          w->slots[slotIdx].buf, expect,
-                                         w->bytesDone, w->cancel,
+                                         w->bytesDone, w->cancel, added,
                                          w->cipher, sizeof(w->cipher), lastErr);
             if (!ok) {
-                u64 after = w->bytesDone->load(std::memory_order_relaxed);
-                if (after > before) w->bytesDone->fetch_sub(after - before, std::memory_order_relaxed);
+                if (added > 0) w->bytesDone->fetch_sub((u64)added, std::memory_order_relaxed);
                 svcSleepThread(200000000ULL);
             }
         }
         if (!ok) {
+            LightLock_Lock(w->ringLock);
+            w->slots[slotIdx].inUse = false;
+            LightLock_Unlock(w->ringLock);
             w->err = lastErr;
             w->failed->store(true, std::memory_order_release);
             LightEvent_Signal(w->slotReady);
@@ -945,6 +967,7 @@ static bool DownloadAndVerifyFile(const std::string &url, const std::string &lab
         LightEvent_Init(&slotFreed, RESET_ONESHOT);
         LightEvent_Init(&slotReady, RESET_ONESHOT);
 
+        u64 nextWriteIdx = 0;
         std::vector<WorkerCtx> workers((size_t)numStreams);
         for (int i = 0; i < numStreams; ++i) {
             workers[i].id = i;
@@ -957,6 +980,7 @@ static bool DownloadAndVerifyFile(const std::string &url, const std::string &lab
             workers[i].bytesDone = &bytesDone;
             workers[i].failed = &failed;
             workers[i].cancel = &cancel;
+            workers[i].nextWriteIdx = &nextWriteIdx;
             workers[i].slots = slots.data();
             workers[i].ringLock = &ringLock;
             workers[i].slotFreed = &slotFreed;
@@ -968,18 +992,29 @@ static bool DownloadAndVerifyFile(const std::string &url, const std::string &lab
             }
         }
 
-        u64 nextWriteIdx = 0;
         u64 lastUiTick = 0;
         u64 winStartTick = tStart;
         u64 winStartBytes = 0;
         double smoothKBs = 0.0;
 
-        while (nextWriteIdx < totalChunks && !failed.load(std::memory_order_acquire)) {
-            int slotIdx = (int)(nextWriteIdx % (u64)numStreams);
+        while (!failed.load(std::memory_order_acquire) && !cancel.load(std::memory_order_acquire)) {
+            hidScanInput();
+            if (hidKeysDown() & KEY_B) {
+                cancel.store(true, std::memory_order_release);
+                err = "Cancelled";
+                break;
+            }
+            u64 curWriteIdx = 0;
             bool haveChunk = false;
             size_t writeLen = 0;
             LightLock_Lock(&ringLock);
-            if (slots[slotIdx].ready && slots[slotIdx].chunkIdx == nextWriteIdx) {
+            curWriteIdx = nextWriteIdx;
+            if (curWriteIdx >= totalChunks) {
+                LightLock_Unlock(&ringLock);
+                break;
+            }
+            int slotIdx = (int)(curWriteIdx % (u64)numStreams);
+            if (slots[slotIdx].ready && slots[slotIdx].chunkIdx == curWriteIdx) {
                 haveChunk = true;
                 writeLen = slots[slotIdx].len;
             }
@@ -994,9 +1029,10 @@ static bool DownloadAndVerifyFile(const std::string &url, const std::string &lab
                 mbedtls_sha256_update_ret(&shaCtx, slots[slotIdx].buf, writeLen);
                 LightLock_Lock(&ringLock);
                 slots[slotIdx].ready = false;
+                slots[slotIdx].inUse = false;
+                ++nextWriteIdx;
                 LightLock_Unlock(&ringLock);
                 LightEvent_Signal(&slotFreed);
-                ++nextWriteIdx;
             } else {
                 u64 now = svcGetSystemTick();
                 if ((now - lastUiTick) > 26812300ULL * 2ULL) { // ~200ms
@@ -1018,7 +1054,7 @@ static bool DownloadAndVerifyFile(const std::string &url, const std::string &lab
             }
         }
 
-        if (failed.load(std::memory_order_acquire)) {
+        if (failed.load(std::memory_order_acquire) || cancel.load(std::memory_order_acquire)) {
             ok = false;
             cancel.store(true, std::memory_order_release);
             LightEvent_Signal(&slotFreed);
