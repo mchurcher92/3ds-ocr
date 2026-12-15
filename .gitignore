@@ -43,6 +43,14 @@ dist/
 3gx_plugin_slim/disasm.txt
 3gx_plugin_n3ds_offline/Build/
 3gx_plugin_n3ds_offline/disasm.txt
+3ds_ocr_installer/build/
+3ds_ocr_installer/*.elf
+3ds_ocr_installer/*.3dsx
+3ds_ocr_installer/*.smdh
+3ds_ocr_installer/*.map
+tools/cia_tools/
+installer/*.cia
+installer/*.3dsx
 CTRPluginFramework/Library/debug/
 CTRPluginFramework/Library/lib/
 CTRPluginFramework/Library/release/
