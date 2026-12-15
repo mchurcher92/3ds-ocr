@@ -135,18 +135,20 @@ namespace CTRPluginFramework
     static bool EnsurePayloadArenaMapped(std::string &err)
     {
         if (s_payloadArenaMapped) return true;
+        bool n3ds = false;
+        APT_CheckNew3DS(&n3ds);
+        MemOp firstOp  = n3ds ? (MemOp)(MEMOP_REGION_SYSTEM | MEMOP_ALLOC) : (MemOp)(MEMOP_REGION_APP | MEMOP_ALLOC);
+        MemOp secondOp = n3ds ? (MemOp)(MEMOP_REGION_APP | MEMOP_ALLOC)    : (MemOp)(MEMOP_REGION_SYSTEM | MEMOP_ALLOC);
         u32 out = 0;
         Result rc = svcControlMemoryUnsafe(&out, kDynamicPayloadBase, OcrPayload::kPayloadArenaSize,
-                                           (MemOp)(MEMOP_REGION_SYSTEM | MEMOP_ALLOC),
-                                           (MemPerm)(MEMPERM_READ | MEMPERM_WRITE));
+                                           firstOp, (MemPerm)(MEMPERM_READ | MEMPERM_WRITE));
         if (R_FAILED(rc) || out != kDynamicPayloadBase) {
             if (R_SUCCEEDED(rc) && out != 0) {
                 svcControlMemoryUnsafe(nullptr, out, OcrPayload::kPayloadArenaSize, MEMOP_FREE, (MemPerm)0);
             }
             out = 0;
             rc = svcControlMemoryUnsafe(&out, kDynamicPayloadBase, OcrPayload::kPayloadArenaSize,
-                                        (MemOp)(MEMOP_REGION_APP | MEMOP_ALLOC),
-                                        (MemPerm)(MEMPERM_READ | MEMPERM_WRITE));
+                                        secondOp, (MemPerm)(MEMPERM_READ | MEMPERM_WRITE));
             if (R_FAILED(rc) || out != kDynamicPayloadBase) {
                 if (R_SUCCEEDED(rc) && out != 0) {
                     svcControlMemoryUnsafe(nullptr, out, OcrPayload::kPayloadArenaSize, MEMOP_FREE, (MemPerm)0);

@@ -1358,22 +1358,14 @@ namespace CTRPluginFramework
         APT_CheckNew3DS(&n3ds);
         s_isNew3DS = n3ds;
 
-        // Probe available memory for on-board offline OCR
-        OfflineOcr::ModelBuffer probe;
+        // Detect console + memory mode via OS APPMEMTYPE (0x1FF80030) without probing RAM at boot
+        const u8 appMemType = *(const volatile u8 *)0x1FF80030;
         if (n3ds) {
-            if (probe.Alloc(4U * 1024U * 1024U, 0)) {
-                probe.Clear();
-                s_runtimeProfile = 0; // Full N3DS Mode
-            } else {
-                s_runtimeProfile = 2; // Low-Mem fallback
-            }
+            s_runtimeProfile = 0; // Full N3DS Mode
+        } else if (appMemType == 0) {
+            s_runtimeProfile = 1; // O3DS Standard Memory (Streaming)
         } else {
-            if (probe.Alloc(3U * 1024U * 1024U, 0)) {
-                probe.Clear();
-                s_runtimeProfile = 1; // O3DS Streaming Mode
-            } else {
-                s_runtimeProfile = 2; // Low-Mem Online-Only (e.g. Mode3)
-            }
+            s_runtimeProfile = 2; // O3DS Extended Memory / Mode3 (Low-Mem Online-Only)
         }
 
         if (s_runtimeProfile == 2) {
@@ -4665,13 +4657,15 @@ namespace CTRPluginFramework
             offlineDict.LoadUserDictsForTitle(OCR_OFFLINE_USER_DICT_DIR, Process::GetTitleID());
             localKanjiReady = true;
         } else {
-            std::string kErr;
-            if (offlineDict.OpenKanjiOnly(OCR_OFFLINE_KANJI_PATH, kErr) &&
-                offlineFont.Open(OCR_OFFLINE_FONT_PATH, kErr)) {
-                localKanjiReady = true;
-            } else {
-                offlineDict.Close();
-                offlineFont.Close();
+            if (s_runtimeProfile != 2) {
+                std::string kErr;
+                if (offlineDict.OpenKanjiOnly(OCR_OFFLINE_KANJI_PATH, kErr) &&
+                    offlineFont.Open(OCR_OFFLINE_FONT_PATH, kErr)) {
+                    localKanjiReady = true;
+                } else {
+                    offlineDict.Close();
+                    offlineFont.Close();
+                }
             }
         // Ensure server endpoints and PSK are configured on SD card
         OCR_LoadConfig();
