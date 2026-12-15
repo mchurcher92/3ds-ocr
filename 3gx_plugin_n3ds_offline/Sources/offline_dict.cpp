@@ -126,10 +126,12 @@ static const DeinflectRule kRules[] = {
     {"てくれた", "て", "-te kureru, past", POS_ANY, POS_V_TE},
     {"てくれない", "て", "-te kureru, negative", POS_ANY, POS_V_TE},
     {"てくれ", "て", "-te kureru, imperative", POS_ANY, POS_V_TE},
+    {"ておくれ", "て", "-te kureru, polite imperative", POS_ANY, POS_V_TE},
     {"でくれる", "で", "-te kureru", POS_ANY, POS_V_DE},
     {"でくれた", "で", "-te kureru, past", POS_ANY, POS_V_DE},
     {"でくれない", "で", "-te kureru, negative", POS_ANY, POS_V_DE},
     {"でくれ", "で", "-te kureru, imperative", POS_ANY, POS_V_DE},
+    {"でおくれ", "で", "-te kureru, polite imperative", POS_ANY, POS_V_DE},
 
     {"ている", "て", "continuous", POS_ANY, POS_V_TE},
     {"ていた", "て", "continuous, past", POS_ANY, POS_V_TE},

@@ -526,10 +526,12 @@ class JapaneseDeinflector:
             ("てくれた", "て", ["-te kureru", "past"], {"v_te"}),
             ("てくれない", "て", ["-te kureru", "negative"], {"v_te"}),
             ("てくれ", "て", ["-te kureru", "imperative"], {"v_te"}),
+            ("ておくれ", "て", ["-te kureru", "polite imperative"], {"v_te"}),
             ("でくれる", "で", ["-te kureru"], {"v_de"}),
             ("でくれた", "で", ["-te kureru", "past"], {"v_de"}),
             ("でくれない", "で", ["-te kureru", "negative"], {"v_de"}),
             ("でくれ", "で", ["-te kureru", "imperative"], {"v_de"}),
+            ("でおくれ", "で", ["-te kureru", "polite imperative"], {"v_de"}),
 
             ("ている", "て", ["continuous"], {"v_te"}),
             ("ていた", "て", ["continuous", "past"], {"v_te"}),
