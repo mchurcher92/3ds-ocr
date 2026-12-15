@@ -4493,7 +4493,12 @@ class JapaneseOCRDictionaryPipeline:
                 o_area = (ox2 - ox1) * (oy2 - oy1)
                 ov_w = max(0, min(ox2, lx2) - max(ox1, lx1))
                 ov_h = max(0, min(oy2, ly2) - max(oy1, ly1))
-                if ov_w * ov_h >= 0.70 * l_area and o_area > l_area * 1.4:
+                if (ov_w * ov_h >= 0.70 * l_area and o_area > l_area * 1.4) or (
+                    not l.is_vertical
+                    and not o.is_vertical
+                    and lh <= (oy2 - oy1) * 0.60
+                    and ov_w * ov_h >= 0.40 * l_area
+                ):
                     is_sub = True
                     break
 
@@ -4506,7 +4511,8 @@ class JapaneseOCRDictionaryPipeline:
                     v_ov_a = min(ly2, ay2) - max(ly1, ay1)
                     if v_ov_a < 0.5 * min(lh, ay2 - ay1):
                         continue
-                    if not (ax1 < lx1 < ax2):
+                    is_sliver = lh <= (ay2 - ay1) * 0.70
+                    if not (ax1 < lx1 < ax2 or (is_sliver and ax1 < lx1 <= ax2 + 4)):
                         continue
                     if (ax2 - lx1) >= (ax2 - ax1) * 0.65:
                         continue
@@ -4518,7 +4524,8 @@ class JapaneseOCRDictionaryPipeline:
                         v_ov_b = min(ly2, by2) - max(ly1, by1)
                         if v_ov_b < 0.5 * min(lh, by2 - by1):
                             continue
-                        if not (bx1 < lx2 < bx2):
+                        sliver_pair = is_sliver and (lh <= (by2 - by1) * 0.70)
+                        if not (bx1 < lx2 < bx2 or (sliver_pair and bx1 - 4 <= lx2 < bx2)):
                             continue
                         if bx1 < ax1 or (bx1 + bx2) <= (ax1 + ax2):
                             continue

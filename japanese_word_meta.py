@@ -8,8 +8,10 @@ lookup results with compact reading-type and honorific-prefix metadata.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
+import re
 import sqlite3
 import threading
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -185,6 +187,7 @@ class JapaneseWordMetaAnalyzer:
         self._kanji_readings: Dict[str, Tuple[Set[str], List[Tuple[str, str]]]] = {}
         self._attested_honorifics: Dict[Tuple[str, str], str] = {}
         self._attested_honorifics_hw: Dict[str, str] = {}
+        self._corpus_honorifics: Dict[str, str] = {}
         self._cache: Dict[Tuple[str, str, Tuple[str, ...], str], str] = {}
 
     def _ensure_loaded(self) -> None:
@@ -197,6 +200,25 @@ class JapaneseWordMetaAnalyzer:
             self._loaded = True
 
     def _load_from_db(self) -> None:
+        # Load corpus-mined honorific map if present
+        corpus_path = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)),
+            "dictionaries",
+            "corpus_honorifics.json",
+        )
+        if os.path.isfile(corpus_path):
+            try:
+                with open(corpus_path, "r", encoding="utf-8") as cf:
+                    cdata = json.load(cf)
+                if isinstance(cdata, dict):
+                    self._corpus_honorifics = {
+                        str(k): str(v)
+                        for k, v in cdata.items()
+                        if v in ("お〜", "ご〜")
+                    }
+            except Exception as cexc:
+                logger.warning("Failed to load %s: %s", corpus_path, cexc)
+
         if not self._db_path or not os.path.isfile(self._db_path):
             return
         conn: Optional[sqlite3.Connection] = None
@@ -247,16 +269,25 @@ class JapaneseWordMetaAnalyzer:
             self._kanji_readings = readings_map
 
             # 2. Load JMdict attested polite/honorific お〜/ご〜/御〜 entries
+            #    (and productive untagged お/ご/御 + base pairs sharing glosses)
             attested: Dict[Tuple[str, str], str] = {}
             attested_hw: Dict[str, str] = {}
+            untagged_cands: List[Tuple[str, str, str, str, Set[str], str]] = []
+            _gloss_stop = {
+                "the", "and", "for", "with", "from", "that", "this", "one",
+                "make", "have", "into", "about", "polite", "honorific",
+                "humble", "ones", "someone", "something", "very", "also",
+            }
             cur.execute(
                 """
                 SELECT k.text, kn.text,
                        GROUP_CONCAT(DISTINCT m.text) AS miscs,
-                       GROUP_CONCAT(DISTINCT p.text) AS poses
+                       GROUP_CONCAT(DISTINCT p.text) AS poses,
+                       GROUP_CONCAT(DISTINCT g.text) AS glosses
                 FROM Kanji k
                 JOIN Kana kn ON k.idseq = kn.idseq
                 JOIN Sense s ON s.idseq = k.idseq
+                LEFT JOIN SenseGloss g ON g.sid = s.ID
                 LEFT JOIN misc m ON m.sid = s.ID
                 LEFT JOIN pos p ON p.sid = s.ID
                 WHERE (k.text LIKE 'お%' OR k.text LIKE 'ご%' OR k.text LIKE '御%')
@@ -264,14 +295,12 @@ class JapaneseWordMetaAnalyzer:
                 GROUP BY k.text, kn.text
                 """
             )
-            for k_text, kn_text, miscs, poses in cur.fetchall():
+            for k_text, kn_text, miscs, poses, glosses in cur.fetchall():
                 if not k_text or not kn_text or len(k_text) < 2:
                     continue
                 if not _is_kanji(k_text[1]):
                     continue
                 miscs_l = (miscs or "").lower()
-                if not any(t in miscs_l for t in ("polite", "honorific", "humble")):
-                    continue
                 poses_l = (poses or "").lower()
                 if not any(
                     t in poses_l
@@ -303,8 +332,61 @@ class JapaneseWordMetaAnalyzer:
                     continue
                 if (base_hw, base_rd) in _HONORIFIC_SEMANTIC_SHIFT_BLOCKLIST:
                     continue
-                attested.setdefault((base_hw, base_rd), prefix)
-                attested_hw.setdefault(base_hw, prefix)
+
+                if any(t in miscs_l for t in ("polite", "honorific", "humble")):
+                    attested.setdefault((base_hw, base_rd), prefix)
+                    attested_hw.setdefault(base_hw, prefix)
+                else:
+                    if any(t in miscs_l for t in ("archaic", "obsolete", "vulgar", "derogatory")):
+                        continue
+                    gw = set(re.findall(r"[a-z]{3,}", (glosses or "").lower())) - _gloss_stop
+                    if gw:
+                        untagged_cands.append((base_hw, base_rd, prefix, gw))
+
+            if untagged_cands:
+                base_needed = sorted({c[0] for c in untagged_cands if (c[0], c[1]) not in attested})
+                base_entries: Dict[Tuple[str, str], Set[str]] = {}
+                for chunk_i in range(0, len(base_needed), 400):
+                    chunk = base_needed[chunk_i : chunk_i + 400]
+                    ph = ",".join("?" for _ in chunk)
+                    cur.execute(
+                        f"""
+                        SELECT k.text, kn.text,
+                               GROUP_CONCAT(DISTINCT m.text) AS miscs,
+                               GROUP_CONCAT(DISTINCT p.text) AS poses,
+                               GROUP_CONCAT(DISTINCT g.text) AS glosses
+                        FROM Kanji k
+                        JOIN Kana kn ON k.idseq = kn.idseq
+                        JOIN Sense s ON s.idseq = k.idseq
+                        LEFT JOIN SenseGloss g ON g.sid = s.ID
+                        LEFT JOIN misc m ON m.sid = s.ID
+                        LEFT JOIN pos p ON p.sid = s.ID
+                        WHERE k.text IN ({ph})
+                        GROUP BY k.text, kn.text
+                        """,
+                        chunk,
+                    )
+                    for b_hw, b_rd, b_misc, b_pos, b_gloss in cur.fetchall():
+                        b_ml = (b_misc or "").lower()
+                        b_pl = (b_pos or "").lower()
+                        if any(t in b_ml for t in ("archaic", "obsolete", "vulgar", "derogatory")):
+                            continue
+                        if not any(
+                            t in b_pl
+                            for t in ("noun", "adjectival noun", "adjective (keiyoushi)", "suru")
+                        ):
+                            continue
+                        b_gw = set(re.findall(r"[a-z]{3,}", (b_gloss or "").lower())) - _gloss_stop
+                        if b_gw:
+                            base_entries.setdefault((b_hw, _to_hiragana(b_rd)), set()).update(b_gw)
+
+                for base_hw, base_rd, prefix, gw in untagged_cands:
+                    if (base_hw, base_rd) in attested:
+                        continue
+                    b_gw = base_entries.get((base_hw, base_rd))
+                    if b_gw and (gw & b_gw):
+                        attested.setdefault((base_hw, base_rd), prefix)
+                        attested_hw.setdefault(base_hw, prefix)
 
             self._attested_honorifics = attested
             self._attested_honorifics_hw = attested_hw
@@ -656,6 +738,8 @@ class JapaneseWordMetaAnalyzer:
                 att = self._attested_honorifics.get((base_hw, base_rd))
                 if not att and not base_rd:
                     att = self._attested_honorifics_hw.get(base_hw)
+                if not att:
+                    att = self._corpus_honorifics.get(base_hw)
                 if att:
                     return _clash_safe(att)
             return ""
@@ -671,6 +755,10 @@ class JapaneseWordMetaAnalyzer:
                 att = self._attested_honorifics_hw.get(headword)
             if att:
                 return _clash_safe(att)
+
+        # Tier 2.5: Corpus-mined (Tatoeba/UniDic) お〜/ご〜 nouns & adjectives
+        if (is_noun or is_vs or is_adj_na or is_adj_i) and headword in self._corpus_honorifics:
+            return _clash_safe(self._corpus_honorifics[headword])
 
         # Tier 3: Productive 2+ kanji Kango suru-noun rule (ご〜)
         if (
