@@ -532,7 +532,7 @@ class JapaneseWordMetaAnalyzer:
         """
         if not headword:
             return ""
-        if headword[0] in ("お", "ご", "御", "オ", "ゴ"):
+        if headword[0] in ("オ", "ゴ"):
             return ""
         if reading and _has_katakana(reading):
             return ""
@@ -565,6 +565,49 @@ class JapaneseWordMetaAnalyzer:
         )
 
         rd_hira = _to_hiragana(reading) if reading else ""
+
+        if headword[0] in ("お", "ご", "御"):
+            if len(headword) < 2:
+                return ""
+            for disq in _DISQUALIFYING_TAGS:
+                if disq in lower_pos:
+                    return ""
+            if not (is_vs or is_noun or is_adj_na or is_adj_i):
+                return ""
+            base_hw = headword[1:]
+            pref = ""
+            base_rd = ""
+            if headword[0] == "お":
+                if rd_hira and not rd_hira.startswith("お"):
+                    return ""
+                pref = "お〜"
+                base_rd = rd_hira[1:] if rd_hira.startswith("お") else ""
+            elif headword[0] == "ご":
+                if rd_hira and not rd_hira.startswith("ご"):
+                    return ""
+                pref = "ご〜"
+                base_rd = rd_hira[1:] if rd_hira.startswith("ご") else ""
+            else:  # 御
+                if rd_hira.startswith("お") and not rd_hira.startswith("おん"):
+                    pref = "お〜"
+                    base_rd = rd_hira[1:]
+                elif rd_hira.startswith("ご"):
+                    pref = "ご〜"
+                    base_rd = rd_hira[1:]
+                else:
+                    return ""
+            if (base_hw, base_rd) in _HONORIFIC_SEMANTIC_SHIFT_BLOCKLIST:
+                return ""
+            if any(t in lower_pos for t in ("polite", "honorific", "humble")) and _is_kanji(base_hw[0]):
+                return pref
+            base_pref = self.classify_honorific_prefix(
+                base_hw,
+                base_rd,
+                pos_notes,
+                reading_type=reading_type,
+                jmdict_entry=None,
+            )
+            return pref if base_pref == pref else ""
 
         def _clash_safe(pref: str) -> str:
             if pref == "お〜" and rd_hira.startswith("お"):
