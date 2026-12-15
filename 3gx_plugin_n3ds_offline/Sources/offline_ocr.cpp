@@ -2974,15 +2974,22 @@ bool RunPreprocessed(const float *nchw, int width, const LoadedModel &model,
     // saveSlot==1 ops write directly to slot1. Free before grow to avoid double-allocation.
     const bool compactS16 = (!calMaxAbsOut && !model.actOutScales.empty());
     const size_t maxActFloats = (compactS16 ? (size_t)400 : (size_t)768) * (size_t)width + 1024;
+    const size_t maxActBytes = maxActFloats * sizeof(float);
     RecScratch localScratch;
     RecScratch &sc = scratch ? *scratch : localScratch;
-    if (sc.bufA.size() < maxActFloats) { std::vector<float>().swap(sc.bufA); sc.bufA.resize(maxActFloats); }
-    if (sc.bufB.size() < maxActFloats) { std::vector<float>().swap(sc.bufB); sc.bufB.resize(maxActFloats); }
-    std::vector<float> &slot1 = sc.slot1;
+    if (sc.bufA.size() < maxActBytes && !sc.bufA.Alloc(maxActBytes, 0)) {
+        err = "Out of memory for OCR activation buffer A";
+        return false;
+    }
+    if (sc.bufB.size() < maxActBytes && !sc.bufB.Alloc(maxActBytes, 0)) {
+        err = "Out of memory for OCR activation buffer B";
+        return false;
+    }
+    ModelBuffer &slot1 = sc.slot1;
     std::vector<float> &slot2 = sc.slot2;
 
-    float *curPtr = sc.bufA.data();
-    float *nxtPtr = sc.bufB.data();
+    float *curPtr = (float *)sc.bufA.data();
+    float *nxtPtr = (float *)sc.bufB.data();
     TensorLayout curLayout = LAY_F32_CHW;
     float curScale = 0.0f;
     int curC = 3, curH = 48, curW = width;
@@ -3062,9 +3069,12 @@ bool RunPreprocessed(const float *nchw, int width, const LoadedModel &model,
 
             float *convOut = nxtPtr;
             if (saveSlot == 1) {
-                const size_t needSlot1 = (size_t)cout * (size_t)hout * (size_t)wout;
-                if (slot1.size() < needSlot1) { std::vector<float>().swap(slot1); slot1.resize(needSlot1); }
-                convOut = slot1.data();
+                const size_t needSlot1Bytes = (size_t)cout * (size_t)hout * (size_t)wout * sizeof(float);
+                if (slot1.size() < needSlot1Bytes && !slot1.Alloc(needSlot1Bytes, 0)) {
+                    err = "Out of memory for OCR slot1 buffer";
+                    return false;
+                }
+                convOut = (float *)slot1.data();
             } else {
                 const uint64_t capElems = (outLayout == LAY_S16_CHW)
                     ? (uint64_t)maxActFloats * 2ULL
@@ -3092,8 +3102,8 @@ bool RunPreprocessed(const float *nchw, int width, const LoadedModel &model,
                           curLayout, curScale, outLayout, outScale, inS16, outS16);
             }
             if (saveSlot == 1) {
-                curPtr = slot1.data();
-                nxtPtr = sc.bufA.data();
+                curPtr = (float *)slot1.data();
+                nxtPtr = (float *)sc.bufA.data();
                 slot1C = cout; slot1H = hout; slot1W = wout;
             } else if (outLayout != LAY_S16_HWC) {
                 std::swap(curPtr, nxtPtr);
@@ -3116,7 +3126,7 @@ bool RunPreprocessed(const float *nchw, int width, const LoadedModel &model,
                 nxtPtr[c] = s * invHW;
             }
             curPtr = nxtPtr;
-            nxtPtr = (curPtr == sc.bufA.data()) ? sc.bufB.data() : sc.bufA.data();
+            nxtPtr = (curPtr == (float *)sc.bufA.data()) ? (float *)sc.bufB.data() : (float *)sc.bufA.data();
             curH = 1; curW = 1;
         } else if (opType == OP_MUL_SLOT) {
             const int hw = slot1H * slot1W;
@@ -3135,7 +3145,7 @@ bool RunPreprocessed(const float *nchw, int width, const LoadedModel &model,
             }
             if (nextIs1x1) {
                 uint64_t tQuant0 = prof ? NowTicks() : 0;
-                float maxAbs = ComputeMulMaxAbs(slot1.data(), curPtr, slot1C, hw, allowDualCore ? helperCore : -1);
+                float maxAbs = ComputeMulMaxAbs((const float *)slot1.data(), curPtr, slot1C, hw, allowDualCore ? helperCore : -1);
                 const float xScale = maxAbs / 2048.0f;
                 const float invXScale = 2048.0f / maxAbs;
                 if (prof) prof->quantMaxAbsTicks += NowTicks() - tQuant0;
@@ -3148,7 +3158,7 @@ bool RunPreprocessed(const float *nchw, int width, const LoadedModel &model,
                 if (sc.inHwc.size() < needHwc) { std::vector<int16_t>().swap(sc.inHwc); sc.inHwc.resize(needHwc); }
 
                 std::atomic<int> nextP(0);
-                MulQuantTransposeArgs mqArgs{slot1.data(), chScale.data(), sc.inHwc.data(), slot1C, cinPad, hw, hw, &nextP, 32};
+                MulQuantTransposeArgs mqArgs{(const float *)slot1.data(), chScale.data(), sc.inHwc.data(), slot1C, cinPad, hw, hw, &nextP, 32};
                 uint64_t tQt0 = prof ? NowTicks() : 0;
                 uint64_t tQtWait = 0;
 #ifdef __3DS__
@@ -3176,11 +3186,11 @@ bool RunPreprocessed(const float *nchw, int width, const LoadedModel &model,
                 curLayout = LAY_S16_HWC;
                 curScale = xScale;
                 curC = slot1C; curH = slot1H; curW = slot1W;
-                std::vector<float>().swap(slot1);
+                slot1.Clear();
             } else {
                 for (int c = 0; c < slot1C; ++c) {
                     const float s = curPtr[c];
-                    const float *src = slot1.data() + (size_t)c * hw;
+                    const float *src = (const float *)slot1.data() + (size_t)c * hw;
                     float *dst = nxtPtr + (size_t)c * hw;
                     for (int i = 0; i < hw; ++i) dst[i] = src[i] * s;
                 }
@@ -3188,7 +3198,7 @@ bool RunPreprocessed(const float *nchw, int width, const LoadedModel &model,
                 curLayout = LAY_F32_CHW;
                 curScale = 0.0f;
                 curC = slot1C; curH = slot1H; curW = slot1W;
-                std::vector<float>().swap(slot1);
+                slot1.Clear();
             }
         } else if (opType == OP_AVGPOOL) {
             uint8_t kh = buf[pos], kw = buf[pos + 1], sh = buf[pos + 2], sw = buf[pos + 3], saveSlot = buf[pos + 4];

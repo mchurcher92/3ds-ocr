@@ -86,9 +86,9 @@ struct LoadedDetModel {
 };
 
 struct RecScratch {
-    std::vector<float> bufA;
-    std::vector<float> bufB;
-    std::vector<float> slot1;
+    ModelBuffer bufA;
+    ModelBuffer bufB;
+    ModelBuffer slot1;
     std::vector<float> slot2;
     std::vector<float> nchw;
     std::vector<int16_t> inHwc;
