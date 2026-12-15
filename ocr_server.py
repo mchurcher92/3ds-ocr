@@ -5949,6 +5949,12 @@ class JapaneseOCRDictionaryPipeline:
             p_jp = str(cfg.get("player_name", "") or "").strip()
             p_en = str(cfg.get("player_english_name", "") or "").strip()
 
+            # Process longer spans before shorter spans so full auxiliary chains
+            # (e.g. 'ひかりかがやいておくれ') claim `seen_idseq` ahead of shorter
+            # morphological stems (e.g. 'ひかりかがやいて'), while preserving
+            # relative priority on equal spans and keeping alt_surface last.
+            candidates.sort(key=lambda c: (c[8] is not None, c[4], -(c[5] - c[4])))
+
             for query_term, reading_hint, kanji_hint, p_hint, s_idx, e_idx, c_steps, r_pos, alt_surface in candidates:
                 matched_surface = alt_surface or full_text[s_idx:e_idx]
                 word_bboxes = [
