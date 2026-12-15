@@ -1,0 +1,27 @@
+Author: ""
+
+Version: # Plugin version
+    Major: 1
+    Minor: 0
+    Revision: 0
+
+Targets: # Low TitleId of games which are compatibles with this plugin (0 for all)
+
+Title: Japanese OCR & Translation (Universal)
+
+Summary: Universal 2MiB Auto-Detect Offline + Online Japanese OCR Plugin
+
+Description: |
+  Real-time screen capture, on-board offline OCR + JMdict/Kanjidic lookup,
+  and optional PC server translation client with runtime console/memory detection.
+  Features:
+    - Direct hotkey activation (R + Start + Select)
+    - Auto-detects N3DS Full, O3DS Streaming, or Low-Memory Online-Only mode
+    - Single word lookup & 2-point box glossing / translation
+    - Offline Anki queue + optional online PC OCR server mode
+
+Compatibility: Any
+
+MemorySize: 2MiB
+
+UsePrivateMemory: false
