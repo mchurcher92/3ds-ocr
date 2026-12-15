@@ -5357,6 +5357,8 @@ namespace CTRPluginFramework
         s_activeSessionTx = &tx_stream;
 
         // 6. Interactive Modal Loop
+        u64 lastLoopTick = svcGetSystemTick();
+        float cpadFracX = 0.0f, cpadFracY = 0.0f;
         while (true) {
             if (OCR_ShouldAbortForSleep()) {
                 break;
@@ -5483,11 +5485,27 @@ namespace CTRPluginFramework
             int newX = curX, newY = curY;
             bool moved = false;
 
+            u64 nowTick = svcGetSystemTick();
+            float dtScale = (float)(nowTick - lastLoopTick) / (268123.0f * 16.667f);
+            lastLoopTick = nowTick;
+            dtScale = std::max(0.5f, std::min(3.0f, dtScale));
+
             shortVector cpad = Controller::GetCirclePadPosition();
             if (abs(cpad.x) > CPAD_DEADZONE || abs(cpad.y) > CPAD_DEADZONE) {
-                newX += cpad.x / CPAD_SPEED_DIV;
-                newY -= cpad.y / CPAD_SPEED_DIV;
-                moved = true;
+                cpadFracX += ((float)cpad.x / (float)CPAD_SPEED_DIV) * dtScale;
+                cpadFracY -= ((float)cpad.y / (float)CPAD_SPEED_DIV) * dtScale;
+                int dx = (int)cpadFracX;
+                int dy = (int)cpadFracY;
+                cpadFracX -= (float)dx;
+                cpadFracY -= (float)dy;
+                if (dx != 0 || dy != 0) {
+                    newX += dx;
+                    newY += dy;
+                    moved = true;
+                }
+            } else {
+                cpadFracX = 0.0f;
+                cpadFracY = 0.0f;
             }
 
             // D-Pad fine-stepping if not navigating popup

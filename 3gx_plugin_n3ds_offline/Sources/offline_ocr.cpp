@@ -611,7 +611,7 @@ static void DispatchHelpers(int effCore, void (*fn)(void *), void *arg,
         3,
         1
     };
-    const int prio = (effCore == 0) ? 0x32 : 0x30;
+    const int prio = (effCore == 0) ? 0x3C : 0x30;
     for (int i = 0; i < 3; ++i) {
         int c = candidates[i];
         if (!ProbeCoreSchedulable(c)) continue;
@@ -3413,7 +3413,7 @@ bool RunPreprocessed(const float *nchw, int width, const LoadedModel &model,
             if (effCore >= 0 && od >= 256) {
                 std::atomic<uint32_t> nextO(0);
                 const int candidates[3] = { (effCore == 0) ? 0 : 2, 3, 1 };
-                const int prio = (effCore == 0) ? 0x32 : 0x30;
+                const int prio = (effCore == 0) ? 0x3C : 0x30;
                 std::vector<float> wLogits[3];
                 std::vector<uint32_t> wIds[3];
                 CtcRangeArgs workerCtc[3];
