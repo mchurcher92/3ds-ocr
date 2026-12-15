@@ -27,6 +27,11 @@
 
 #include "github_ca_bundle.hpp"
 
+extern "C" {
+    u32 __ctru_heap_size = 0x01000000;        // 16 MiB app heap
+    u32 __ctru_linear_heap_size = 0x00400000; // 4 MiB linear heap (instead of 32 MiB default)
+}
+
 namespace {
 
 static const char *kRepoApiUrl      = "https://api.github.com/repos/mchurcher92/3ds-ocr/releases";
@@ -38,15 +43,30 @@ static PrintConsole s_topCon;
 static PrintConsole s_botCon;
 static bool s_isNew3DS = false;
 static u32 *s_socBuf = nullptr;
+static std::deque<std::pair<std::string, std::string>> s_logLines;
 
 // -----------------------------------------------------------------------------
 // Console UI Helpers
 // -----------------------------------------------------------------------------
 
-static void LogLine(const char *colorCode, const std::string &msg)
+static void RenderLogRegion()
 {
     consoleSelect(&s_topCon);
-    printf("%s%s\x1b[0m\n", colorCode ? colorCode : "", msg.c_str());
+    for (int i = 0; i < 21; ++i) {
+        printf("\x1b[%d;1H\x1b[K", 3 + i);
+        if (i < (int)s_logLines.size()) {
+            std::string txt = s_logLines[i].second;
+            if (txt.size() > 49) txt.resize(49);
+            printf("%s%s\x1b[0m", s_logLines[i].first.c_str(), txt.c_str());
+        }
+    }
+}
+
+static void LogLine(const char *colorCode, const std::string &msg)
+{
+    s_logLines.push_back({colorCode ? colorCode : "", msg});
+    while (s_logLines.size() > 21) s_logLines.pop_front();
+    RenderLogRegion();
     gfxFlushBuffers();
     gfxSwapBuffers();
 }
@@ -69,8 +89,6 @@ static void DrawProgressLine(const std::string &label, u64 doneBytes, u64 totalB
     printf("\x1b[26;1H\x1b[K\x1b[36m%s\x1b[0m", label.c_str());
     printf("\x1b[27;1H\x1b[K[%s] %3d%%  %.2f/%.2f MB", bar, pct, doneMb, totMb);
     printf("\x1b[28;1H\x1b[K%.0f KB/s  (%dx %s)", speedKBs, streams, cipher ? cipher : "TLS");
-    // Move cursor back to row 24 for normal logs
-    printf("\x1b[24;1H");
     gfxFlushBuffers();
     gfxSwapBuffers();
 }
@@ -78,7 +96,7 @@ static void DrawProgressLine(const std::string &label, u64 doneBytes, u64 totalB
 static void ClearProgressLines()
 {
     consoleSelect(&s_topCon);
-    printf("\x1b[26;1H\x1b[K\x1b[27;1H\x1b[K\x1b[28;1H\x1b[K\x1b[24;1H");
+    printf("\x1b[26;1H\x1b[K\x1b[27;1H\x1b[K\x1b[28;1H\x1b[K");
     gfxFlushBuffers();
     gfxSwapBuffers();
 }
@@ -245,7 +263,7 @@ static bool EnableLumaPluginLoader(std::string &outMsg)
     std::fwrite(out.data(), 1, out.size(), wfp);
     std::fclose(wfp);
     if (!AtomicReplaceFile(tmp.c_str(), kLumaConfigPath, outMsg)) return false;
-    outMsg = "Enabled enable_plugin_loader = 1 in /luma/config.ini";
+    outMsg = "Enabled plugin loader in /luma/config.ini";
     return true;
 }
 
@@ -1260,9 +1278,9 @@ static void DrawBottomMenu(int cursor, const ReleaseInfo &rel, bool hasRel, Load
                                                : "\x1b[33mNo config.ini\x1b[0m"));
 
     const char *labels[6] = {
-        "Install / Update N3DS Offline (Full Pack)",
-        "Update N3DS Offline (Plugin + Payload)",
-        "Install / Update Slim (Online Only)",
+        "Install/Update N3DS Offline (Full)",
+        "Update N3DS Offline (Plugin+Payload)",
+        "Install/Update Slim (Online Only)",
         "Enable Luma3DS Plugin Loader",
         "Refresh Release Info",
         "Exit"

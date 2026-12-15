@@ -31,7 +31,7 @@ AccessControlInfo:
   PermitMainFunctionArgument: true
   CanShareDeviceMemory    : true
   RunnableOnSleep         : false
-  SpecialMemoryArrange    : true
+  SpecialMemoryArrange    : false
   SystemMode              : 64MB
   SystemModeExt           : 124MB
   CpuSpeed                : 804MHz
