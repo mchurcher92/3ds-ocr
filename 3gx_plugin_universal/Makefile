@@ -27,14 +27,14 @@ ARCH		:=	-march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft
 CFLAGS		:=	$(ARCH) -Os -mword-relocations \
 				-fomit-frame-pointer -ffunction-sections -fno-strict-aliasing
 
-CFLAGS		+=	$(INCLUDE) -D__3DS__ -DOCR_PLUGIN_VARIANT=\"n3ds_offline\"
+CFLAGS		+=	$(INCLUDE) -D__3DS__ -DOCR_PLUGIN_VARIANT=\"universal\"
 
 CXXFLAGS	:= $(CFLAGS) -fno-rtti -fno-exceptions -std=gnu++11
 
 ASFLAGS		:=	$(ARCH)
 LDFLAGS		:= -T $(TOPDIR)/3gx.ld $(ARCH) -Os -Wl,--strip-discarded,--strip-debug
 
-LIBS		:= -Wl,--whole-archive -lctrpf -lmbedtls -lmbedx509 -lmbedcrypto -lz -Wl,--no-whole-archive -lctru
+LIBS		:= -Wl,--whole-archive -lctrpf -Wl,--no-whole-archive -lctru
 LIBDIRS		:= 	$(CTRPFLIB) $(CTRULIB) $(PORTLIBS)
 
 #---------------------------------------------------------------------------------
@@ -101,11 +101,11 @@ $(OUTPUT).elf : $(HOST_OBJS)
 $(TOPDIR)/ocr_payload.elf: $(OUTPUT).elf $(PAYLOAD_OBJS) $(TOPDIR)/payload.ld
 	@echo linking $(notdir $@)
 	@PBASE=0x07300000; \
-	ASIZE=786432; \
+	ASIZE=1048576; \
 	echo "Payload arena base: $$PBASE (size: $$ASIZE bytes)"; \
 	$(LD) -T $(TOPDIR)/payload.ld -Wl,--defsym=PAYLOAD_BASE=$$PBASE $(ARCH) -Os -nostartfiles \
 		-Wl,--gc-sections,--strip-discarded,--strip-debug \
-		-Wl,--just-symbols=$(OUTPUT).elf $(PAYLOAD_OBJS) $(LIBPATHS) -lstdc++ -lm -lc -lgcc -o $@
+		-Wl,--just-symbols=$(OUTPUT).elf $(PAYLOAD_OBJS) $(LIBPATHS) -lmbedtls -lmbedx509 -lmbedcrypto -lz -lstdc++ -lm -lc -lgcc -o $@
 
 $(TOPDIR)/ocr_payload.bin: $(TOPDIR)/ocr_payload.elf
 	@echo creating $(notdir $@)
@@ -113,8 +113,8 @@ $(TOPDIR)/ocr_payload.bin: $(TOPDIR)/ocr_payload.elf
 	@PSTART=0x$$(arm-none-eabi-nm $< | awk '$$3 == "__payload_load_addr" {print $$1}'); \
 	PBSS=0x$$(arm-none-eabi-nm $< | awk '$$3 == "__payload_bss_end" {print $$1}'); \
 	TOTAL=$$(( $$PBSS - $$PSTART )); \
-	echo "Payload total footprint (image + bss): $$TOTAL bytes (limit 786432)"; \
-	if [ $$TOTAL -gt 786432 ]; then echo "ERROR: Payload exceeds 768 KiB arena!"; exit 1; fi; \
+	echo "Payload total footprint (image + bss): $$TOTAL bytes (limit 1048576)"; \
+	if [ $$TOTAL -gt 1048576 ]; then echo "ERROR: Payload exceeds 1024 KiB arena!"; exit 1; fi; \
 	DUPES=$$(arm-none-eabi-nm --defined-only $< | awk '$$2 != "A" && $$2 != "a" {print $$3}' | grep -E '^(malloc|free|_impure_ptr|SOCU_handle)$$' || true); \
 	if [ -n "$$DUPES" ]; then echo "ERROR: Duplicate runtime symbols in payload: $$DUPES"; exit 1; fi
 
