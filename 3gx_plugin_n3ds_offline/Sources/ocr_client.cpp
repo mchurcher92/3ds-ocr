@@ -3158,6 +3158,7 @@ namespace CTRPluginFramework
 
     struct PopupTitleLayout {
         std::vector<std::string> lines;
+        std::vector<std::string> posLines;
         int posY;
         int divY;
         int glossStartY;
@@ -3191,6 +3192,60 @@ namespace CTRPluginFramework
         }
     }
 
+    static void AppendWrappedPosLines(const GlyphMap &glyphs, const std::string &text,
+                                      int maxPx, int maxLines, std::vector<std::string> &out)
+    {
+        std::string src = text.empty() ? "Word" : text;
+        if (MeasureGlyphTextWidth(glyphs, 1, src) <= maxPx || maxLines <= 1) {
+            out.push_back((maxLines <= 1) ? TruncateGlyphText(glyphs, 1, src, maxPx) : src);
+            return;
+        }
+        std::vector<std::string> words;
+        size_t s = 0;
+        while (s <= src.size()) {
+            size_t sp = src.find(' ', s);
+            if (sp == std::string::npos) {
+                words.push_back(src.substr(s));
+                break;
+            }
+            words.push_back(src.substr(s, sp - s));
+            s = sp + 1;
+        }
+        std::string cur;
+        for (size_t wi = 0; wi < words.size() && (int)out.size() < maxLines; ++wi) {
+            const std::string &w = words[wi];
+            std::string cand = cur.empty() ? w : (cur + " " + w);
+            if (MeasureGlyphTextWidth(glyphs, 1, cand) <= maxPx) {
+                cur = cand;
+                continue;
+            }
+            if (!cur.empty()) {
+                if ((int)out.size() == maxLines - 1) {
+                    std::string rem = cur;
+                    for (size_t j = wi; j < words.size(); ++j) rem += " " + words[j];
+                    out.push_back(TruncateGlyphText(glyphs, 1, rem, maxPx));
+                    cur.clear();
+                    break;
+                }
+                out.push_back(cur);
+                cur.clear();
+            }
+            if (MeasureGlyphTextWidth(glyphs, 1, w) <= maxPx) {
+                cur = w;
+            } else {
+                std::string rem = w;
+                for (size_t j = wi + 1; j < words.size(); ++j) rem += " " + words[j];
+                AppendWrappedGlyphSegment(glyphs, 1, rem, maxPx, maxLines, out);
+                cur.clear();
+                break;
+            }
+        }
+        if (!cur.empty() && (int)out.size() < maxLines) {
+            out.push_back(cur);
+        }
+        if (out.empty()) out.push_back(src);
+    }
+
     static PopupTitleLayout ComputePopupTitleLayout(const GlyphMap &glyphs, const PopupEntry &res,
                                                     int maxPx = 295, int maxLines = 3)
     {
@@ -3208,8 +3263,10 @@ namespace CTRPluginFramework
         if (tl.lines.empty()) tl.lines.push_back(res.headword);
         int extraY = std::max(0, (int)tl.lines.size() - 1) * 22;
         tl.posY = 64 + extraY;
-        tl.divY = 85 + extraY;
-        tl.glossStartY = 90 + extraY;
+        AppendWrappedPosLines(glyphs, res.pos, 296, 3, tl.posLines);
+        int extraPosY = std::max(0, (int)tl.posLines.size() - 1) * 16;
+        tl.divY = 85 + extraY + extraPosY;
+        tl.glossStartY = 90 + extraY + extraPosY;
         tl.visibleGlossLines = std::max(1, std::min(GLOSS_VISIBLE_LINES, (212 - tl.glossStartY + 3) / 17));
         return tl;
     }
@@ -3330,19 +3387,9 @@ namespace CTRPluginFramework
             DrawGlyphText(screen, xOff, glyphs, 2, tl.lines[i], 12, 36 + (int)i * 22, Color(255, 230, 115), bgBody, 312);
         }
 
-        // Grammar / POS horizontally scrollable line
-        std::vector<uint32_t> posCps = Utf8ToCodepoints(res.pos);
-        int maxPosX = std::max(0, (int)posCps.size() - POS_WINDOW_CHARS);
-        int posOff = std::max(0, std::min(posScrollX, maxPosX));
-        std::string posSlice = CodepointsToUtf8(posCps, (size_t)posOff, POS_WINDOW_CHARS);
-        if (posOff > 0) {
-            DrawGlyphText(screen, xOff, glyphs, 1, "<", 4, tl.posY, Color(255, 220, 110), bgBody, 16);
-        }
-        int posStartX = (posOff > 0) ? 14 : 12;
-        int posMaxRight = (posOff < maxPosX) ? 300 : 312;
-        DrawGlyphText(screen, xOff, glyphs, 1, posSlice, posStartX, tl.posY, Color(125, 210, 175), bgBody, posMaxRight);
-        if (posOff < maxPosX) {
-            DrawGlyphText(screen, xOff, glyphs, 1, ">", 306, tl.posY, Color(255, 220, 110), bgBody, 317);
+        // Grammar / POS word-wrapped lines
+        for (size_t i = 0; i < tl.posLines.size(); ++i) {
+            DrawGlyphText(screen, xOff, glyphs, 1, tl.posLines[i], 12, tl.posY + (int)i * 16, Color(125, 210, 175), bgBody, 312);
         }
 
         // Divider line
@@ -3775,15 +3822,11 @@ namespace CTRPluginFramework
             return true;
         }
 
-        // 3. POS line at tl.posY, fontId=1
-        std::vector<uint32_t> posCps = Utf8ToCodepoints(res.pos);
-        int maxPosX = std::max(0, (int)posCps.size() - POS_WINDOW_CHARS);
-        int posOff = std::max(0, std::min(posScrollX, maxPosX));
-        std::string posSlice = CodepointsToUtf8(posCps, (size_t)posOff, POS_WINDOW_CHARS);
-        int posStartX = (posOff > 0) ? 14 : 12;
-        int posMaxRight = (posOff < maxPosX) ? 300 : 312;
-        if (TryGetKanjiInText(glyphs, 1, posSlice, posStartX, tl.posY - 4, 24, popX, popY, outKanji, posMaxRight)) {
-            return true;
+        // 3. POS lines starting at tl.posY, fontId=1
+        for (size_t i = 0; i < tl.posLines.size(); ++i) {
+            if (TryGetKanjiInText(glyphs, 1, tl.posLines[i], 12, tl.posY + (int)i * 16 - 2, 18, popX, popY, outKanji, 312)) {
+                return true;
+            }
         }
 
         // 4. Vertically scrollable gloss lines starting at tl.glossStartY, fontId=1
@@ -6243,7 +6286,7 @@ namespace CTRPluginFramework
                         if (trig != 0) {
                             int visGloss = ComputePopupTitleLayout(activeGlyphs, curEntry).visibleGlossLines;
                             int maxGlossY = std::max(0, (int)curEntry.wrappedLines.size() - visGloss);
-                            int maxPosX = std::max(0, (int)Utf8ToCodepoints(curEntry.pos).size() - POS_WINDOW_CHARS);
+                            int maxPosX = 0;
                             int oldG = gScroll;
                             int oldP = pScroll;
                             if (trig & Key::DPadUp)        gScroll = std::max(0, gScroll - 1);
