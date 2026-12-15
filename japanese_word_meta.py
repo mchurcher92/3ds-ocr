@@ -563,6 +563,7 @@ class JapaneseWordMetaAnalyzer:
             ("adjective (keiyoushi)" in p or "i-adjective" in p)
             for p in notes_l
         )
+        is_adv = any("adverb" in p for p in notes_l)
 
         rd_hira = _to_hiragana(reading) if reading else ""
 
@@ -572,7 +573,7 @@ class JapaneseWordMetaAnalyzer:
             for disq in _DISQUALIFYING_TAGS:
                 if disq in lower_pos:
                     return ""
-            if not (is_vs or is_noun or is_adj_na or is_adj_i):
+            if not (is_vs or is_noun or is_adj_na or is_adj_i or is_adv):
                 return ""
             base_hw = headword[1:]
             pref = ""
@@ -635,6 +636,29 @@ class JapaneseWordMetaAnalyzer:
         for disq in _DISQUALIFYING_TAGS:
             if disq in lower_pos:
                 return ""
+
+        if is_adv and not (is_vs or is_noun or is_adj_na or is_adj_i):
+            if len(headword) >= 2 and headword.endswith("に") and (not rd_hira or rd_hira.endswith("に")):
+                base_hw = headword[:-1]
+                base_rd = rd_hira[:-1] if rd_hira else ""
+                if (base_hw, base_rd) in _CURATED_O_HOMOGRAPHS:
+                    return _clash_safe(_CURATED_O_HOMOGRAPHS[(base_hw, base_rd)])
+                if base_hw in _CURATED_O_HEADWORDS:
+                    if base_hw == "金" and base_rd and base_rd != "かね":
+                        pass
+                    elif base_hw == "米" and base_rd and base_rd != "こめ":
+                        pass
+                    else:
+                        return _clash_safe("お〜")
+                if base_hw in _CURATED_GO_HEADWORDS:
+                    return _clash_safe("ご〜")
+                self._ensure_loaded()
+                att = self._attested_honorifics.get((base_hw, base_rd))
+                if not att and not base_rd:
+                    att = self._attested_honorifics_hw.get(base_hw)
+                if att:
+                    return _clash_safe(att)
+            return ""
 
         if not (is_vs or is_noun or is_adj_na or is_adj_i):
             return ""
