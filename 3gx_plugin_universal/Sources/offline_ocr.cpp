@@ -3103,10 +3103,42 @@ static void CtcWorkerEntry(void *arg) {
 }
 #endif
 
-bool RunPreprocessed(const float *nchw, int width, const LoadedModel &model,
-                     OcrLine &outLine, std::string &err,
-                     bool allowDualCore, const std::atomic<bool> *abortFlag, int helperCore,
-                     RecScratch *scratch, OcrProfile *prof, float *calMaxAbsOut)
+struct DeferredCtcInput {
+    bool captured{false};
+    uint64_t ctcScPos{0};
+    uint16_t od{0};
+    uint16_t id{0};
+    int T{0};
+    int inPad{0};
+    int nPairs{0};
+    float xScale{1.0f};
+    std::vector<int16_t> x16;
+};
+
+static void DecodeCtcIdsToLine(const std::vector<uint32_t> &bestIds, int T,
+                               const LoadedModel &model, OcrLine &outLine)
+{
+    uint32_t prevId = 0;
+    for (int t = 0; t < T; ++t) {
+        uint32_t bestId = bestIds[t];
+        if (bestId != 0 && bestId != prevId && bestId < model.vocabCount) {
+            std::string tok = model.GetVocabToken(bestId);
+            outLine.text += tok;
+            CharSpan sp;
+            sp.cp = Utf8FirstCodepoint(tok);
+            sp.xStartRatio = (float)t / (float)T;
+            sp.xEndRatio = (float)(t + 1) / (float)T;
+            outLine.chars.push_back(sp);
+        }
+        prevId = bestId;
+    }
+}
+
+static bool RunPreprocessedImpl(const float *nchw, int width, const LoadedModel &model,
+                                OcrLine &outLine, std::string &err,
+                                bool allowDualCore, const std::atomic<bool> *abortFlag, int helperCore,
+                                RecScratch *scratch, OcrProfile *prof, float *calMaxAbsOut,
+                                DeferredCtcInput *deferCtc)
 {
     outLine.text.clear();
     outLine.chars.clear();
@@ -3130,9 +3162,15 @@ bool RunPreprocessed(const float *nchw, int width, const LoadedModel &model,
         OfflineFile file;
         uint64_t fileLen{0};
         uint64_t filePos{0};
+        uint64_t diskPos{0};
+        uint8_t ioBuf[4096];
+        size_t ioPos{0};
+        size_t ioLen{0};
         bool isFile{false};
 
         bool Open(const LoadedModel &m, std::string &oErr) {
+            ioPos = 0;
+            ioLen = 0;
             if (!m.streamed || !m.modelBuf.empty()) {
                 isFile = false;
                 buf = m.modelBuf.data();
@@ -3147,6 +3185,7 @@ bool RunPreprocessed(const float *nchw, int width, const LoadedModel &model,
             }
             fileLen = file.GetSize();
             filePos = m.opsOffset;
+            diskPos = m.opsOffset;
             if (!file.SeekSet(filePos)) {
                 file.Close();
                 oErr = "Failed to seek streamed OCR model";
@@ -3160,8 +3199,33 @@ bool RunPreprocessed(const float *nchw, int width, const LoadedModel &model,
         bool ReadExact(void *dst, size_t n) {
             if (!HasBytes(n)) return false;
             if (isFile) {
-                if (n > 0 && !file.ReadExact(dst, n)) return false;
-                filePos += n;
+                uint8_t *out = (uint8_t *)dst;
+                size_t rem = n;
+                while (rem > 0) {
+                    size_t avail = ioLen - ioPos;
+                    if (avail > 0) {
+                        size_t take = std::min(rem, avail);
+                        if (out) {
+                            std::memcpy(out, ioBuf + ioPos, take);
+                            out += take;
+                        }
+                        ioPos += take;
+                        filePos += take;
+                        rem -= take;
+                        continue;
+                    }
+                    if (rem >= sizeof(ioBuf)) {
+                        if (!file.ReadExact(out, rem)) return false;
+                        diskPos += rem;
+                        filePos += rem;
+                        return true;
+                    }
+                    size_t toRead = (size_t)std::min<uint64_t>(sizeof(ioBuf), fileLen - diskPos);
+                    if (toRead == 0 || !file.ReadExact(ioBuf, toRead)) return false;
+                    diskPos += toRead;
+                    ioPos = 0;
+                    ioLen = toRead;
+                }
                 return true;
             }
             if (n > 0) std::memcpy(dst, buf + memPos, n);
@@ -3171,8 +3235,30 @@ bool RunPreprocessed(const float *nchw, int width, const LoadedModel &model,
         bool PeekBytes(void *dst, size_t n) {
             if (!HasBytes(n)) return false;
             if (isFile) {
-                if (n > 0 && !file.ReadExact(dst, n)) return false;
-                return file.SeekSet(filePos);
+                if (n == 0) return true;
+                if (n <= sizeof(ioBuf)) {
+                    size_t avail = ioLen - ioPos;
+                    if (avail < n) {
+                        if (avail > 0 && ioPos > 0) {
+                            std::memmove(ioBuf, ioBuf + ioPos, avail);
+                        }
+                        ioPos = 0;
+                        ioLen = avail;
+                        size_t need = (size_t)std::min<uint64_t>(sizeof(ioBuf) - avail, fileLen - diskPos);
+                        if (need > 0) {
+                            if (!file.ReadExact(ioBuf + avail, need)) return false;
+                            diskPos += need;
+                            ioLen += need;
+                        }
+                        if (ioLen < n) return false;
+                    }
+                    std::memcpy(dst, ioBuf + ioPos, n);
+                    return true;
+                }
+                if (!file.SeekSet(filePos)) return false;
+                bool ok = file.ReadExact(dst, n);
+                if (!file.SeekSet(diskPos)) return false;
+                return ok;
             }
             if (n > 0) std::memcpy(dst, buf + memPos, n);
             return true;
@@ -3190,8 +3276,7 @@ bool RunPreprocessed(const float *nchw, int width, const LoadedModel &model,
                 return p;
             }
             if (scratchBuf.size() < nBytes && !scratchBuf.Alloc(nBytes, 0)) return nullptr;
-            if (nBytes > 0 && !file.ReadExact(scratchBuf.data(), nBytes)) return nullptr;
-            filePos += nBytes;
+            if (nBytes > 0 && !ReadExact(scratchBuf.data(), nBytes)) return nullptr;
             return (const int8_t *)scratchBuf.data();
         }
     };
@@ -3639,14 +3724,23 @@ bool RunPreprocessed(const float *nchw, int width, const LoadedModel &model,
             if (!stream.ReadExact(cth, 4)) { err = "Truncated ctc"; return false; }
             uint16_t od = ReadU16(cth);
             uint16_t id = ReadU16(cth + 2);
-            std::vector<float> &ctcSc = sc.scalesVec;
-            std::vector<float> &ctcBv = sc.biasVec;
-            if (!stream.ReadF32Vec(od, ctcSc) || !stream.ReadF32Vec(od, ctcBv)) {
-                err = "Truncated ctc params";
-                return false;
-            }
+            const uint64_t ctcScPos = stream.filePos;
             const size_t totalCtcBytes = (size_t)od * id;
-            if (!stream.HasBytes(totalCtcBytes)) { err = "Truncated ctc weights"; return false; }
+            const bool deferNow = (deferCtc != nullptr && stream.isFile);
+            if (deferNow) {
+                if (!stream.HasBytes((size_t)od * 8 + totalCtcBytes)) {
+                    err = "Truncated ctc weights";
+                    return false;
+                }
+            } else {
+                std::vector<float> &ctcSc = sc.scalesVec;
+                std::vector<float> &ctcBv = sc.biasVec;
+                if (!stream.ReadF32Vec(od, ctcSc) || !stream.ReadF32Vec(od, ctcBv)) {
+                    err = "Truncated ctc params";
+                    return false;
+                }
+                if (!stream.HasBytes(totalCtcBytes)) { err = "Truncated ctc weights"; return false; }
+            }
 
             // curPtr is [C=120, 1, W=T] -> argmax CTC directly per timestep t using DotS16
             const int T = curW;
@@ -3661,7 +3755,9 @@ bool RunPreprocessed(const float *nchw, int width, const LoadedModel &model,
             const float xScale = maxAbs / 2048.0f;
             const float invXScale = 2048.0f / maxAbs;
 
-            std::vector<int16_t> x16((size_t)T * inPad, 0);
+            std::vector<int16_t> localX16;
+            std::vector<int16_t> &x16 = deferNow ? deferCtc->x16 : localX16;
+            x16.assign((size_t)T * inPad, 0);
             for (int t = 0; t < T; ++t) {
                 int16_t *dst = x16.data() + (size_t)t * inPad;
                 for (int c = 0; c < id; ++c) {
@@ -3672,6 +3768,23 @@ bool RunPreprocessed(const float *nchw, int width, const LoadedModel &model,
                     dst[c] = (int16_t)qi;
                 }
             }
+
+            if (deferNow) {
+                deferCtc->captured = true;
+                deferCtc->ctcScPos = ctcScPos;
+                deferCtc->od = od;
+                deferCtc->id = id;
+                deferCtc->T = T;
+                deferCtc->inPad = inPad;
+                deferCtc->nPairs = nPairs;
+                deferCtc->xScale = xScale;
+                if (prof) prof->ctcTicks += NowTicks() - tCtc0;
+                if (prof && opIdx < 64) prof->opTicks[opIdx] += NowTicks() - opT0;
+                return true;
+            }
+
+            std::vector<float> &ctcSc = sc.scalesVec;
+            std::vector<float> &ctcBv = sc.biasVec;
 
             std::vector<float> bestLogits((size_t)T, -1e30f);
             std::vector<uint32_t> bestIds((size_t)T, 0);
@@ -3752,20 +3865,7 @@ bool RunPreprocessed(const float *nchw, int width, const LoadedModel &model,
 #endif
             }
 
-            uint32_t prevId = 0;
-            for (int t = 0; t < T; ++t) {
-                uint32_t bestId = bestIds[t];
-                if (bestId != 0 && bestId != prevId && bestId < model.vocabCount) {
-                    std::string tok = model.GetVocabToken(bestId);
-                    outLine.text += tok;
-                    CharSpan sp;
-                    sp.cp = Utf8FirstCodepoint(tok);
-                    sp.xStartRatio = (float)t / (float)T;
-                    sp.xEndRatio = (float)(t + 1) / (float)T;
-                    outLine.chars.push_back(sp);
-                }
-                prevId = bestId;
-            }
+            DecodeCtcIdsToLine(bestIds, T, model, outLine);
             if (prof) prof->ctcTicks += NowTicks() - tCtc0;
         } else {
             err = "Unknown OCR op";
@@ -3775,6 +3875,15 @@ bool RunPreprocessed(const float *nchw, int width, const LoadedModel &model,
     }
 
     return true;
+}
+
+bool RunPreprocessed(const float *nchw, int width, const LoadedModel &model,
+                     OcrLine &outLine, std::string &err,
+                     bool allowDualCore, const std::atomic<bool> *abortFlag, int helperCore,
+                     RecScratch *scratch, OcrProfile *prof, float *calMaxAbsOut)
+{
+    return RunPreprocessedImpl(nchw, width, model, outLine, err, allowDualCore, abortFlag,
+                               helperCore, scratch, prof, calMaxAbsOut, nullptr);
 }
 
 // Bilinear resize of RGB24 crop [x1..x2, y1..y2] into normalized NCHW [1, 3, 48, outW]
@@ -5187,7 +5296,8 @@ bool RunBoxesBatch(const uint8_t *rgb, int imgW, int imgH,
 
 bool RunWord(const uint8_t *rgb, int imgW, int imgH, int clickX, int clickY,
              const LoadedModel &model, OcrLine &outLine, int &outCharIdx, std::string &err,
-             bool allowDualCore, const std::atomic<bool> *abortFlag, int helperCore)
+             bool allowDualCore, const std::atomic<bool> *abortFlag, int helperCore,
+             bool snapToWord)
 {
     int searchX1 = std::max(0, clickX - 24);
     int searchX2 = std::min(imgW, clickX + 24);
@@ -5205,7 +5315,9 @@ bool RunWord(const uint8_t *rgb, int imgW, int imgH, int clickX, int clickY,
     int ch = std::max(1, y2 - y1);
     int totalSpanW = (int)((float)ch * ((float)kWordMaxW / (48.0f * 0.65f)));
     totalSpanW = std::max(96, std::min(240, totalSpanW));
-    int leftW = std::max(24, std::min(52, totalSpanW / 4));
+    // In strict forward-looking mode, only keep ~1 char to the left so the clicked character isn't clipped.
+    int leftW = snapToWord ? std::max(24, std::min(52, totalSpanW / 4))
+                           : std::max(10, std::min(18, ch));
     int rightW = std::max(72, totalSpanW - leftW);
     int x1 = std::max(0, clickX - leftW);
     int x2 = std::min(imgW, clickX + rightW);
@@ -5428,6 +5540,14 @@ bool RunRegion(const uint8_t *rgb, int imgW, int imgH,
 #else
     const int kRegMaxW = 256;
 #endif
+    const bool batchStreamedCtc = (model.streamed && model.modelBuf.empty() && bands.size() > 1);
+    std::vector<DeferredCtcInput> ctcInputs;
+    std::vector<OcrLine> pendingLines;
+    if (batchStreamedCtc) {
+        ctcInputs.reserve(bands.size());
+        pendingLines.reserve(bands.size());
+    }
+
     for (const Band &b : bands) {
         int ly1 = std::max(y1, y1 + b.y0 - 2);
         int ly2 = std::min(y2, y1 + b.y1 + 3);
@@ -5437,11 +5557,81 @@ bool RunRegion(const uint8_t *rgb, int imgW, int imgH,
             return false;
         }
         OcrLine line;
-        if (!RunPreprocessed((const float *)scratch.nchw.data(), outW, model, line, err, allowDualCore, abortFlag, helperCore, &scratch)) return false;
+        DeferredCtcInput ctcIn;
+        if (!RunPreprocessedImpl((const float *)scratch.nchw.data(), outW, model, line, err,
+                                 allowDualCore, abortFlag, helperCore, &scratch, nullptr, nullptr,
+                                 batchStreamedCtc ? &ctcIn : nullptr)) {
+            return false;
+        }
         line.cropX1 = x1; line.cropY1 = ly1;
         line.cropX2 = x2; line.cropY2 = ly2;
-        if (!line.text.empty()) {
+        if (batchStreamedCtc && ctcIn.captured) {
+            ctcInputs.push_back(std::move(ctcIn));
+            pendingLines.push_back(std::move(line));
+        } else if (!line.text.empty()) {
             outLines.push_back(std::move(line));
+        }
+    }
+
+    if (batchStreamedCtc && !ctcInputs.empty()) {
+        const uint16_t od = ctcInputs[0].od;
+        const uint16_t id = ctcInputs[0].id;
+        OfflineFile ctcFile;
+        if (!ctcFile.OpenRead(model.filePath.c_str()) || !ctcFile.SeekSet(ctcInputs[0].ctcScPos)) {
+            err = "Failed to open streamed OCR model for CTC";
+            return false;
+        }
+        scratch.scalesVec.resize(od);
+        scratch.biasVec.resize(od);
+        if ((od > 0 && !ctcFile.ReadExact(scratch.scalesVec.data(), (size_t)od * 4)) ||
+            (od > 0 && !ctcFile.ReadExact(scratch.biasVec.data(), (size_t)od * 4))) {
+            err = "Truncated ctc params";
+            return false;
+        }
+
+        const size_t nBands = ctcInputs.size();
+        std::vector<std::vector<float>> allBestLogits(nBands);
+        std::vector<std::vector<uint32_t>> allBestIds(nBands);
+        for (size_t b = 0; b < nBands; ++b) {
+            allBestLogits[b].assign((size_t)ctcInputs[b].T, -1e30f);
+            allBestIds[b].assign((size_t)ctcInputs[b].T, 0);
+        }
+
+        const uint32_t kCtcChunk = 256;
+        if (scratch.weightScratch.size() < (size_t)kCtcChunk * id &&
+            !scratch.weightScratch.Alloc((size_t)kCtcChunk * id, 0)) {
+            err = "Out of memory for CTC weights";
+            return false;
+        }
+        for (uint32_t oBase = 0; oBase < od; oBase += kCtcChunk) {
+            if (abortFlag && abortFlag->load(std::memory_order_relaxed)) {
+                err = "OCR aborted";
+                return false;
+            }
+            uint32_t chunkO = std::min<uint32_t>(kCtcChunk, od - oBase);
+            size_t chunkBytes = (size_t)chunkO * id;
+            if (chunkBytes > 0 && !ctcFile.ReadExact(scratch.weightScratch.data(), chunkBytes)) {
+                err = "Truncated ctc chunk";
+                return false;
+            }
+            const int8_t *wqChunk = (const int8_t *)scratch.weightScratch.data();
+            for (size_t b = 0; b < nBands; ++b) {
+                const DeferredCtcInput &ci = ctcInputs[b];
+                CtcRangeArgs chunkArgs{
+                    ci.x16.data(), scratch.scalesVec.data() + oBase, scratch.biasVec.data() + oBase, wqChunk,
+                    allBestLogits[b].data(), allBestIds[b].data(),
+                    ci.T, (int)id, ci.inPad, ci.nPairs, 0, chunkO, ci.xScale,
+                    nullptr, 0, chunkO, oBase
+                };
+                RunCtcRange(&chunkArgs);
+            }
+        }
+
+        for (size_t b = 0; b < nBands; ++b) {
+            DecodeCtcIdsToLine(allBestIds[b], ctcInputs[b].T, model, pendingLines[b]);
+            if (!pendingLines[b].text.empty()) {
+                outLines.push_back(std::move(pendingLines[b]));
+            }
         }
     }
     return true;

@@ -259,7 +259,7 @@ bool RunBoxesBatch(const uint8_t *rgb, int imgW, int imgH,
 bool RunWord(const uint8_t *rgb, int imgW, int imgH, int clickX, int clickY,
              const LoadedModel &model, OcrLine &outLine, int &outCharIdx, std::string &err,
              bool allowDualCore = true, const std::atomic<bool> *abortFlag = nullptr,
-             int helperCore = 2);
+             int helperCore = 2, bool snapToWord = false);
 
 bool RunWord(const uint8_t *rgb, int imgW, int imgH, int clickX, int clickY,
              const char *modelPath, OcrLine &outLine, int &outCharIdx, std::string &err);

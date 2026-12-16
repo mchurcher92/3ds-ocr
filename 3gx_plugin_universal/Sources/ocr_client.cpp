@@ -6453,7 +6453,8 @@ namespace CTRPluginFramework
                         std::string oErr;
                         u64 t0 = svcGetSystemTick();
                         bool ok = OfflineOcr::RunWord(getScreenRgb(curScreen), srcW, srcH, curX, curY,
-                                                      offlineModel, line, charIdx, oErr, true, nullptr);
+                                                      offlineModel, line, charIdx, oErr, true, nullptr, 2,
+                                                      OCR_IsLookupSnapToWord());
                         u64 ocrMs = (svcGetSystemTick() - t0) / 268123;
                         if (ok && !line.text.empty()) {
                             DrawOfflineBusyBar("Looking up dictionary...");
