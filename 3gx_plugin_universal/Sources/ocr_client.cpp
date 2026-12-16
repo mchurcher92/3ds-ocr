@@ -23,6 +23,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <errno.h>
+#include <stdarg.h>
 
 extern "C" {
     void CTRPF_SessionIrrstBegin(void);
@@ -481,13 +482,55 @@ namespace CTRPluginFramework
         return true;
     }
 
+    static bool OCR_DiagEnabled(void)
+    {
+        static int cached = -1;
+        if (cached < 0) {
+            cached = (File::Exists("/luma/hb_debug.flag") == 1) ? 1 : 0;
+        }
+        return cached == 1;
+    }
+
+    static void OCR_DiagLog(const char *fmt, ...)
+    {
+        if (!OCR_DiagEnabled()) return;
+        char line[512];
+        u32 ms = (u32)(svcGetSystemTick() / 268123ULL);
+        int hdrLen = snprintf(line, sizeof(line), "[%lu] ", (unsigned long)ms);
+        if (hdrLen < 0) return;
+        size_t pos = (size_t)hdrLen;
+        if (pos < sizeof(line) - 2) {
+            va_list ap;
+            va_start(ap, fmt);
+            int bodyLen = vsnprintf(line + pos, sizeof(line) - pos - 1, fmt, ap);
+            va_end(ap);
+            if (bodyLen > 0) {
+                pos += std::min<size_t>((size_t)bodyLen, sizeof(line) - pos - 2);
+            }
+        }
+        line[pos++] = '\n';
+        File f;
+        if (File::Open(f, "/luma/hb_logs/ocr_session.log", File::WRITE | File::APPEND | File::CREATE) == File::SUCCESS) {
+            f.Write(line, pos);
+            f.Close();
+        }
+    }
+
+    static size_t OCR_ProbeMaxHeap(void)
+    {
+        for (size_t kb = 512; kb >= 16; kb -= 16) {
+            if (HeapCanFit(kb * 1024)) return kb * 1024;
+        }
+        return 0;
+    }
+
     static SessionBuffer s_topBuffer;
     static SessionBuffer s_botBuffer;
     static SessionBuffer s_popupBuffer;
     static SessionBuffer s_kanjiTallBuffer; // 384,000-byte tall canvas for local-scroll kanji
     static int s_kanjiScrollY;              // current scroll offset within tall buffer
     static int s_kanjiMaxScrollY;           // actual max scroll = max(0, content_height - POPUP_HEIGHT)
-    static FILE *s_sdSnapFp[2] = { nullptr, nullptr };
+    static File s_sdSnapFile[2];
     static const char * const OCR_SD_SNAP_TOP_PATH = "/luma/ocr_snap_top.bin";
     static const char * const OCR_SD_SNAP_BOT_PATH = "/luma/ocr_snap_bot.bin";
 
@@ -499,13 +542,12 @@ namespace CTRPluginFramework
     static void OCR_CloseSdSnapshots(void)
     {
         for (int i = 0; i < 2; ++i) {
-            if (s_sdSnapFp[i]) {
-                fclose(s_sdSnapFp[i]);
-                s_sdSnapFp[i] = nullptr;
+            if (s_sdSnapFile[i].IsOpen()) {
+                s_sdSnapFile[i].Close();
             }
         }
-        remove(OCR_SD_SNAP_TOP_PATH);
-        remove(OCR_SD_SNAP_BOT_PATH);
+        File::Remove(OCR_SD_SNAP_TOP_PATH);
+        File::Remove(OCR_SD_SNAP_BOT_PATH);
     }
 
     static void OCR_FreePopupBuffer(void)
@@ -1836,9 +1878,9 @@ namespace CTRPluginFramework
         return res;
     }
 
-    static int send_encrypted_frame_from_file(int sock, sha256_stream_t *tx, FILE *fp, size_t len)
+    static int send_encrypted_frame_from_file(int sock, sha256_stream_t *tx, File &fp, size_t len)
     {
-        if (!fp || fseek(fp, 0, SEEK_SET) != 0) return -1;
+        if (!fp.IsOpen() || fp.Seek(0, File::SET) != File::SUCCESS) return -1;
         uint8_t chunk[512];
         uint8_t aad[9];
         uint8_t full_mac[32];
@@ -1853,7 +1895,7 @@ namespace CTRPluginFramework
         size_t offset = 0;
         while (offset < len) {
             size_t n = (len - offset > sizeof(chunk)) ? sizeof(chunk) : (len - offset);
-            if (fread(chunk, 1, n, fp) != n) {
+            if (fp.Read(chunk, n) != File::SUCCESS) {
                 crypto_wipe(chunk, sizeof(chunk));
                 crypto_wipe(&hctx, sizeof(hctx));
                 return -1;
@@ -2542,10 +2584,10 @@ namespace CTRPluginFramework
         }
     }
 
-    static bool CaptureScreenToFile(const Screen &screen, u32 width, u32 height, FILE *fp)
+    static bool CaptureScreenToFile(const Screen &screen, u32 width, u32 height, File &fp)
     {
-        if (!fp || width > TOP_WIDTH) return false;
-        if (fseek(fp, 0, SEEK_SET) != 0) return false;
+        if (!fp.IsOpen() || width > TOP_WIDTH) return false;
+        if (fp.Seek(0, File::SET) != File::SUCCESS) return false;
         u8 rowBuf[TOP_WIDTH * 3];
         for (u32 y = 0; y < height; ++y) {
             for (u32 x = 0; x < width; ++x) {
@@ -2556,9 +2598,9 @@ namespace CTRPluginFramework
                 rowBuf[idx + 1] = c.g;
                 rowBuf[idx + 2] = c.b;
             }
-            if (fwrite(rowBuf, 1, (size_t)width * 3, fp) != (size_t)width * 3) return false;
+            if (fp.Write(rowBuf, (size_t)width * 3) != File::SUCCESS) return false;
         }
-        fflush(fp);
+        fp.Flush();
         return true;
     }
 
@@ -2567,8 +2609,8 @@ namespace CTRPluginFramework
     {
         if (!screen_rgb) {
             int scrIdx = (screenW == TOP_WIDTH) ? 0 : 1;
-            FILE *fp = s_sdSnapFp[scrIdx];
-            if (!fp) return;
+            File &fp = s_sdSnapFile[scrIdx];
+            if (!fp.IsOpen()) return;
             int x0 = std::max(0, rx);
             int x1 = std::min(screenW, rx + rw);
             int y0 = std::max(0, ry);
@@ -2577,9 +2619,9 @@ namespace CTRPluginFramework
             int spanW = x1 - x0;
             u8 rowBuf[TOP_WIDTH * 3];
             for (int y = y0; y < y1; ++y) {
-                long off = ((long)y * screenW + x0) * 3L;
-                if (fseek(fp, off, SEEK_SET) != 0) break;
-                if (fread(rowBuf, 1, (size_t)spanW * 3, fp) != (size_t)spanW * 3) break;
+                s64 off = ((s64)y * screenW + x0) * 3;
+                if (fp.Seek(off, File::SET) != File::SUCCESS) break;
+                if (fp.Read(rowBuf, (size_t)spanW * 3) != File::SUCCESS) break;
                 for (int dx = 0; dx < spanW; ++dx) {
                     size_t idx = (size_t)dx * 3;
                     screen.DrawPixel(x0 + dx, y, Color(rowBuf[idx], rowBuf[idx + 1], rowBuf[idx + 2]));
@@ -3193,15 +3235,23 @@ namespace CTRPluginFramework
         return true;
     }
 
-    static bool ParseScreenBundle(SessionBuffer &rawSb, size_t len, ScreenBundle &out)
+    static bool ParseScreenBundle(SessionBuffer &rawSb, size_t len, ScreenBundle &out,
+                                  int *outFailStep = nullptr, uint32_t *outRawLen = nullptr)
     {
-        if (!rawSb.ptr) return false;
+        auto fail = [&](int step) -> bool {
+            if (outFailStep) *outFailStep = step;
+            return false;
+        };
+        if (outFailStep) *outFailStep = 0;
+        if (outRawLen) *outRawLen = 0;
+        if (!rawSb.ptr) return fail(1);
         const uint8_t *buf = rawSb.ptr;
         size_t off = 0;
         uint8_t compFlag = 0;
         uint32_t rawLen = 0;
-        if (!ReadU8(buf, len, off, compFlag) || !ReadU32(buf, len, off, rawLen)) return false;
-        if (rawLen == 0 || rawLen > 2 * 1024 * 1024) return false;
+        if (!ReadU8(buf, len, off, compFlag) || !ReadU32(buf, len, off, rawLen)) return fail(2);
+        if (outRawLen) *outRawLen = rawLen;
+        if (rawLen == 0 || rawLen > 2 * 1024 * 1024) return fail(3);
 
         SessionBuffer decompSb;
         AutoFreeSessionBuffer decompGuard{decompSb};
@@ -3209,21 +3259,21 @@ namespace CTRPluginFramework
         size_t rLen = len - off;
         if (compFlag & 1) {
             if (!decompSb.Alloc(0x074A0000, rawLen, 0x07460000)) {
-                return false;
+                return fail(4);
             }
             uLongf destLen = (uLongf)rawLen;
             if (uncompress(decompSb.ptr, &destLen, buf + off, (uLong)(len - off)) != Z_OK || destLen == 0) {
-                return false;
+                return fail(5);
             }
             rawSb.Free();
             raw = decompSb.ptr;
             rLen = (size_t)destLen;
         } else if (rLen < rawLen) {
-            return false;
+            return fail(6);
         }
 
         if (!HeapCanFit(std::min<size_t>(rLen / 2, 65536) + 24576)) {
-            return false;
+            return fail(7);
         }
 
         size_t pOff = 0;
@@ -3232,32 +3282,32 @@ namespace CTRPluginFramework
             !ReadStrU8(raw, rLen, pOff, b.footerLookup) ||
             !ReadStrU8(raw, rLen, pOff, b.footerMode) ||
             !ReadStrU8(raw, rLen, pOff, b.footerAnki)) {
-            return false;
+            return fail(8);
         }
-        if (!ParsePopupGlyphs(raw, rLen, pOff, b.glyphs)) return false;
+        if (!ParsePopupGlyphs(raw, rLen, pOff, b.glyphs)) return fail(9);
 
         uint16_t numCtx = 0;
-        if (!ReadU16(raw, rLen, pOff, numCtx)) return false;
-        if (numCtx > 2048 || (size_t)numCtx * 2 > rLen - pOff) return false;
+        if (!ReadU16(raw, rLen, pOff, numCtx)) return fail(10);
+        if (numCtx > 2048 || (size_t)numCtx * 2 > rLen - pOff) return fail(11);
         b.contexts.resize(numCtx);
         for (uint16_t i = 0; i < numCtx; ++i) {
-            if (!ReadStrU16(raw, rLen, pOff, b.contexts[i])) return false;
+            if (!ReadStrU16(raw, rLen, pOff, b.contexts[i])) return fail(12);
         }
 
         uint16_t numEntries = 0;
-        if (!ReadU16(raw, rLen, pOff, numEntries)) return false;
+        if (!ReadU16(raw, rLen, pOff, numEntries)) return fail(13);
         size_t remBytes = (pOff < rLen) ? (rLen - pOff) : 0;
         if (numEntries > 4096 || !HeapCanFit(std::min<size_t>((size_t)numEntries * 64 + remBytes / 2, 49152) + 16384)) {
-            return false;
+            return fail(14);
         }
         b.entries.resize(numEntries);
         for (uint16_t i = 0; i < numEntries; ++i) {
-            if (!ParseEntryFields(raw, rLen, pOff, b.entries[i], true, &b.contexts)) return false;
+            if (!ParseEntryFields(raw, rLen, pOff, b.entries[i], true, &b.contexts)) return fail(15);
         }
 
         uint16_t numSpots = 0;
-        if (!ReadU16(raw, rLen, pOff, numSpots)) return false;
-        if (numSpots > 2048 || (size_t)numSpots * 9 > rLen - pOff) return false;
+        if (!ReadU16(raw, rLen, pOff, numSpots)) return fail(16);
+        if (numSpots > 2048 || (size_t)numSpots * 9 > rLen - pOff) return fail(17);
         b.spots.resize(numSpots);
         for (uint16_t i = 0; i < numSpots; ++i) {
             ScreenSpot &sp = b.spots[i];
@@ -3265,7 +3315,7 @@ namespace CTRPluginFramework
             if (!ReadI16(raw, rLen, pOff, sp.x1) || !ReadI16(raw, rLen, pOff, sp.y1) ||
                 !ReadI16(raw, rLen, pOff, sp.x2) || !ReadI16(raw, rLen, pOff, sp.y2) ||
                 !ReadU8(raw, rLen, pOff, numVars)) {
-                return false;
+                return fail(18);
             }
             sp.variants.reserve(numVars);
             for (uint8_t vi = 0; vi < numVars; ++vi) {
@@ -3274,13 +3324,13 @@ namespace CTRPluginFramework
                 if (!ReadStrU8(raw, rLen, pOff, sv.enginesLabel) ||
                     !ReadStrU16(raw, rLen, pOff, sv.ocrText) ||
                     !ReadU16(raw, rLen, pOff, nE)) {
-                    return false;
+                    return fail(19);
                 }
-                if (nE > 2048 || (size_t)nE * 2 > rLen - pOff) return false;
+                if (nE > 2048 || (size_t)nE * 2 > rLen - pOff) return fail(20);
                 sv.entryIndices.reserve(nE);
                 for (uint16_t k = 0; k < nE; ++k) {
                     uint16_t eIdx = 0;
-                    if (!ReadU16(raw, rLen, pOff, eIdx) || eIdx >= b.entries.size()) return false;
+                    if (!ReadU16(raw, rLen, pOff, eIdx) || eIdx >= b.entries.size()) return fail(21);
                     sv.entryIndices.push_back(eIdx);
                 }
                 if (!sv.entryIndices.empty()) sp.variants.push_back(std::move(sv));
@@ -3288,8 +3338,8 @@ namespace CTRPluginFramework
         }
 
         uint16_t numParas = 0;
-        if (!ReadU16(raw, rLen, pOff, numParas)) return false;
-        if (numParas > 2048 || (size_t)numParas * 12 > rLen - pOff) return false;
+        if (!ReadU16(raw, rLen, pOff, numParas)) return fail(22);
+        if (numParas > 2048 || (size_t)numParas * 12 > rLen - pOff) return fail(23);
         b.paragraphs.reserve(numParas);
         for (uint16_t i = 0; i < numParas; ++i) {
             ScreenParagraph sp;
@@ -4884,9 +4934,8 @@ namespace CTRPluginFramework
                 !s_botBuffer.AllocSvcOnly(0x072A0000, BOT_FB_RGB_SIZE)) {
                 s_topBuffer.Free();
                 s_botBuffer.Free();
-                s_sdSnapFp[0] = fopen(OCR_SD_SNAP_TOP_PATH, "wb+");
-                s_sdSnapFp[1] = fopen(OCR_SD_SNAP_BOT_PATH, "wb+");
-                if (s_sdSnapFp[0] && s_sdSnapFp[1]) {
+                if (File::Open(s_sdSnapFile[0], OCR_SD_SNAP_TOP_PATH, File::READ | File::WRITE | File::CREATE | File::TRUNCATE) == File::SUCCESS &&
+                    File::Open(s_sdSnapFile[1], OCR_SD_SNAP_BOT_PATH, File::READ | File::WRITE | File::CREATE | File::TRUNCATE) == File::SUCCESS) {
                     sdSnapMode = true;
                 } else {
                     OCR_CloseSdSnapshots();
@@ -4924,8 +4973,8 @@ namespace CTRPluginFramework
         const Screen &topScreen = OSD::GetTopScreen();
         const Screen &botScreen = OSD::GetBottomScreen();
         if (sdSnapMode) {
-            if (!CaptureScreenToFile(topScreen, TOP_WIDTH, TOP_HEIGHT, s_sdSnapFp[0]) ||
-                !CaptureScreenToFile(botScreen, BOT_WIDTH, BOT_HEIGHT, s_sdSnapFp[1])) {
+            if (!CaptureScreenToFile(topScreen, TOP_WIDTH, TOP_HEIGHT, s_sdSnapFile[0]) ||
+                !CaptureScreenToFile(botScreen, BOT_WIDTH, BOT_HEIGHT, s_sdSnapFile[1])) {
                 OSD::Notify("OCR Error: Failed to write screen snapshot", Color::Red);
                 OCR_FreeSessionBuffers();
                 Process::Play();
@@ -4970,6 +5019,19 @@ namespace CTRPluginFramework
                 offlineDict.Close();
                 offlineFont.Close();
             }
+            OCR_DiagLog("INIT tid=%016llX memType=%u n3ds=%d sdSnap=%d topSvc=%d botSvc=%d socSz=0x%lX socHeap=%d socBorrowed=%d localKanji=%d kErr=%s maxHeap=%zu",
+                        (unsigned long long)Process::GetTitleID(),
+                        (unsigned)*(const volatile u8 *)0x1FF80030,
+                        OCR_IsNew3DS() ? 1 : 0,
+                        sdSnapMode ? 1 : 0,
+                        s_topBuffer.isSvc ? 1 : 0,
+                        s_botBuffer.isSvc ? 1 : 0,
+                        (unsigned long)s_socBufferSize,
+                        s_socBufferIsHeap ? 1 : 0,
+                        s_socBorrowed ? 1 : 0,
+                        localKanjiReady ? 1 : 0,
+                        kErr.c_str(),
+                        OCR_ProbeMaxHeap());
         // Ensure server endpoints and PSK are configured on SD card
         OCR_LoadConfig();
         OCR_LoadAnkiCredentials(true);
@@ -5132,8 +5194,8 @@ namespace CTRPluginFramework
         store_be64(titleIdBuf, titleId);
         if (send_encrypted_frame(sock, &tx_stream, titleIdBuf, sizeof(titleIdBuf)) < 0 ||
             (sdSnapMode
-                ? (send_encrypted_frame_from_file(sock, &tx_stream, s_sdSnapFp[0], TOP_FB_RGB_SIZE) < 0 ||
-                   send_encrypted_frame_from_file(sock, &tx_stream, s_sdSnapFp[1], BOT_FB_RGB_SIZE) < 0)
+                ? (send_encrypted_frame_from_file(sock, &tx_stream, s_sdSnapFile[0], TOP_FB_RGB_SIZE) < 0 ||
+                   send_encrypted_frame_from_file(sock, &tx_stream, s_sdSnapFile[1], BOT_FB_RGB_SIZE) < 0)
                 : (send_encrypted_frame(sock, &tx_stream, s_top_rgb, TOP_FB_RGB_SIZE) < 0 ||
                    send_encrypted_frame(sock, &tx_stream, s_bot_rgb, BOT_FB_RGB_SIZE) < 0)) ||
             s_userCancelled) {
@@ -5424,8 +5486,8 @@ namespace CTRPluginFramework
             bool uploadOk =
                 send_encrypted_frame(newSock, &newTx, reTitleBuf, sizeof(reTitleBuf)) >= 0 &&
                 (sdSnapMode
-                    ? (send_encrypted_frame_from_file(newSock, &newTx, s_sdSnapFp[0], TOP_FB_RGB_SIZE) >= 0 &&
-                       send_encrypted_frame_from_file(newSock, &newTx, s_sdSnapFp[1], BOT_FB_RGB_SIZE) >= 0)
+                    ? (send_encrypted_frame_from_file(newSock, &newTx, s_sdSnapFile[0], TOP_FB_RGB_SIZE) >= 0 &&
+                       send_encrypted_frame_from_file(newSock, &newTx, s_sdSnapFile[1], BOT_FB_RGB_SIZE) >= 0)
                     : (send_encrypted_frame(newSock, &newTx, s_top_rgb, TOP_FB_RGB_SIZE) >= 0 &&
                        send_encrypted_frame(newSock, &newTx, s_bot_rgb, BOT_FB_RGB_SIZE) >= 0)) &&
                 send_encrypted_frame(newSock, &newTx, reKeyLabels, sizeof(reKeyLabels)) >= 0 &&
@@ -5675,7 +5737,10 @@ namespace CTRPluginFramework
         };
 
         auto OpenOfflineKanjiWindow = [&](uint32_t kanjiCp) -> bool {
-            if (!localKanjiReady || !offlineDict.LookupKanjiDetails(kanjiCp, activeOfflineKanji)) return false;
+            bool lookupOk = localKanjiReady && offlineDict.LookupKanjiDetails(kanjiCp, activeOfflineKanji);
+            OCR_DiagLog("KANJI_LOCAL cp=U+%04lX ready=%d lookup=%d maxHeap=%zu",
+                        (unsigned long)kanjiCp, localKanjiReady ? 1 : 0, lookupOk ? 1 : 0, OCR_ProbeMaxHeap());
+            if (!lookupOk) return false;
             OCR_FreeKanjiBuffer();
             kanjiTargetScreen = (popupTargetScreen == SCREEN_ID_TOP) ? SCREEN_ID_BOTTOM : SCREEN_ID_TOP;
             hasKanjiWindow = true;
@@ -6276,6 +6341,10 @@ namespace CTRPluginFramework
                     }
 
                     // Fallback to server click if screen bundle is still arriving or click was far from detected text
+                    OCR_DiagLog("CLICK_SERVER scr=%d x=%d y=%d sbReady=%d sbSpots=%zu",
+                                curScreen, curX, curY,
+                                (curScreen < 2 && screenBundles[curScreen].ready) ? 1 : 0,
+                                (curScreen < 2) ? screenBundles[curScreen].spots.size() : 0);
                     uint8_t clickPacket[5];
                     uint16_t netX = htons((uint16_t)curX);
                     uint16_t netY = htons((uint16_t)curY);
@@ -6864,6 +6933,8 @@ namespace CTRPluginFramework
                             SessionBuffer rawSb;
                             AutoFreeSessionBuffer rawGuard{rawSb};
                             if (!rawSb.Alloc(0x07460000, payloadSize, 0x074A0000)) {
+                                OCR_DiagLog("SB_ALLOC_FAIL scr=%d sz=%lu maxHeap=%zu",
+                                            targetScreenId, (unsigned long)payloadSize, OCR_ProbeMaxHeap());
                                 if (!DrainEncryptedPayload(sock, &rx_stream, payloadSize)) MarkDisconnected(false);
                                 continue;
                             }
@@ -6877,7 +6948,14 @@ namespace CTRPluginFramework
                             screenBundles[targetScreenId] = ScreenBundle();
 
                             ScreenBundle nextSb;
-                            if (ParseScreenBundle(rawSb, payloadSize, nextSb) && nextSb.sourceScreenId < 2) {
+                            int parseFailStep = 0;
+                            uint32_t parseRawLen = 0;
+                            bool parseOk = ParseScreenBundle(rawSb, payloadSize, nextSb, &parseFailStep, &parseRawLen);
+                            OCR_DiagLog("SB_RECV scr=%d sz=%lu rawIsSvc=%d parseOk=%d failStep=%d rawLen=%lu spots=%zu entries=%zu glyphs=%zu maxHeap=%zu",
+                                        targetScreenId, (unsigned long)payloadSize, rawSb.isSvc ? 1 : 0,
+                                        parseOk ? 1 : 0, parseFailStep, (unsigned long)parseRawLen,
+                                        nextSb.spots.size(), nextSb.entries.size(), nextSb.glyphs.size(), OCR_ProbeMaxHeap());
+                            if (parseOk && nextSb.sourceScreenId < 2) {
                                 rawSb.Free();
                                 uint8_t replacedScr = nextSb.sourceScreenId;
                                 screenBundles[replacedScr] = std::move(nextSb);
@@ -7003,6 +7081,7 @@ namespace CTRPluginFramework
                         } else if ((flagByte & POPUP_KANJI_FLAG) && payloadSize == KANJI_TALL_PAYLOAD_SIZE &&
                                    (targetScreenId == SCREEN_ID_TOP || targetScreenId == SCREEN_ID_BOTTOM)) {
                             if (!s_kanjiTallBuffer.Alloc(0x07400000, KANJI_TALL_PAYLOAD_SIZE)) {
+                                OCR_DiagLog("KANJI_SRV_OOM1 maxHeap=%zu", OCR_ProbeMaxHeap());
                                 if (cachedPopup.active && cachedPopup.sourceScreenId < 2) {
                                     screenBundles[1 - cachedPopup.sourceScreenId] = ScreenBundle();
                                 } else {
@@ -7011,6 +7090,7 @@ namespace CTRPluginFramework
                                 }
                             }
                             if (!s_kanjiTallBuffer.Alloc(0x07400000, KANJI_TALL_PAYLOAD_SIZE)) {
+                                OCR_DiagLog("KANJI_SRV_OOM2 maxHeap=%zu", OCR_ProbeMaxHeap());
                                 // Drain payload using stack buffer so TCP stream stays in sync without heap OOM
                                 if (!DrainEncryptedPayload(sock, &rx_stream, payloadSize)) {
                                     MarkDisconnected(false);
