@@ -855,6 +855,9 @@ namespace CTRPluginFramework
         }
         std::string wErr;
         OfflineAnki::RewriteQueue(OCR_OFFLINE_ANKI_PATH, remaining, wErr);
+        if (!OCR_IsNew3DS()) {
+            OfflineAnki::CloseIdleConnection();
+        }
         summaryOut = "Synced " + std::to_string(synced) + "/" + std::to_string((int)queued.size()) +
                      " queued cards (" + std::to_string((int)remaining.size()) + " remaining).";
         if (!lastErr.empty() && !remaining.empty()) {
@@ -5893,7 +5896,8 @@ namespace CTRPluginFramework
             bgOcr.botRgb = s_bot_rgb;
             bgOcr.cachedLines = cachedOfflineLines;
             bgOcr.titleId = Process::GetTitleID();
-            bgOcr.prewarmAnkiWeb = (s_ankiUploadMode != OfflineAnki::MODE_ANKICONNECT &&
+            bgOcr.prewarmAnkiWeb = (OCR_IsNew3DS() &&
+                                    s_ankiUploadMode != OfflineAnki::MODE_ANKICONNECT &&
                                     !s_ankiUser.empty() && !s_ankiPass.empty());
             bgOcr.phase.store(1, std::memory_order_release);
 
@@ -6727,6 +6731,9 @@ namespace CTRPluginFramework
                             card.topRgb = s_top_rgb;
                             card.botRgb = s_bot_rgb;
                             uploaded = OfflineAnki::UploadCard(card, ucfg, upStatus, upErr);
+                            if (!OCR_IsNew3DS()) {
+                                OfflineAnki::CloseIdleConnection();
+                            }
                         }
                         u64 upMs = (svcGetSystemTick() - tUp0) / 268123ULL;
                         char msBuf[24];
@@ -6931,6 +6938,9 @@ namespace CTRPluginFramework
                                 card.topRgb = s_top_rgb;
                                 card.botRgb = s_bot_rgb;
                                 uploaded = OfflineAnki::UploadCard(card, ucfg, upStatus, upErr);
+                                if (!OCR_IsNew3DS()) {
+                                    OfflineAnki::CloseIdleConnection();
+                                }
                             }
                             u64 upMs = (svcGetSystemTick() - tUp0) / 268123ULL;
                             char msBuf[24];

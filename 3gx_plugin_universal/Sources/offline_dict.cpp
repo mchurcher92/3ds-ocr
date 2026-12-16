@@ -1019,8 +1019,12 @@ bool DictionaryEngine::Open(const char *jmdictPath, const char *kanjidicPath, st
     sparseOffs_ = offs;
     sparseCount_ = count;
 
-    cache_.resize(4);
-    keyCache_.resize(4);
+    size_t nCacheSlots = 4;
+#ifdef __3DS__
+    if (*(const volatile uint8_t *)0x1FF80030 < 6) nCacheSlots = 2;
+#endif
+    cache_.resize(nCacheSlots);
+    keyCache_.resize(nCacheSlots);
 
     if (kanjiFile_.OpenRead(kanjidicPath)) {
         uint8_t khdr[16];
@@ -1225,6 +1229,9 @@ bool DictionaryEngine::ReadBlock(uint32_t blockId, const std::vector<uint8_t> *&
             lruIdx = (int)i;
         }
     }
+
+    cache_[lruIdx].blockId = 0xFFFFFFFFu;
+    std::vector<uint8_t>().swap(cache_[lruIdx].data);
 
     uint8_t offBuf[8];
     if (!jmdictFile_.SeekSet(blockOffTableFileOff_ + (uint64_t)blockId * 4) ||
