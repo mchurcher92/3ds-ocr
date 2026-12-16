@@ -310,7 +310,8 @@ def _char_code_to_key_str(code: int) -> str:
 
 GLOSS_VISIBLE_LINES = 7
 GLOSS_SCROLL_STEP = 2
-POS_SCROLL_STEP = 6
+POS_VISIBLE_LINES = 3
+POS_SCROLL_STEP = 1
 TOP_DIM = (400, 240)
 BOT_DIM = (320, 240)
 POPUP_DIM = (320, 240)
@@ -7720,10 +7721,10 @@ def _wrap_result_glosses(result: DictionaryResult) -> List[str]:
 def _wrap_pos_lines(
     pos_text: str,
     font_reading: Any,
-    max_w: int = 296,
-    max_lines: int = 3,
+    max_w: int = 292,
+    max_lines: int = 0,
 ) -> List[str]:
-    """Word-wrap `pos_text` by pixel width up to `max_lines`, truncating with `…` on overflow."""
+    """Word-wrap `pos_text` by pixel width; if `max_lines > 0`, truncate with `…` on overflow."""
     text = (pos_text or "Word").strip() or "Word"
     if font_reading is None:
         return [text[:POS_WINDOW_CHARS]]
@@ -7740,6 +7741,7 @@ def _wrap_pos_lines(
     lines: List[str] = []
     words = text.split(" ")
     cur = ""
+    unlimited = max_lines <= 0
 
     def _push_overflow(rem: str) -> None:
         s = rem
@@ -7748,7 +7750,7 @@ def _wrap_pos_lines(
         lines.append(s + "…")
 
     for wi, w in enumerate(words):
-        if len(lines) >= max_lines:
+        if not unlimited and len(lines) >= max_lines:
             break
         sep = " " if cur else ""
         cand = cur + sep + w
@@ -7757,7 +7759,7 @@ def _wrap_pos_lines(
             continue
 
         if cur:
-            if len(lines) == max_lines - 1:
+            if not unlimited and len(lines) == max_lines - 1:
                 rem = cur + " " + " ".join(words[wi:])
                 _push_overflow(rem)
                 cur = ""
@@ -7771,7 +7773,7 @@ def _wrap_pos_lines(
         else:
             chunk = ""
             for ci, ch in enumerate(w):
-                if len(lines) == max_lines - 1:
+                if not unlimited and len(lines) == max_lines - 1:
                     rem = chunk + w[ci:] + (
                         " " + " ".join(words[wi + 1 :]) if wi + 1 < len(words) else ""
                     )
@@ -7783,12 +7785,12 @@ def _wrap_pos_lines(
                     chunk = ch
                 else:
                     chunk += ch
-            if len(lines) >= max_lines:
+            if not unlimited and len(lines) >= max_lines:
                 cur = ""
                 break
             cur = chunk
 
-    if cur and len(lines) < max_lines:
+    if cur and (unlimited or len(lines) < max_lines):
         lines.append(cur)
     return lines or [text]
 
@@ -7806,12 +7808,14 @@ def compute_popup_scroll_limits(result: DictionaryResult) -> Tuple[int, int]:
         title_w = len(full_title) * 16
     title_lines_count = 1 if title_w <= 295 else (2 if has_reading else 2)
     extra_y = max(0, title_lines_count - 1) * 22
-    pos_lines = _wrap_pos_lines(result.pos or "Word", font_reading, 296, 3)
-    extra_pos_y = max(0, len(pos_lines) - 1) * 16
+    all_pos = _wrap_pos_lines(result.pos or "Word", font_reading, 292, 0)
+    vis_pos = min(POS_VISIBLE_LINES, len(all_pos))
+    extra_pos_y = max(0, vis_pos - 1) * 16
     gloss_start_y = 90 + extra_y + extra_pos_y
     vis_gloss = max(1, min(GLOSS_VISIBLE_LINES, (212 - gloss_start_y + 3) // 17))
     max_gloss_y = max(0, len(all_lines) - vis_gloss)
-    return max_gloss_y, 0
+    max_pos_scroll = max(0, len(all_pos) - POS_VISIBLE_LINES)
+    return max_gloss_y, max_pos_scroll
 
 
 def render_dictionary_popup(
@@ -7959,17 +7963,29 @@ def render_dictionary_popup(
 
     extra_y = max(0, len(title_lines) - 1) * 22
     pos_y = 64 + extra_y
-    pos_lines = _wrap_pos_lines(result.pos or "Word", font_reading, 296, 3)
-    extra_pos_y = max(0, len(pos_lines) - 1) * 16
+    all_pos = _wrap_pos_lines(result.pos or "Word", font_reading, 292, 0)
+    vis_pos = min(POS_VISIBLE_LINES, len(all_pos))
+    max_pos_scroll = max(0, len(all_pos) - POS_VISIBLE_LINES)
+    extra_pos_y = max(0, vis_pos - 1) * 16
     div_y = 85 + extra_y + extra_pos_y
     gloss_start_y = 90 + extra_y + extra_pos_y
     vis_gloss = max(1, min(GLOSS_VISIBLE_LINES, (212 - gloss_start_y + 3) // 17))
 
-    # Grammar note / Part of speech header (word-wrapped)
+    # Grammar note / Part of speech header (word-wrapped, scrollable via D-Pad Left / Right)
     all_lines = _wrap_result_glosses(result)
     max_gloss_y = max(0, len(all_lines) - vis_gloss)
-    for pi, p_ln in enumerate(pos_lines):
+    pos_offset = max(0, min(pos_scroll_x, max_pos_scroll))
+    visible_pos = all_pos[pos_offset : pos_offset + vis_pos]
+    for pi, p_ln in enumerate(visible_pos):
         draw.text((12, pos_y + pi * 16), p_ln, fill=(125, 210, 175), font=font_reading)
+    if max_pos_scroll > 0:
+        pt_top = pos_y
+        pt_bot = pos_y + vis_pos * 16 - 3
+        pt_h = max(12, pt_bot - pt_top)
+        draw.rectangle([311, pt_top, 314, pt_bot], fill=(38, 46, 68))
+        thumb_h = max(8, int(pt_h * (vis_pos / float(len(all_pos)))))
+        thumb_y = pt_top + int((pt_h - thumb_h) * (pos_offset / float(max_pos_scroll)))
+        draw.rectangle([311, thumb_y, 314, thumb_y + thumb_h], fill=(125, 210, 175))
 
     draw.line([(12, div_y), (308, div_y)], fill=(55, 68, 95), width=1)
 

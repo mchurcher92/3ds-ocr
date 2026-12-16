@@ -3176,6 +3176,7 @@ namespace CTRPluginFramework
         int posY;
         int divY;
         int glossStartY;
+        int visiblePosLines;
         int visibleGlossLines;
     };
 
@@ -3210,8 +3211,9 @@ namespace CTRPluginFramework
                                       int maxPx, int maxLines, std::vector<std::string> &out)
     {
         std::string src = text.empty() ? "Word" : text;
-        if (MeasureGlyphTextWidth(glyphs, 1, src) <= maxPx || maxLines <= 1) {
-            out.push_back((maxLines <= 1) ? TruncateGlyphText(glyphs, 1, src, maxPx) : src);
+        const bool unlimited = (maxLines <= 0);
+        if (MeasureGlyphTextWidth(glyphs, 1, src) <= maxPx || maxLines == 1) {
+            out.push_back((maxLines == 1) ? TruncateGlyphText(glyphs, 1, src, maxPx) : src);
             return;
         }
         std::vector<std::string> words;
@@ -3226,7 +3228,7 @@ namespace CTRPluginFramework
             s = sp + 1;
         }
         std::string cur;
-        for (size_t wi = 0; wi < words.size() && (int)out.size() < maxLines; ++wi) {
+        for (size_t wi = 0; wi < words.size() && (unlimited || (int)out.size() < maxLines); ++wi) {
             const std::string &w = words[wi];
             std::string cand = cur.empty() ? w : (cur + " " + w);
             if (MeasureGlyphTextWidth(glyphs, 1, cand) <= maxPx) {
@@ -3234,7 +3236,7 @@ namespace CTRPluginFramework
                 continue;
             }
             if (!cur.empty()) {
-                if ((int)out.size() == maxLines - 1) {
+                if (!unlimited && (int)out.size() == maxLines - 1) {
                     std::string rem = cur;
                     for (size_t j = wi; j < words.size(); ++j) rem += " " + words[j];
                     out.push_back(TruncateGlyphText(glyphs, 1, rem, maxPx));
@@ -3249,12 +3251,12 @@ namespace CTRPluginFramework
             } else {
                 std::string rem = w;
                 for (size_t j = wi + 1; j < words.size(); ++j) rem += " " + words[j];
-                AppendWrappedGlyphSegment(glyphs, 1, rem, maxPx, maxLines, out);
+                AppendWrappedGlyphSegment(glyphs, 1, rem, maxPx, unlimited ? 64 : maxLines, out);
                 cur.clear();
                 break;
             }
         }
-        if (!cur.empty() && (int)out.size() < maxLines) {
+        if (!cur.empty() && (unlimited || (int)out.size() < maxLines)) {
             out.push_back(cur);
         }
         if (out.empty()) out.push_back(src);
@@ -3277,8 +3279,9 @@ namespace CTRPluginFramework
         if (tl.lines.empty()) tl.lines.push_back(res.headword);
         int extraY = std::max(0, (int)tl.lines.size() - 1) * 22;
         tl.posY = 64 + extraY;
-        AppendWrappedPosLines(glyphs, res.pos, 296, 3, tl.posLines);
-        int extraPosY = std::max(0, (int)tl.posLines.size() - 1) * 16;
+        AppendWrappedPosLines(glyphs, res.pos, 292, 0, tl.posLines);
+        tl.visiblePosLines = std::min(3, (int)tl.posLines.size());
+        int extraPosY = std::max(0, tl.visiblePosLines - 1) * 16;
         tl.divY = 85 + extraY + extraPosY;
         tl.glossStartY = 90 + extraY + extraPosY;
         tl.visibleGlossLines = std::max(1, std::min(GLOSS_VISIBLE_LINES, (212 - tl.glossStartY + 3) / 17));
@@ -3401,9 +3404,20 @@ namespace CTRPluginFramework
             DrawGlyphText(screen, xOff, glyphs, 2, tl.lines[i], 12, 36 + (int)i * 22, Color(255, 230, 115), bgBody, 312);
         }
 
-        // Grammar / POS word-wrapped lines
-        for (size_t i = 0; i < tl.posLines.size(); ++i) {
-            DrawGlyphText(screen, xOff, glyphs, 1, tl.posLines[i], 12, tl.posY + (int)i * 16, Color(125, 210, 175), bgBody, 312);
+        // Grammar / POS word-wrapped lines (scrollable via D-Pad Left / Right)
+        int totalPos = (int)tl.posLines.size();
+        int maxPosScroll = std::max(0, totalPos - tl.visiblePosLines);
+        int posOff = std::max(0, std::min(posScrollX, maxPosScroll));
+        for (int i = 0; i < tl.visiblePosLines && (posOff + i) < totalPos; ++i) {
+            DrawGlyphText(screen, xOff, glyphs, 1, tl.posLines[(size_t)(posOff + i)], 12, tl.posY + i * 16, Color(125, 210, 175), bgBody, 309);
+        }
+        if (maxPosScroll > 0) {
+            int ptTop = tl.posY;
+            int ptH = std::max(12, tl.visiblePosLines * 16 - 2);
+            screen.DrawRect(xOff + 311, ptTop, 4, ptH, Color(38, 46, 68), true);
+            int thumbH = std::max(8, (ptH * tl.visiblePosLines) / totalPos);
+            int thumbY = ptTop + ((ptH - thumbH) * posOff) / maxPosScroll;
+            screen.DrawRect(xOff + 311, thumbY, 4, thumbH, Color(125, 210, 175), true);
         }
 
         // Divider line
@@ -3837,8 +3851,11 @@ namespace CTRPluginFramework
         }
 
         // 3. POS lines starting at tl.posY, fontId=1
-        for (size_t i = 0; i < tl.posLines.size(); ++i) {
-            if (TryGetKanjiInText(glyphs, 1, tl.posLines[i], 12, tl.posY + (int)i * 16 - 2, 18, popX, popY, outKanji, 312)) {
+        int totalPos = (int)tl.posLines.size();
+        int maxPosScroll = std::max(0, totalPos - tl.visiblePosLines);
+        int posOff = std::max(0, std::min(posScrollX, maxPosScroll));
+        for (int i = 0; i < tl.visiblePosLines && (posOff + i) < totalPos; ++i) {
+            if (TryGetKanjiInText(glyphs, 1, tl.posLines[(size_t)(posOff + i)], 12, tl.posY + i * 16 - 2, 18, popX, popY, outKanji, 309)) {
                 return true;
             }
         }
@@ -6298,15 +6315,16 @@ namespace CTRPluginFramework
                             if (dpadHoldTicks > 14 && ((dpadHoldTicks - 14) % 3) == 0) trig |= held;
                         }
                         if (trig != 0) {
-                            int visGloss = ComputePopupTitleLayout(activeGlyphs, curEntry).visibleGlossLines;
+                            PopupTitleLayout ptl = ComputePopupTitleLayout(activeGlyphs, curEntry);
+                            int visGloss = ptl.visibleGlossLines;
                             int maxGlossY = std::max(0, (int)curEntry.wrappedLines.size() - visGloss);
-                            int maxPosX = 0;
+                            int maxPosX = std::max(0, (int)ptl.posLines.size() - ptl.visiblePosLines);
                             int oldG = gScroll;
                             int oldP = pScroll;
                             if (trig & Key::DPadUp)        gScroll = std::max(0, gScroll - 1);
                             else if (trig & Key::DPadDown) gScroll = std::min(maxGlossY, gScroll + 1);
-                            else if (trig & Key::DPadLeft) pScroll = std::max(0, pScroll - 4);
-                            else if (trig & Key::DPadRight) pScroll = std::min(maxPosX, pScroll + 4);
+                            else if (trig & Key::DPadLeft) pScroll = std::max(0, pScroll - 1);
+                            else if (trig & Key::DPadRight) pScroll = std::min(maxPosX, pScroll + 1);
                             if (gScroll != oldG || pScroll != oldP) {
                                 sBanner.clear();
                                 needRedraw = true;
