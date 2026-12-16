@@ -26,8 +26,7 @@ namespace CTRPluginFramework
         settings.AllowActionReplay = false;
         settings.AllowSearchEngine = false;
         settings.WaitTimeToBoot = Seconds(5.f);
-        const u64 tid = Process::GetTitleID();
-        settings.UseGameHidMemory = ((tid & 0xFF000000ULL) != 0);
+        settings.UseGameHidMemory = true;
     }
 
     static MenuEntry *s_entryAnkiLogin = nullptr;
