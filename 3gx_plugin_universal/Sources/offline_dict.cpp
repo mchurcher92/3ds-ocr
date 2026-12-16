@@ -957,29 +957,41 @@ bool DictionaryEngine::Open(const char *jmdictPath, const char *kanjidicPath, st
 
 #ifdef __3DS__
     uint32_t allocSz = (totalBytes + 0xFFFu) & ~0xFFFu;
-    u32 outAddr = 0;
-    bool mapped = false;
-    const MemOp regs[2] = {
-        (MemOp)(MEMOP_ALLOC | MEMREGION_APPLICATION),
-        (MemOp)(MEMOP_ALLOC | MEMREGION_SYSTEM)
-    };
-    const MemPerm rw = (MemPerm)(MEMPERM_READ | MEMPERM_WRITE);
-    for (int r = 0; r < 2 && !mapped; ++r) {
-        if (R_SUCCEEDED(svcControlMemoryUnsafe(&outAddr, 0x07430000u, allocSz, regs[r], rw)) && outAddr) {
-            mapped = true;
-            break;
+    auto tryAllocAt = [&](u32 va) -> bool {
+        u32 outAddr = 0;
+        if (R_SUCCEEDED(svcControlMemoryUnsafe(&outAddr, va, allocSz,
+                (MemOp)(MEMOP_REGION_SYSTEM | MEMOP_ALLOC),
+                (MemPerm)(MEMPERM_READ | MEMPERM_WRITE))) && outAddr != 0) {
+            sparseMem_ = (uint8_t *)(uintptr_t)outAddr;
+            sparseMemAllocSz_ = allocSz;
+            base = sparseMem_;
+            return true;
         }
-        for (u32 va = 0x07460000u; va <= 0x07EC0000u; va += 0x40000u) {
-            if (R_SUCCEEDED(svcControlMemoryUnsafe(&outAddr, va, allocSz, regs[r], rw)) && outAddr) {
-                mapped = true;
+        outAddr = 0;
+        if (R_SUCCEEDED(svcControlMemoryUnsafe(&outAddr, va, allocSz,
+                (MemOp)(MEMOP_REGION_APP | MEMOP_ALLOC),
+                (MemPerm)(MEMPERM_READ | MEMPERM_WRITE))) && outAddr != 0) {
+            sparseMem_ = (uint8_t *)(uintptr_t)outAddr;
+            sparseMemAllocSz_ = allocSz;
+            base = sparseMem_;
+            return true;
+        }
+        return false;
+    };
+    u32 scanAddr = 0x07430000u;
+    while (scanAddr < 0x07F00000u) {
+        MemInfo mi;
+        PageInfo pi;
+        if (R_FAILED(svcQueryMemory(&mi, &pi, scanAddr))) break;
+        if (mi.state == MEMSTATE_FREE && mi.size >= allocSz) {
+            u32 cand = (mi.base_addr < scanAddr) ? scanAddr : mi.base_addr;
+            if (cand + allocSz <= mi.base_addr + mi.size && tryAllocAt(cand)) {
                 break;
             }
         }
-    }
-    if (mapped) {
-        sparseMem_ = (uint8_t *)(uintptr_t)outAddr;
-        sparseMemAllocSz_ = allocSz;
-        base = sparseMem_;
+        u32 next = mi.base_addr + mi.size;
+        if (next <= scanAddr) break;
+        scanAddr = next;
     }
 #endif
 
