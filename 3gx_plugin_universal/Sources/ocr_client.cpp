@@ -2919,7 +2919,7 @@ namespace CTRPluginFramework
     {
         uint16_t count = 0;
         if (!ReadU16(buf, len, off, count)) return false;
-        if (count > 4096 || !HeapCanFit((size_t)count * 48 + 49152)) return false;
+        if (count > 4096 || !HeapCanFit(std::min<size_t>((size_t)count * 24, 32768) + 16384)) return false;
         for (uint16_t i = 0; i < count; ++i) {
             uint32_t cp = 0;
             uint8_t fid = 0, gw = 0, gh = 0, adv = 0;
@@ -3061,7 +3061,7 @@ namespace CTRPluginFramework
             return false;
         }
 
-        if (!HeapCanFit(rLen + 98304)) {
+        if (!HeapCanFit(std::min<size_t>(rLen / 2, 65536) + 24576)) {
             return false;
         }
 
@@ -3086,7 +3086,7 @@ namespace CTRPluginFramework
         uint16_t numEntries = 0;
         if (!ReadU16(raw, rLen, pOff, numEntries)) return false;
         size_t remBytes = (pOff < rLen) ? (rLen - pOff) : 0;
-        if (numEntries > 4096 || !HeapCanFit((size_t)numEntries * sizeof(PopupEntry) + remBytes + 65536)) {
+        if (numEntries > 4096 || !HeapCanFit(std::min<size_t>((size_t)numEntries * 64 + remBytes / 2, 49152) + 16384)) {
             return false;
         }
         b.entries.resize(numEntries);
@@ -3610,74 +3610,6 @@ namespace CTRPluginFramework
         uint32_t cp;
     };
 
-    static void TallFillRect(u8 *buf, int x, int y, int w, int h, uint8_t r, uint8_t g, uint8_t b)
-    {
-        int x0 = std::max(0, x), y0 = std::max(0, y);
-        int x1 = std::min(POPUP_WIDTH, x + w), y1 = std::min(KANJI_TALL_HEIGHT, y + h);
-        for (int py = y0; py < y1; ++py) {
-            u8 *row = buf + ((size_t)py * POPUP_WIDTH + x0) * 3;
-            for (int px = x0; px < x1; ++px) {
-                row[0] = r; row[1] = g; row[2] = b;
-                row += 3;
-            }
-        }
-    }
-
-    static void TallDrawRectOutline(u8 *buf, int x, int y, int w, int h, uint8_t r, uint8_t g, uint8_t b)
-    {
-        TallFillRect(buf, x, y, w, 1, r, g, b);
-        TallFillRect(buf, x, y + h - 1, w, 1, r, g, b);
-        TallFillRect(buf, x, y, 1, h, r, g, b);
-        TallFillRect(buf, x + w - 1, y, 1, h, r, g, b);
-    }
-
-    static int TallDrawText(u8 *buf, OfflineFont::FontPack &fp,
-                            std::unordered_map<uint64_t, OfflineFont::GlyphData> &fcache,
-                            uint8_t fontId, const std::string &text, int startX, int startY,
-                            uint8_t fr, uint8_t fg, uint8_t fb, int maxRightX,
-                            std::vector<OfflineKanjiHotspot> *hotspots = nullptr, int lineH = 14)
-    {
-        fp.LoadGlyphsForText(fontId, text, fcache);
-        int penX = startX;
-        for (uint32_t cp : Utf8ToCodepoints(text)) {
-            uint64_t key = ((uint64_t)fontId << 32) | (uint64_t)cp;
-            auto it = fcache.find(key);
-            int adv = (it != fcache.end()) ? (int)it->second.advanceX : ((cp > 0x7E) ? 12 : 7);
-            if (penX + adv > maxRightX) break;
-            if (hotspots && (IsKanjiCodepoint(cp) || (cp >= 0x2E80 && cp <= 0x2FDF))) {
-                hotspots->push_back({penX - 1, startY - 1, penX + adv + 1, startY + lineH, cp});
-            }
-            if (it != fcache.end()) {
-                const OfflineFont::GlyphData &g = it->second;
-                if (g.width > 0 && g.height > 0 && !g.packed.empty()) {
-                    int gx0 = penX + g.offsetX;
-                    int gy0 = startY + g.offsetY;
-                    size_t totalPx = (size_t)g.width * g.height;
-                    for (size_t p = 0; p < totalPx; ++p) {
-                        uint8_t byteVal = g.packed[p >> 1];
-                        uint8_t nib = ((p & 1) == 0) ? (byteVal >> 4) : (byteVal & 0x0F);
-                        if (nib == 0) continue;
-                        int px = gx0 + (int)(p % g.width);
-                        int py = gy0 + (int)(p / g.width);
-                        if (px < 2 || px >= maxRightX || py < 2 || py >= KANJI_TALL_HEIGHT - 2) continue;
-                        u8 *dst = buf + ((size_t)py * POPUP_WIDTH + px) * 3;
-                        if (nib == 15) {
-                            dst[0] = fr; dst[1] = fg; dst[2] = fb;
-                        } else {
-                            uint16_t a = (uint16_t)nib * 17;
-                            uint16_t inv = 255 - a;
-                            dst[0] = (u8)((dst[0] * inv + fr * a) >> 8);
-                            dst[1] = (u8)((dst[1] * inv + fg * a) >> 8);
-                            dst[2] = (u8)((dst[2] * inv + fb * a) >> 8);
-                        }
-                    }
-                }
-            }
-            penX += adv;
-        }
-        return penX;
-    }
-
     static int TallMeasureText(OfflineFont::FontPack &fp,
                                std::unordered_map<uint64_t, OfflineFont::GlyphData> &fcache,
                                uint8_t fontId, const std::string &text)
@@ -3711,19 +3643,88 @@ namespace CTRPluginFramework
         return lines;
     }
 
-    static int RenderOfflineKanjiToTallBuffer(u8 *tallBuf, const OfflineDict::KanjiDetails &kd,
-                                              OfflineFont::FontPack &fp,
-                                              std::vector<OfflineKanjiHotspot> &outHotspots)
+    static int DrawOfflineKanjiToScreen(int targetScreenId, const OfflineDict::KanjiDetails &kd,
+                                        OfflineFont::FontPack &fp, int scrollY,
+                                        std::vector<OfflineKanjiHotspot> &outHotspots)
     {
         outHotspots.clear();
         std::unordered_map<uint64_t, OfflineFont::GlyphData> fcache;
 
-        // Body & header
-        TallFillRect(tallBuf, 0, 0, POPUP_WIDTH, KANJI_TALL_HEIGHT, 20, 24, 34);
-        TallFillRect(tallBuf, 2, 2, POPUP_WIDTH - 4, 30, 34, 42, 64);
+        const Screen &screen = (targetScreenId == SCREEN_ID_TOP) ? OSD::GetTopScreen() : OSD::GetBottomScreen();
+        const int xOff = (targetScreenId == SCREEN_ID_TOP) ? ((TOP_WIDTH - POPUP_WIDTH) / 2) : 0;
+        static const int HEADER_HEIGHT   = 32;
+        static const int FOOTER_SCREEN_Y = 216;
 
-        TallDrawText(tallBuf, fp, fcache, 1, "[Kanji Details]  " + kd.literal, 10, 8, 185, 215, 255, 245);
-        TallDrawText(tallBuf, fp, fcache, 0, "[B: Close]", 250, 9, 150, 175, 210, 316);
+        auto scrFillRect = [&](int x, int y, int w, int h, uint8_t r, uint8_t g, uint8_t b, int clipY0, int clipY1) {
+            int x0 = std::max(0, x), y0 = std::max(clipY0, y);
+            int x1 = std::min(POPUP_WIDTH, x + w), y1 = std::min(clipY1, y + h);
+            Color col(r, g, b);
+            for (int py = y0; py < y1; ++py) {
+                for (int px = x0; px < x1; ++px) {
+                    screen.DrawPixel(xOff + px, py, col);
+                }
+            }
+        };
+
+        auto scrDrawOutline = [&](int x, int y, int w, int h, uint8_t r, uint8_t g, uint8_t b, int clipY0, int clipY1) {
+            scrFillRect(x, y, w, 1, r, g, b, clipY0, clipY1);
+            scrFillRect(x, y + h - 1, w, 1, r, g, b, clipY0, clipY1);
+            scrFillRect(x, y, 1, h, r, g, b, clipY0, clipY1);
+            scrFillRect(x + w - 1, y, 1, h, r, g, b, clipY0, clipY1);
+        };
+
+        auto scrDrawText = [&](uint8_t fontId, const std::string &text, int startX, int drawY,
+                               uint8_t fr, uint8_t fg, uint8_t fb, uint8_t bgR, uint8_t bgG, uint8_t bgB,
+                               int maxRightX, int clipY0, int clipY1,
+                               std::vector<OfflineKanjiHotspot> *hotspots = nullptr, int lineH = 14, int hotspotY = 0) {
+            fp.LoadGlyphsForText(fontId, text, fcache);
+            int penX = startX;
+            for (uint32_t cp : Utf8ToCodepoints(text)) {
+                uint64_t key = ((uint64_t)fontId << 32) | (uint64_t)cp;
+                auto it = fcache.find(key);
+                int adv = (it != fcache.end()) ? (int)it->second.advanceX : ((cp > 0x7E) ? 12 : 7);
+                if (penX + adv > maxRightX) break;
+                if (hotspots && (IsKanjiCodepoint(cp) || (cp >= 0x2E80 && cp <= 0x2FDF))) {
+                    hotspots->push_back({penX - 1, hotspotY - 1, penX + adv + 1, hotspotY + lineH, cp});
+                }
+                if (it != fcache.end()) {
+                    const OfflineFont::GlyphData &g = it->second;
+                    if (g.width > 0 && g.height > 0 && !g.packed.empty()) {
+                        int gx0 = penX + g.offsetX;
+                        int gy0 = drawY + g.offsetY;
+                        size_t totalPx = (size_t)g.width * g.height;
+                        for (size_t p = 0; p < totalPx; ++p) {
+                            uint8_t byteVal = g.packed[p >> 1];
+                            uint8_t nib = ((p & 1) == 0) ? (byteVal >> 4) : (byteVal & 0x0F);
+                            if (nib == 0) continue;
+                            int px = gx0 + (int)(p % g.width);
+                            int py = gy0 + (int)(p / g.width);
+                            if (px < 2 || px >= maxRightX || py < clipY0 || py >= clipY1) continue;
+                            if (nib == 15) {
+                                screen.DrawPixel(xOff + px, py, Color(fr, fg, fb));
+                            } else {
+                                uint16_t a = (uint16_t)nib * 17;
+                                uint16_t inv = 255 - a;
+                                screen.DrawPixel(xOff + px, py, Color(
+                                    (u8)((bgR * inv + fr * a) >> 8),
+                                    (u8)((bgG * inv + fg * a) >> 8),
+                                    (u8)((bgB * inv + fb * a) >> 8)));
+                            }
+                        }
+                    }
+                }
+                penX += adv;
+            }
+            return penX;
+        };
+
+        // 1. Pinned header (y=0..31)
+        scrFillRect(0, 0, POPUP_WIDTH, HEADER_HEIGHT, 34, 42, 64, 0, HEADER_HEIGHT);
+        scrDrawText(1, "[Kanji Details]  " + kd.literal, 10, 8, 185, 215, 255, 34, 42, 64, 245, 2, HEADER_HEIGHT - 1);
+        scrDrawText(0, "[B: Close]", 250, 9, 150, 175, 210, 34, 42, 64, 316, 2, HEADER_HEIGHT - 1);
+
+        // 2. Scrollable body background (y=32..215)
+        scrFillRect(0, HEADER_HEIGHT, POPUP_WIDTH, FOOTER_SCREEN_Y - HEADER_HEIGHT, 20, 24, 34, HEADER_HEIGHT, FOOTER_SCREEN_Y);
 
         // Right column (x=140, maxW=168)
         const int rx = 140;
@@ -3736,7 +3737,7 @@ namespace CTRPluginFramework
         if (kd.freq > 0) metaParts.push_back("Freq #" + std::to_string(kd.freq));
         if (metaParts.empty()) metaParts.push_back("General Kanji");
         for (const auto &ln : TallWrapItems(fp, fcache, 0, metaParts, " · ", rMaxW)) {
-            TallDrawText(tallBuf, fp, fcache, 0, ln, rx, yCur, 255, 220, 110, 312, &outHotspots, 13);
+            scrDrawText(0, ln, rx, yCur - scrollY, 255, 220, 110, 20, 24, 34, 312, HEADER_HEIGHT, FOOTER_SCREEN_Y, &outHotspots, 13, yCur);
             yCur += 14;
         }
         yCur += 2;
@@ -3748,7 +3749,7 @@ namespace CTRPluginFramework
                 size_t k = s.find("・", p);
                 if (k == std::string::npos) { v.push_back(s.substr(p)); break; }
                 if (k > p) v.push_back(s.substr(p, k - p));
-                p = k + 3; // UTF-8 length of ・
+                p = k + 3;
             }
             return v;
         };
@@ -3759,9 +3760,9 @@ namespace CTRPluginFramework
             auto lines = TallWrapItems(fp, fcache, 1, items, "・", rMaxW - 22);
             for (size_t i = 0; i < lines.size(); ++i) {
                 if (i == 0) {
-                    TallDrawText(tallBuf, fp, fcache, 0, lbl, rx, yCur, 125, 210, 175, rx + 22);
+                    scrDrawText(0, lbl, rx, yCur - scrollY, 125, 210, 175, 20, 24, 34, rx + 22, HEADER_HEIGHT, FOOTER_SCREEN_Y);
                 }
-                TallDrawText(tallBuf, fp, fcache, 1, lines[i], rx + 22, yCur, cr, cg, cb, 312, &outHotspots, 15);
+                scrDrawText(1, lines[i], rx + 22, yCur - scrollY, cr, cg, cb, 20, 24, 34, 312, HEADER_HEIGHT, FOOTER_SCREEN_Y, &outHotspots, 15, yCur);
                 yCur += 16;
             }
         };
@@ -3770,9 +3771,9 @@ namespace CTRPluginFramework
         drawReadings("名:", kd.nanori, 215, 225, 235);
 
         yCur += 4;
-        TallFillRect(tallBuf, rx, yCur - 2, 168, 1, 40, 50, 70);
+        scrFillRect(rx, yCur - 2 - scrollY, 168, 1, 40, 50, 70, HEADER_HEIGHT, FOOTER_SCREEN_Y);
         std::string strkLbl = (kd.strokes > 0) ? ("Strokes: " + std::to_string(kd.strokes)) : "Strokes: -";
-        TallDrawText(tallBuf, fp, fcache, 0, strkLbl, rx, yCur, 200, 220, 240, 312);
+        scrDrawText(0, strkLbl, rx, yCur - scrollY, 200, 220, 240, 20, 24, 34, 312, HEADER_HEIGHT, FOOTER_SCREEN_Y);
         yCur += 14;
 
         std::string radLbl = "Radical: -";
@@ -3784,14 +3785,14 @@ namespace CTRPluginFramework
             radLbl = "Radical: #" + std::to_string(kd.radNum);
 
         int radY0 = yCur;
-        TallDrawText(tallBuf, fp, fcache, 0, radLbl, rx, yCur, 160, 185, 215, 312, &outHotspots, 14);
+        scrDrawText(0, radLbl, rx, yCur - scrollY, 160, 185, 215, 20, 24, 34, 312, HEADER_HEIGHT, FOOTER_SCREEN_Y, &outHotspots, 14, yCur);
         yCur += 14;
         if (!kd.radReading.empty() || !kd.radMeaning.empty()) {
             std::vector<std::string> rsub;
             if (!kd.radReading.empty()) rsub.push_back(kd.radReading);
             if (!kd.radMeaning.empty()) rsub.push_back("(" + kd.radMeaning + ")");
             for (const auto &ln : TallWrapItems(fp, fcache, 0, rsub, " ", rMaxW)) {
-                TallDrawText(tallBuf, fp, fcache, 0, ln, rx, yCur, 140, 170, 200, 312);
+                scrDrawText(0, ln, rx, yCur - scrollY, 140, 170, 200, 20, 24, 34, 312, HEADER_HEIGHT, FOOTER_SCREEN_Y);
                 yCur += 13;
             }
         }
@@ -3803,84 +3804,102 @@ namespace CTRPluginFramework
 
         // Meanings (full width below stroke box)
         int yMean = std::max(yCur + 8, 170);
-        TallFillRect(tallBuf, 8, yMean - 4, 304, 1, 55, 68, 95);
-        TallDrawText(tallBuf, fp, fcache, 0, "Meanings:", 10, yMean, 120, 195, 255, 312);
+        scrFillRect(8, yMean - 4 - scrollY, 304, 1, 55, 68, 95, HEADER_HEIGHT, FOOTER_SCREEN_Y);
+        scrDrawText(0, "Meanings:", 10, yMean - scrollY, 120, 195, 255, 20, 24, 34, 312, HEADER_HEIGHT, FOOTER_SCREEN_Y);
         std::string meanStr = kd.meanings.empty() ? "(No English meanings in Kanjidic)" : kd.meanings;
         int yM = yMean + 14;
         for (const auto &ln : OfflineDict::WrapPopupLines(meanStr, 43)) {
             if (yM + 14 > KANJI_TALL_HEIGHT - 26) break;
-            TallDrawText(tallBuf, fp, fcache, 1, ln, 12, yM, 240, 245, 255, 312, &outHotspots, 14);
+            scrDrawText(1, ln, 12, yM - scrollY, 240, 245, 255, 20, 24, 34, 312, HEADER_HEIGHT, FOOTER_SCREEN_Y, &outHotspots, 14, yM);
             yM += 14;
         }
 
         // Components & Sound Clue
         const int maxBodyY = KANJI_TALL_HEIGHT - 26;
         if ((!kd.components.empty() || !kd.phonetic.empty()) && yM + 22 <= maxBodyY) {
-            TallFillRect(tallBuf, 8, yM + 3, 304, 1, 55, 68, 95);
+            scrFillRect(8, yM + 3 - scrollY, 304, 1, 55, 68, 95, HEADER_HEIGHT, FOOTER_SCREEN_Y);
             yM += 7;
             if (!kd.components.empty() && yM + 14 <= maxBodyY) {
-                TallDrawText(tallBuf, fp, fcache, 0, "Components:", 10, yM, 120, 195, 255, 312);
+                scrDrawText(0, "Components:", 10, yM - scrollY, 120, 195, 255, 20, 24, 34, 312, HEADER_HEIGHT, FOOTER_SCREEN_Y);
                 yM += 14;
                 for (const auto &ln : TallWrapItems(fp, fcache, 1, kd.components, "  ", 296)) {
                     if (yM + 15 > maxBodyY) break;
-                    TallDrawText(tallBuf, fp, fcache, 1, ln, 12, yM, 235, 240, 248, 312, &outHotspots, 15);
+                    scrDrawText(1, ln, 12, yM - scrollY, 235, 240, 248, 20, 24, 34, 312, HEADER_HEIGHT, FOOTER_SCREEN_Y, &outHotspots, 15, yM);
                     yM += 15;
                 }
             }
             if (!kd.phonetic.empty() && yM + 16 <= maxBodyY) {
-                TallDrawText(tallBuf, fp, fcache, 0, "Sound Clue: ", 10, yM, 125, 230, 165, 110);
+                scrDrawText(0, "Sound Clue: ", 10, yM - scrollY, 125, 230, 165, 20, 24, 34, 110, HEADER_HEIGHT, FOOTER_SCREEN_Y);
                 int lblW = TallMeasureText(fp, fcache, 0, "Sound Clue: ");
-                TallDrawText(tallBuf, fp, fcache, 1, kd.phonetic, 10 + lblW, yM - 1, 255, 230, 115, 312, &outHotspots, 15);
+                scrDrawText(1, kd.phonetic, 10 + lblW, yM - 1 - scrollY, 255, 230, 115, 20, 24, 34, 312, HEADER_HEIGHT, FOOTER_SCREEN_Y, &outHotspots, 15, yM - 1);
                 yM += 16;
             }
         }
         int contentHeight = std::min(yM + 4, KANJI_TALL_HEIGHT);
 
         // Stroke order diagram box (8..134, 36..162)
-        TallFillRect(tallBuf, 8, 36, 126, 126, 14, 17, 24);
-        TallDrawRectOutline(tallBuf, 8, 36, 126, 126, 55, 68, 95);
-        TallFillRect(tallBuf, 12, 99, 118, 1, 35, 45, 60);
-        TallFillRect(tallBuf, 71, 40, 1, 118, 35, 45, 60);
+        scrFillRect(8, 36 - scrollY, 126, 126, 14, 17, 24, HEADER_HEIGHT, FOOTER_SCREEN_Y);
+        scrDrawOutline(8, 36 - scrollY, 126, 126, 55, 68, 95, HEADER_HEIGHT, FOOTER_SCREEN_Y);
+        scrFillRect(12, 99 - scrollY, 118, 1, 35, 45, 60, HEADER_HEIGHT, FOOTER_SCREEN_Y);
+        scrFillRect(71, 40 - scrollY, 1, 118, 35, 45, 60, HEADER_HEIGHT, FOOTER_SCREEN_Y);
 
         if (kd.strokeBits120.size() == 14400) {
             for (int sy = 0; sy < 120; ++sy) {
+                int py = 39 + sy - scrollY;
+                if (py < HEADER_HEIGHT || py >= FOOTER_SCREEN_Y) continue;
                 const uint8_t *srow = kd.strokeBits120.data() + sy * 120;
-                u8 *drow = tallBuf + ((size_t)(39 + sy) * POPUP_WIDTH + 11) * 3;
                 for (int sx = 0; sx < 120; ++sx) {
                     uint8_t a = srow[sx];
                     if (a == 0) continue;
                     if (a == 255) {
-                        drow[sx * 3 + 0] = 255;
-                        drow[sx * 3 + 1] = 255;
-                        drow[sx * 3 + 2] = 255;
+                        screen.DrawPixel(xOff + 11 + sx, py, Color(255, 255, 255));
                     } else {
                         uint16_t inv = 255 - a;
                         uint16_t fg = (uint16_t)a * 255;
-                        drow[sx * 3 + 0] = (u8)((drow[sx * 3 + 0] * inv + fg) >> 8);
-                        drow[sx * 3 + 1] = (u8)((drow[sx * 3 + 1] * inv + fg) >> 8);
-                        drow[sx * 3 + 2] = (u8)((drow[sx * 3 + 2] * inv + fg) >> 8);
+                        screen.DrawPixel(xOff + 11 + sx, py, Color(
+                            (u8)((14 * inv + fg) >> 8),
+                            (u8)((17 * inv + fg) >> 8),
+                            (u8)((24 * inv + fg) >> 8)));
                     }
                 }
             }
         } else if (kd.strokeBits120.size() == 1800) {
             for (int sy = 0; sy < 120; ++sy) {
+                int py = 39 + sy - scrollY;
+                if (py < HEADER_HEIGHT || py >= FOOTER_SCREEN_Y) continue;
                 const uint8_t *srow = kd.strokeBits120.data() + sy * 15;
-                u8 *drow = tallBuf + ((size_t)(39 + sy) * POPUP_WIDTH + 11) * 3;
                 for (int sx = 0; sx < 120; ++sx) {
                     if ((srow[sx >> 3] >> (7 - (sx & 7))) & 1) {
-                        drow[sx * 3 + 0] = 255;
-                        drow[sx * 3 + 1] = 255;
-                        drow[sx * 3 + 2] = 255;
+                        screen.DrawPixel(xOff + 11 + sx, py, Color(255, 255, 255));
                     }
                 }
             }
         } else {
-            TallDrawText(tallBuf, fp, fcache, 2, kd.literal, 60, 88, 255, 255, 255, 130);
+            scrDrawText(2, kd.literal, 60, 88 - scrollY, 255, 255, 255, 14, 17, 24, 130, HEADER_HEIGHT, FOOTER_SCREEN_Y);
         }
 
-        // Footer at y=376..399
-        TallFillRect(tallBuf, 2, KANJI_TALL_HEIGHT - 24, POPUP_WIDTH - 4, 21, 28, 34, 50);
-        TallDrawText(tallBuf, fp, fcache, 0, "X: Add Kanji to Anki", 8, KANJI_TALL_HEIGHT - 19, 125, 230, 165, 312);
+        // 3. Pinned footer (y=216..239)
+        scrFillRect(0, FOOTER_SCREEN_Y, POPUP_WIDTH, POPUP_HEIGHT - FOOTER_SCREEN_Y, 28, 34, 50, FOOTER_SCREEN_Y, POPUP_HEIGHT);
+        scrDrawText(0, "X: Add Kanji to Anki", 8, FOOTER_SCREEN_Y + 5, 125, 230, 165, 28, 34, 50, 312, FOOTER_SCREEN_Y, POPUP_HEIGHT - 2);
+
+        // 4. Fixed border overlay (2px light-blue) + header/footer divider lines
+        Color borderCol(88, 166, 255);
+        for (int x = 0; x < POPUP_WIDTH; ++x) {
+            screen.DrawPixel(xOff + x, 0, borderCol);
+            screen.DrawPixel(xOff + x, 1, borderCol);
+            screen.DrawPixel(xOff + x, POPUP_HEIGHT - 2, borderCol);
+            screen.DrawPixel(xOff + x, POPUP_HEIGHT - 1, borderCol);
+        }
+        for (int y = 0; y < POPUP_HEIGHT; ++y) {
+            screen.DrawPixel(xOff + 0, y, borderCol);
+            screen.DrawPixel(xOff + 1, y, borderCol);
+            screen.DrawPixel(xOff + POPUP_WIDTH - 2, y, borderCol);
+            screen.DrawPixel(xOff + POPUP_WIDTH - 1, y, borderCol);
+        }
+        for (int x = 2; x < POPUP_WIDTH - 2; ++x) {
+            screen.DrawPixel(xOff + x, HEADER_HEIGHT - 1, borderCol);
+            screen.DrawPixel(xOff + x, FOOTER_SCREEN_Y, borderCol);
+        }
 
         return contentHeight;
     }
@@ -4979,6 +4998,7 @@ namespace CTRPluginFramework
         std::vector<OfflineKanjiHotspot> offlineKanjiHotspots;
         OfflineDict::KanjiDetails activeOfflineKanji;
         bool popupDirty[2] = {false, false};
+        bool kanjiDirty[2] = {false, false};
         int dpadHoldTicks = 0;
         SelBoxState selbox;
 
@@ -5002,6 +5022,8 @@ namespace CTRPluginFramework
             bool bundleActive = isClientBundlePopup();
             bool cursorWasOnBundle = (hasPopup && bundleActive && bufStates[activeBuf].hasCursor && bufStates[activeBuf].curScreen == popupTargetScreen);
             bool selWasOnBundle = (hasPopup && bundleActive && bufStates[activeBuf].hasSelBox && bufStates[activeBuf].selbox.screenId == popupTargetScreen);
+            bool cursorWasOnKanji = (hasKanjiWindow && kanjiWindowIsLocal && bufStates[activeBuf].hasCursor && bufStates[activeBuf].curScreen == kanjiTargetScreen);
+            bool selWasOnKanji = (hasKanjiWindow && kanjiWindowIsLocal && bufStates[activeBuf].hasSelBox && bufStates[activeBuf].selbox.screenId == kanjiTargetScreen);
             if (bufStates[activeBuf].hasCursor) {
                 RestoreCursorArea(bufStates[activeBuf].curScreen,
                                   bufStates[activeBuf].curX,
@@ -5025,6 +5047,11 @@ namespace CTRPluginFramework
             if (hasPopup && bundleActive && (popupDirty[activeBuf] || cursorWasOnBundle || selWasOnBundle)) {
                 DrawActivePopup(popupTargetScreen, popupBundle, cachedPopup, screenBundles);
                 popupDirty[activeBuf] = false;
+            }
+            if (hasKanjiWindow && kanjiWindowIsLocal && (kanjiDirty[activeBuf] || cursorWasOnKanji || selWasOnKanji)) {
+                int kh = DrawOfflineKanjiToScreen(kanjiTargetScreen, activeOfflineKanji, offlineFont, s_kanjiScrollY, offlineKanjiHotspots);
+                s_kanjiMaxScrollY = std::max(0, kh - (POPUP_HEIGHT - 24));
+                kanjiDirty[activeBuf] = false;
             }
 
             // 2. Draw non-blocking full-OCR status toast if bottom screen is unobstructed
@@ -5069,10 +5096,18 @@ namespace CTRPluginFramework
             SyncBothBuffers();
         };
 
+        auto RedrawLocalKanjiWindow = [&](void) {
+            kanjiDirty[0] = true;
+            kanjiDirty[1] = true;
+            SyncBothBuffers();
+        };
+
         auto DismissKanjiWindow = [&](void) {
             if (hasKanjiWindow) {
                 hasKanjiWindow = false;
                 kanjiWindowIsLocal = false;
+                kanjiDirty[0] = false;
+                kanjiDirty[1] = false;
                 activeOfflineKanji = OfflineDict::KanjiDetails();
                 offlineKanjiHotspots.clear();
                 OCR_FreeKanjiBuffer();
@@ -5426,21 +5461,13 @@ namespace CTRPluginFramework
 
         auto OpenOfflineKanjiWindow = [&](uint32_t kanjiCp) -> bool {
             if (!localKanjiReady || !offlineDict.LookupKanjiDetails(kanjiCp, activeOfflineKanji)) return false;
-            if (!s_kanjiTallBuffer.Alloc(0x07400000, KANJI_TALL_RGB_SIZE)) {
-                ShowOfflineStatus("Kanji Error: Out of memory");
-                OSD::Notify("Kanji Error: Out of memory", Color::Red);
-                return false;
-            }
-            int contentH = RenderOfflineKanjiToTallBuffer(s_kanji_tall, activeOfflineKanji, offlineFont, offlineKanjiHotspots);
+            OCR_FreeKanjiBuffer();
             kanjiTargetScreen = (popupTargetScreen == SCREEN_ID_TOP) ? SCREEN_ID_BOTTOM : SCREEN_ID_TOP;
             hasKanjiWindow = true;
             kanjiWindowIsLocal = true;
             s_kanjiScrollY = 0;
-            s_kanjiMaxScrollY = std::max(0, contentH - (POPUP_HEIGHT - 24));
-            for (int b = 0; b < 2; ++b) {
-                DrawKanjiCrop(kanjiTargetScreen, s_kanji_tall, 0);
-                PresentFrame();
-            }
+            s_kanjiMaxScrollY = 0;
+            RedrawLocalKanjiWindow();
             return true;
         };
 
@@ -6317,10 +6344,14 @@ namespace CTRPluginFramework
                         }
                         DrawOfflineBusyBar(kMsg.c_str());
                         Sleep(Milliseconds(1200));
-                        if (kanjiTargetScreen == SCREEN_ID_BOTTOM && s_kanji_tall) {
-                            for (int b = 0; b < 2; ++b) {
-                                DrawKanjiCrop(kanjiTargetScreen, s_kanji_tall, s_kanjiScrollY);
-                                PresentFrame();
+                        if (kanjiTargetScreen == SCREEN_ID_BOTTOM && (kanjiWindowIsLocal || s_kanji_tall)) {
+                            if (kanjiWindowIsLocal) {
+                                RedrawLocalKanjiWindow();
+                            } else {
+                                for (int b = 0; b < 2; ++b) {
+                                    DrawKanjiCrop(kanjiTargetScreen, s_kanji_tall, s_kanjiScrollY);
+                                    PresentFrame();
+                                }
                             }
                         } else {
                             RestoreOfflineBusyBar();
@@ -6338,7 +6369,7 @@ namespace CTRPluginFramework
                     continue;
                 }
                 // D-pad Up/Down scroll the kanji window locally (no network round-trip)
-                if (hasKanjiWindow && s_kanji_tall) {
+                if (hasKanjiWindow && (kanjiWindowIsLocal || s_kanji_tall)) {
                     u32 dpadMask = Key::DPadUp | Key::DPadDown;
                     u32 held = Controller::GetKeysDown(false) & dpadMask;
                     u32 trig = kDown & dpadMask;
@@ -6350,16 +6381,24 @@ namespace CTRPluginFramework
                     }
                     if (trig & Key::DPadUp) {
                         s_kanjiScrollY = std::max(0, s_kanjiScrollY - 8);
-                        for (int b = 0; b < 2; ++b) {
-                            DrawKanjiCrop(kanjiTargetScreen, s_kanji_tall, s_kanjiScrollY);
-                            PresentFrame();
+                        if (kanjiWindowIsLocal) {
+                            RedrawLocalKanjiWindow();
+                        } else {
+                            for (int b = 0; b < 2; ++b) {
+                                DrawKanjiCrop(kanjiTargetScreen, s_kanji_tall, s_kanjiScrollY);
+                                PresentFrame();
+                            }
                         }
                         continue;
                     } else if (trig & Key::DPadDown) {
                         s_kanjiScrollY = std::min(s_kanjiMaxScrollY, s_kanjiScrollY + 8);
-                        for (int b = 0; b < 2; ++b) {
-                            DrawKanjiCrop(kanjiTargetScreen, s_kanji_tall, s_kanjiScrollY);
-                            PresentFrame();
+                        if (kanjiWindowIsLocal) {
+                            RedrawLocalKanjiWindow();
+                        } else {
+                            for (int b = 0; b < 2; ++b) {
+                                DrawKanjiCrop(kanjiTargetScreen, s_kanji_tall, s_kanjiScrollY);
+                                PresentFrame();
+                            }
                         }
                         continue;
                     }
@@ -6674,7 +6713,7 @@ namespace CTRPluginFramework
                                 MarkDisconnected(false);
                                 continue;
                             }
-                            if (!HeapCanFit(payloadSize * 2 + 49152)) {
+                            if (!HeapCanFit(std::min<size_t>(payloadSize, 49152) + 24576)) {
                                 screenBundles[0] = ScreenBundle();
                                 screenBundles[1] = ScreenBundle();
                                 popupBundle = PopupBundle();
