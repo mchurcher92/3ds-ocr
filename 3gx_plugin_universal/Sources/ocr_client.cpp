@@ -358,6 +358,28 @@ namespace CTRPluginFramework
         u32 size = 0;
         bool isSvc = false;
 
+        SessionBuffer() = default;
+        ~SessionBuffer() { Free(); }
+        SessionBuffer(const SessionBuffer &) = delete;
+        SessionBuffer &operator=(const SessionBuffer &) = delete;
+        SessionBuffer(SessionBuffer &&o) noexcept : ptr(o.ptr), size(o.size), isSvc(o.isSvc) {
+            o.ptr = nullptr;
+            o.size = 0;
+            o.isSvc = false;
+        }
+        SessionBuffer &operator=(SessionBuffer &&o) noexcept {
+            if (this != &o) {
+                Free();
+                ptr = o.ptr;
+                size = o.size;
+                isSvc = o.isSvc;
+                o.ptr = nullptr;
+                o.size = 0;
+                o.isSvc = false;
+            }
+            return *this;
+        }
+
         bool Alloc(u32 vaddr, u32 reqSize, u32 fallbackVaddr = 0) {
             return AllocImpl(vaddr, reqSize, fallbackVaddr, true);
         }
@@ -2967,6 +2989,8 @@ namespace CTRPluginFramework
 
     struct PopupBundle {
         bool active{false};
+        bool fromScreenBundle{false};
+        size_t cachedSpotIdx{0};
         uint8_t sourceScreenId{0};
         uint16_t x{0};
         uint16_t y{0};
@@ -2983,15 +3007,10 @@ namespace CTRPluginFramework
         int posScrollX{0};
     };
 
-    struct ScreenSpotVariant {
-        std::string enginesLabel;
-        std::string ocrText;
-        std::vector<uint16_t> entryIndices;
-    };
-
-    struct ScreenSpot {
+    struct ScreenSpotMeta {
         int16_t x1{0}, y1{0}, x2{0}, y2{0};
-        std::vector<ScreenSpotVariant> variants;
+        uint32_t spotOff{0};
+        bool hasVariants{false};
     };
 
     struct ScreenParagraph {
@@ -3002,13 +3021,15 @@ namespace CTRPluginFramework
     struct ScreenBundle {
         bool ready{false};
         uint8_t sourceScreenId{0};
+        SessionBuffer rawBuf;
+        size_t rawLen{0};
         std::string footerLookup{"A"};
         std::string footerMode{"SEL"};
         std::string footerAnki{"X"};
-        GlyphMap glyphs;
-        std::vector<std::string> contexts;
-        std::vector<PopupEntry> entries;
-        std::vector<ScreenSpot> spots;
+        size_t glyphsOff{0};
+        std::vector<uint32_t> ctxOffs;
+        std::vector<uint32_t> entryOffs;
+        std::vector<ScreenSpotMeta> spots;
         std::vector<ScreenParagraph> paragraphs;
     };
 
@@ -3157,7 +3178,7 @@ namespace CTRPluginFramework
         return 0;
     }
 
-    static bool ParseEntryFields(const uint8_t *buf, size_t len, size_t &off, PopupEntry &e, bool hasCtxIdx, const std::vector<std::string> *contexts)
+    static bool ParseEntryFields(const uint8_t *buf, size_t len, size_t &off, PopupEntry &e, bool hasCtxIdx, const std::vector<uint32_t> *ctxOffs)
     {
         uint8_t fFlag = 0, dFlag = 0;
         uint16_t numLines = 0;
@@ -3165,7 +3186,10 @@ namespace CTRPluginFramework
         if (hasCtxIdx) {
             uint16_t cIdx = 0;
             if (!ReadU16(buf, len, off, cIdx)) return false;
-            if (contexts && cIdx < contexts->size()) e.contextText = (*contexts)[cIdx];
+            if (ctxOffs && cIdx < ctxOffs->size()) {
+                size_t co = (*ctxOffs)[cIdx];
+                if (!ReadStrU16(buf, len, co, e.contextText)) return false;
+            }
         } else {
             if (!ReadStrU16(buf, len, off, e.contextText)) return false;
         }
@@ -3253,56 +3277,92 @@ namespace CTRPluginFramework
         if (outRawLen) *outRawLen = rawLen;
         if (rawLen == 0 || rawLen > 2 * 1024 * 1024) return fail(3);
 
-        SessionBuffer decompSb;
-        AutoFreeSessionBuffer decompGuard{decompSb};
-        const uint8_t *raw = buf + off;
-        size_t rLen = len - off;
-        if (compFlag & 1) {
-            if (!decompSb.Alloc(0x074A0000, rawLen, 0x07460000)) {
+        ScreenBundle b;
+        if (!b.rawBuf.AllocSvcOnly(0x074A0000, rawLen, 0x07460000)) {
+            if (!HeapCanFit(rawLen + 98304) || !b.rawBuf.Alloc(0x074A0000, rawLen, 0x07460000)) {
                 return fail(4);
             }
+        }
+        size_t rLen = len - off;
+        if (compFlag & 1) {
             uLongf destLen = (uLongf)rawLen;
-            if (uncompress(decompSb.ptr, &destLen, buf + off, (uLong)(len - off)) != Z_OK || destLen == 0) {
+            if (uncompress(b.rawBuf.ptr, &destLen, buf + off, (uLong)(len - off)) != Z_OK || destLen == 0) {
                 return fail(5);
             }
-            rawSb.Free();
-            raw = decompSb.ptr;
             rLen = (size_t)destLen;
-        } else if (rLen < rawLen) {
-            return fail(6);
+        } else {
+            if (rLen < rawLen) return fail(6);
+            memcpy(b.rawBuf.ptr, buf + off, rawLen);
+            rLen = rawLen;
         }
+        rawSb.Free();
+        b.rawLen = rLen;
 
-        if (!HeapCanFit(std::min<size_t>(rLen / 2, 65536) + 24576)) {
-            return fail(7);
-        }
-
+        const uint8_t *raw = b.rawBuf.ptr;
         size_t pOff = 0;
-        ScreenBundle b;
         if (!ReadU8(raw, rLen, pOff, b.sourceScreenId) ||
             !ReadStrU8(raw, rLen, pOff, b.footerLookup) ||
             !ReadStrU8(raw, rLen, pOff, b.footerMode) ||
             !ReadStrU8(raw, rLen, pOff, b.footerAnki)) {
             return fail(8);
         }
-        if (!ParsePopupGlyphs(raw, rLen, pOff, b.glyphs)) return fail(9);
+
+        auto skipStrU8 = [&](size_t &o) -> bool {
+            uint8_t n = 0;
+            if (!ReadU8(raw, rLen, o, n) || o + n > rLen) return false;
+            o += n;
+            return true;
+        };
+        auto skipStrU16 = [&](size_t &o) -> bool {
+            uint16_t n = 0;
+            if (!ReadU16(raw, rLen, o, n) || o + n > rLen) return false;
+            o += n;
+            return true;
+        };
+
+        b.glyphsOff = pOff;
+        uint16_t glyphCount = 0;
+        if (!ReadU16(raw, rLen, pOff, glyphCount) || glyphCount > 4096) return fail(9);
+        for (uint16_t i = 0; i < glyphCount; ++i) {
+            uint32_t cp = 0;
+            uint8_t fid = 0, gw = 0, gh = 0, ox = 0, oy = 0, adv = 0;
+            if (!ReadU32(raw, rLen, pOff, cp) || !ReadU8(raw, rLen, pOff, fid) ||
+                !ReadU8(raw, rLen, pOff, gw) || !ReadU8(raw, rLen, pOff, gh) ||
+                !ReadU8(raw, rLen, pOff, ox) || !ReadU8(raw, rLen, pOff, oy) ||
+                !ReadU8(raw, rLen, pOff, adv)) {
+                return fail(9);
+            }
+            size_t packedBytes = ((size_t)gw * (size_t)gh + 1) / 2;
+            if (pOff + packedBytes > rLen) return fail(9);
+            pOff += packedBytes;
+        }
 
         uint16_t numCtx = 0;
         if (!ReadU16(raw, rLen, pOff, numCtx)) return fail(10);
         if (numCtx > 2048 || (size_t)numCtx * 2 > rLen - pOff) return fail(11);
-        b.contexts.resize(numCtx);
+        b.ctxOffs.reserve(numCtx);
         for (uint16_t i = 0; i < numCtx; ++i) {
-            if (!ReadStrU16(raw, rLen, pOff, b.contexts[i])) return fail(12);
+            b.ctxOffs.push_back((uint32_t)pOff);
+            if (!skipStrU16(pOff)) return fail(12);
         }
 
         uint16_t numEntries = 0;
-        if (!ReadU16(raw, rLen, pOff, numEntries)) return fail(13);
-        size_t remBytes = (pOff < rLen) ? (rLen - pOff) : 0;
-        if (numEntries > 4096 || !HeapCanFit(std::min<size_t>((size_t)numEntries * 64 + remBytes / 2, 49152) + 16384)) {
-            return fail(14);
-        }
-        b.entries.resize(numEntries);
+        if (!ReadU16(raw, rLen, pOff, numEntries) || numEntries > 4096) return fail(13);
+        b.entryOffs.reserve(numEntries);
         for (uint16_t i = 0; i < numEntries; ++i) {
-            if (!ParseEntryFields(raw, rLen, pOff, b.entries[i], true, &b.contexts)) return fail(15);
+            b.entryOffs.push_back((uint32_t)pOff);
+            uint16_t cIdx = 0, numLines = 0;
+            uint8_t fFlag = 0, dFlag = 0;
+            if (!skipStrU16(pOff) || !ReadU16(raw, rLen, pOff, cIdx) ||
+                !skipStrU16(pOff) || !skipStrU16(pOff) || !skipStrU16(pOff) ||
+                !ReadU8(raw, rLen, pOff, fFlag) || !ReadU8(raw, rLen, pOff, dFlag) ||
+                !skipStrU8(pOff) || !skipStrU8(pOff) || !ReadU16(raw, rLen, pOff, numLines)) {
+                return fail(15);
+            }
+            if (numLines > 2048 || (size_t)numLines * 2 > rLen - pOff) return fail(15);
+            for (uint16_t li = 0; li < numLines; ++li) {
+                if (!skipStrU16(pOff)) return fail(15);
+            }
         }
 
         uint16_t numSpots = 0;
@@ -3310,30 +3370,26 @@ namespace CTRPluginFramework
         if (numSpots > 2048 || (size_t)numSpots * 9 > rLen - pOff) return fail(17);
         b.spots.resize(numSpots);
         for (uint16_t i = 0; i < numSpots; ++i) {
-            ScreenSpot &sp = b.spots[i];
-            uint8_t numVars = 0;
+            ScreenSpotMeta &sp = b.spots[i];
             if (!ReadI16(raw, rLen, pOff, sp.x1) || !ReadI16(raw, rLen, pOff, sp.y1) ||
-                !ReadI16(raw, rLen, pOff, sp.x2) || !ReadI16(raw, rLen, pOff, sp.y2) ||
-                !ReadU8(raw, rLen, pOff, numVars)) {
+                !ReadI16(raw, rLen, pOff, sp.x2) || !ReadI16(raw, rLen, pOff, sp.y2)) {
                 return fail(18);
             }
-            sp.variants.reserve(numVars);
+            sp.spotOff = (uint32_t)pOff;
+            uint8_t numVars = 0;
+            if (!ReadU8(raw, rLen, pOff, numVars)) return fail(18);
+            sp.hasVariants = false;
             for (uint8_t vi = 0; vi < numVars; ++vi) {
-                ScreenSpotVariant sv;
                 uint16_t nE = 0;
-                if (!ReadStrU8(raw, rLen, pOff, sv.enginesLabel) ||
-                    !ReadStrU16(raw, rLen, pOff, sv.ocrText) ||
-                    !ReadU16(raw, rLen, pOff, nE)) {
+                if (!skipStrU8(pOff) || !skipStrU16(pOff) || !ReadU16(raw, rLen, pOff, nE)) {
                     return fail(19);
                 }
                 if (nE > 2048 || (size_t)nE * 2 > rLen - pOff) return fail(20);
-                sv.entryIndices.reserve(nE);
                 for (uint16_t k = 0; k < nE; ++k) {
                     uint16_t eIdx = 0;
-                    if (!ReadU16(raw, rLen, pOff, eIdx) || eIdx >= b.entries.size()) return fail(21);
-                    sv.entryIndices.push_back(eIdx);
+                    if (!ReadU16(raw, rLen, pOff, eIdx) || eIdx >= b.entryOffs.size()) return fail(21);
                 }
-                if (!sv.entryIndices.empty()) sp.variants.push_back(std::move(sv));
+                if (nE > 0) sp.hasVariants = true;
             }
         }
 
@@ -3358,6 +3414,115 @@ namespace CTRPluginFramework
         return true;
     }
 
+    static bool MaterializeSpotToPopupBundle(const ScreenBundle &sb, size_t spotIdx,
+                                            uint16_t clickX, uint16_t clickY, PopupBundle &out)
+    {
+        out = PopupBundle();
+        if (!sb.ready || !sb.rawBuf.ptr || spotIdx >= sb.spots.size()) return false;
+        const uint8_t *raw = sb.rawBuf.ptr;
+        const size_t rLen = sb.rawLen;
+        size_t pOff = sb.spots[spotIdx].spotOff;
+
+        uint8_t numVars = 0;
+        if (!ReadU8(raw, rLen, pOff, numVars)) return false;
+
+        std::vector<uint64_t> needed;
+        needed.reserve(512);
+        for (uint8_t fid = 0; fid <= 2; ++fid) {
+            for (uint32_t cp = 0x20; cp <= 0x7E; ++cp) {
+                needed.push_back(GlyphKey(fid, cp));
+            }
+            needed.push_back(GlyphKey(fid, 0x2026));
+        }
+        auto addStr = [&](uint8_t fid, const std::string &s) {
+            for (uint32_t cp : Utf8ToCodepoints(s)) {
+                if (cp > 0x7E) needed.push_back(GlyphKey(fid, cp));
+            }
+        };
+        addStr(0, sb.footerLookup);
+        addStr(0, sb.footerMode);
+        addStr(0, sb.footerAnki);
+
+        PopupBundle b;
+        b.sourceScreenId = sb.sourceScreenId;
+        b.x = clickX;
+        b.y = clickY;
+        b.footerLookup = sb.footerLookup;
+        b.footerMode = sb.footerMode;
+        b.footerAnki = sb.footerAnki;
+        b.fromScreenBundle = true;
+        b.cachedSpotIdx = spotIdx;
+        b.variants.reserve(numVars);
+
+        for (uint8_t vi = 0; vi < numVars; ++vi) {
+            PopupVariant pv;
+            uint16_t nE = 0;
+            if (!ReadStrU8(raw, rLen, pOff, pv.enginesLabel) ||
+                !ReadStrU16(raw, rLen, pOff, pv.ocrText) ||
+                !ReadU16(raw, rLen, pOff, nE)) {
+                return false;
+            }
+            addStr(0, pv.enginesLabel);
+            addStr(0, pv.ocrText);
+            pv.entries.reserve(nE);
+            for (uint16_t k = 0; k < nE; ++k) {
+                uint16_t eIdx = 0;
+                if (!ReadU16(raw, rLen, pOff, eIdx) || eIdx >= sb.entryOffs.size()) return false;
+                size_t eOff = sb.entryOffs[eIdx];
+                PopupEntry e;
+                if (!ParseEntryFields(raw, rLen, eOff, e, true, &sb.ctxOffs)) return false;
+                addStr(0, e.matchedSurface);
+                addStr(0, e.contextText);
+                addStr(0, e.ocrBadge);
+                addStr(0, e.rankJlpt);
+                addStr(2, e.headword);
+                addStr(2, e.reading);
+                addStr(1, e.pos);
+                for (const auto &ln : e.wrappedLines) addStr(1, ln);
+                pv.entries.push_back(std::move(e));
+            }
+            if (!pv.entries.empty()) b.variants.push_back(std::move(pv));
+        }
+        if (b.variants.empty()) return false;
+
+        std::sort(needed.begin(), needed.end());
+        needed.erase(std::unique(needed.begin(), needed.end()), needed.end());
+
+        size_t gOff = sb.glyphsOff;
+        uint16_t gCount = 0;
+        if (!ReadU16(raw, rLen, gOff, gCount)) return false;
+        for (uint16_t i = 0; i < gCount; ++i) {
+            uint32_t cp = 0;
+            uint8_t fid = 0, gw = 0, gh = 0, oxRaw = 0, oyRaw = 0, adv = 0;
+            if (!ReadU32(raw, rLen, gOff, cp) || !ReadU8(raw, rLen, gOff, fid) ||
+                !ReadU8(raw, rLen, gOff, gw) || !ReadU8(raw, rLen, gOff, gh) ||
+                !ReadU8(raw, rLen, gOff, oxRaw) || !ReadU8(raw, rLen, gOff, oyRaw) ||
+                !ReadU8(raw, rLen, gOff, adv)) {
+                return false;
+            }
+            size_t packedBytes = ((size_t)gw * (size_t)gh + 1) / 2;
+            if (gOff + packedBytes > rLen) return false;
+            uint64_t gKey = GlyphKey(fid, cp);
+            if (std::binary_search(needed.begin(), needed.end(), gKey)) {
+                PopupGlyph g;
+                g.width = gw;
+                g.height = gh;
+                g.offsetX = (int8_t)oxRaw;
+                g.offsetY = (int8_t)oyRaw;
+                g.advanceX = adv;
+                if (packedBytes > 0) {
+                    g.packed.assign(raw + gOff, raw + gOff + packedBytes);
+                }
+                b.glyphs[gKey] = std::move(g);
+            }
+            gOff += packedBytes;
+        }
+
+        b.active = true;
+        out = std::move(b);
+        return true;
+    }
+
     static bool FindScreenSpot(const ScreenBundle &sb, int x, int y, size_t &outSpotIdx)
     {
         if (!sb.ready || sb.spots.empty()) return false;
@@ -3365,8 +3530,8 @@ namespace CTRPluginFramework
         size_t bestIdx = 0;
         bool foundAny = false;
         for (size_t i = 0; i < sb.spots.size(); ++i) {
-            const ScreenSpot &sp = sb.spots[i];
-            if (sp.variants.empty()) continue;
+            const ScreenSpotMeta &sp = sb.spots[i];
+            if (!sp.hasVariants) continue;
             float dx = std::max(0.0f, std::max((float)sp.x1 - (float)x, (float)x - (float)sp.x2));
             float dy = std::max(0.0f, std::max((float)sp.y1 - (float)y, (float)y - (float)sp.y2));
             float sd = (dx * 0.65f) * (dx * 0.65f) + dy * dy;
@@ -3391,7 +3556,7 @@ namespace CTRPluginFramework
                 float hDist = std::max(0.0f, std::max((float)p.x1 - (float)x, (float)x - (float)p.x2));
                 if (hDist < bestHDist && hDist <= 50.0f) {
                     size_t candIdx = ((float)x <= ((float)p.x1 + (float)p.x2) * 0.5f) ? p.firstSpotIdx : p.lastSpotIdx;
-                    if (candIdx < sb.spots.size() && !sb.spots[candIdx].variants.empty()) {
+                    if (candIdx < sb.spots.size() && sb.spots[candIdx].hasVariants) {
                         bestHDist = hDist;
                         bestEdgeSpot = candIdx;
                         foundEdge = true;
@@ -3754,26 +3919,9 @@ namespace CTRPluginFramework
         }
     }
 
-    static void DrawActivePopup(int targetScreenId, const PopupBundle &popupBundle,
-                                const CachedPopupState &cached, const ScreenBundle screenBundles[2])
+    static void DrawActivePopup(int targetScreenId, const PopupBundle &popupBundle)
     {
-        if (cached.active && cached.sourceScreenId < 2) {
-            const ScreenBundle &sb = screenBundles[cached.sourceScreenId];
-            if (!sb.ready || cached.spotIdx >= sb.spots.size()) return;
-            const ScreenSpot &sp = sb.spots[cached.spotIdx];
-            if (sp.variants.empty()) return;
-            size_t vIdx = std::min(cached.curVariantIdx, sp.variants.size() - 1);
-            const ScreenSpotVariant &sv = sp.variants[vIdx];
-            if (sv.entryIndices.empty()) return;
-            size_t eIdx = std::min(cached.curEntryIdx, sv.entryIndices.size() - 1);
-            uint16_t poolIdx = sv.entryIndices[eIdx];
-            if (poolIdx >= sb.entries.size()) return;
-            DrawPopupView(targetScreenId, sb.glyphs, cached.sourceScreenId, cached.clickX, cached.clickY,
-                          sb.footerLookup, sb.footerMode, sb.footerAnki,
-                          cached.statusBanner, cached.statusLevel,
-                          sp.variants.size(), eIdx, (int)sv.entryIndices.size(), sb.entries[poolIdx],
-                          cached.glossScrollY, cached.posScrollX);
-        } else if (popupBundle.active && !popupBundle.variants.empty()) {
+        if (popupBundle.active && !popupBundle.variants.empty()) {
             size_t vIdx = std::min(popupBundle.curVariantIdx, popupBundle.variants.size() - 1);
             const PopupVariant &var = popupBundle.variants[vIdx];
             if (var.entries.empty()) return;
@@ -5315,7 +5463,7 @@ namespace CTRPluginFramework
                 bufStates[activeBuf].hasBgToast = false;
             }
             if (hasPopup && bundleActive && (popupDirty[activeBuf] || cursorWasOnBundle || selWasOnBundle)) {
-                DrawActivePopup(popupTargetScreen, popupBundle, cachedPopup, screenBundles);
+                DrawActivePopup(popupTargetScreen, popupBundle);
                 popupDirty[activeBuf] = false;
             }
             if (hasKanjiWindow && kanjiWindowIsLocal && (kanjiDirty[activeBuf] || cursorWasOnKanji || selWasOnKanji)) {
@@ -5586,27 +5734,7 @@ namespace CTRPluginFramework
         };
 
         auto getActivePopupInfo = [&](const PopupEntry *&outEntry, const GlyphMap *&outGlyphs, int &outGlossScroll, int &outPosScroll) -> bool {
-            if (cachedPopup.active && cachedPopup.sourceScreenId < 2 &&
-                screenBundles[cachedPopup.sourceScreenId].ready &&
-                cachedPopup.spotIdx < screenBundles[cachedPopup.sourceScreenId].spots.size()) {
-                const ScreenBundle &sb = screenBundles[cachedPopup.sourceScreenId];
-                const ScreenSpot &sp = sb.spots[cachedPopup.spotIdx];
-                if (!sp.variants.empty()) {
-                    size_t vIdx = std::min(cachedPopup.curVariantIdx, sp.variants.size() - 1);
-                    const ScreenSpotVariant &sv = sp.variants[vIdx];
-                    if (!sv.entryIndices.empty()) {
-                        size_t eIdx = std::min(cachedPopup.curEntryIdx, sv.entryIndices.size() - 1);
-                        uint16_t poolIdx = sv.entryIndices[eIdx];
-                        if (poolIdx < sb.entries.size()) {
-                            outEntry = &sb.entries[poolIdx];
-                            outGlyphs = &sb.glyphs;
-                            outGlossScroll = cachedPopup.glossScrollY;
-                            outPosScroll = cachedPopup.posScrollX;
-                            return true;
-                        }
-                    }
-                }
-            } else if (popupBundle.active && !popupBundle.variants.empty()) {
+            if (popupBundle.active && !popupBundle.variants.empty()) {
                 size_t vIdx = std::min(popupBundle.curVariantIdx, popupBundle.variants.size() - 1);
                 const PopupVariant &var = popupBundle.variants[vIdx];
                 if (!var.entries.empty()) {
@@ -6319,25 +6447,16 @@ namespace CTRPluginFramework
                     size_t hitSpotIdx = 0;
                     if (curScreen < 2 && screenBundles[curScreen].ready &&
                         FindScreenSpot(screenBundles[curScreen], curX, curY, hitSpotIdx)) {
-                        // Instant 0-network local lookup from pre-pushed ScreenBundle
+                        // Instant 0-network local lookup: materialize only this spot + its glyphs
                         OCR_FreePopupBuffer();
-                        popupBundle.active = false;
-                        cachedPopup.active = true;
-                        cachedPopup.sourceScreenId = (uint8_t)curScreen;
-                        cachedPopup.clickX = (uint16_t)curX;
-                        cachedPopup.clickY = (uint16_t)curY;
-                        cachedPopup.spotIdx = hitSpotIdx;
-                        cachedPopup.curVariantIdx = 0;
-                        cachedPopup.curEntryIdx = 0;
-                        cachedPopup.glossScrollY = 0;
-                        cachedPopup.posScrollX = 0;
-                        cachedPopup.statusBanner.clear();
-                        cachedPopup.statusLevel = 0;
-                        popupTargetScreen = (curScreen == SCREEN_ID_TOP) ? SCREEN_ID_BOTTOM : SCREEN_ID_TOP;
-                        hasPopup = true;
-                        dpadHoldTicks = 0;
-                        RedrawBundlePopup();
-                        continue;
+                        cachedPopup.active = false;
+                        if (MaterializeSpotToPopupBundle(screenBundles[curScreen], hitSpotIdx, (uint16_t)curX, (uint16_t)curY, popupBundle)) {
+                            popupTargetScreen = (curScreen == SCREEN_ID_TOP) ? SCREEN_ID_BOTTOM : SCREEN_ID_TOP;
+                            hasPopup = true;
+                            dpadHoldTicks = 0;
+                            RedrawBundlePopup();
+                            continue;
+                        }
                     }
 
                     // Fallback to server click if screen bundle is still arriving or click was far from detected text
@@ -6759,44 +6878,7 @@ namespace CTRPluginFramework
                     }
                 };
 
-                if (cachedPopup.active && cachedPopup.sourceScreenId < 2 &&
-                    screenBundles[cachedPopup.sourceScreenId].ready &&
-                    cachedPopup.spotIdx < screenBundles[cachedPopup.sourceScreenId].spots.size()) {
-                    const ScreenBundle &sb = screenBundles[cachedPopup.sourceScreenId];
-                    const ScreenSpot &sp = sb.spots[cachedPopup.spotIdx];
-                    if (!sp.variants.empty()) {
-                        if (cachedPopup.curVariantIdx >= sp.variants.size()) cachedPopup.curVariantIdx = 0;
-                        const ScreenSpotVariant &sv = sp.variants[cachedPopup.curVariantIdx];
-                        if (!sv.entryIndices.empty()) {
-                            if (cachedPopup.curEntryIdx >= sv.entryIndices.size()) cachedPopup.curEntryIdx = 0;
-                            uint16_t poolIdx = sv.entryIndices[cachedPopup.curEntryIdx];
-                            if (poolIdx < sb.entries.size()) {
-                                const PopupEntry &ce = sb.entries[poolIdx];
-                                size_t nextV = (kDown & g_ocrKeys.prevOcr)
-                                    ? ((cachedPopup.curVariantIdx + sp.variants.size() - 1) % sp.variants.size())
-                                    : ((cachedPopup.curVariantIdx + 1) % sp.variants.size());
-                                bool needRedraw = false, sendAnki = false;
-                                handleLocalNav(sp.variants.size(), sv.entryIndices.size(), sv.enginesLabel,
-                                               sp.variants[nextV].enginesLabel, sp.variants[nextV].ocrText,
-                                               sb.glyphs, ce,
-                                               cachedPopup.curVariantIdx, cachedPopup.curEntryIdx,
-                                               cachedPopup.glossScrollY, cachedPopup.posScrollX,
-                                               cachedPopup.statusBanner, cachedPopup.statusLevel, sendAnki, needRedraw);
-                                if (sendAnki) {
-                                    uint8_t cmdPacket[5];
-                                    uint16_t netSpot = htons((uint16_t)cachedPopup.spotIdx);
-                                    cmdPacket[0] = (cachedPopup.sourceScreenId == SCREEN_ID_TOP) ? CMD_ADD_ANKI_TOP : CMD_ADD_ANKI_BOT;
-                                    memcpy(&cmdPacket[1], &netSpot, 2);
-                                    cmdPacket[3] = (uint8_t)std::min<size_t>(255, cachedPopup.curVariantIdx);
-                                    cmdPacket[4] = (uint8_t)std::min<size_t>(255, cachedPopup.curEntryIdx);
-                                    SendSessionPacket(cmdPacket, sizeof(cmdPacket), true);
-                                } else if (needRedraw) {
-                                    RedrawBundlePopup();
-                                }
-                            }
-                        }
-                    }
-                } else if (popupBundle.active && !popupBundle.variants.empty()) {
+                if (popupBundle.active && !popupBundle.variants.empty()) {
                     PopupVariant &curVar = popupBundle.variants[popupBundle.curVariantIdx];
                     PopupEntry &curEntry = curVar.entries[popupBundle.curEntryIdx];
                     size_t nextV = (kDown & g_ocrKeys.prevOcr)
@@ -6874,11 +6956,19 @@ namespace CTRPluginFramework
                             continue;
                         }
                         uint8_t cmdPacket[5];
-                        uint16_t netV = htons((uint16_t)popupBundle.curVariantIdx);
-                        uint16_t netE = htons((uint16_t)popupBundle.curEntryIdx);
-                        cmdPacket[0] = CMD_ADD_ANKI;
-                        memcpy(&cmdPacket[1], &netV, 2);
-                        memcpy(&cmdPacket[3], &netE, 2);
+                        if (popupBundle.fromScreenBundle) {
+                            uint16_t netSpot = htons((uint16_t)popupBundle.cachedSpotIdx);
+                            cmdPacket[0] = (popupBundle.sourceScreenId == SCREEN_ID_TOP) ? CMD_ADD_ANKI_TOP : CMD_ADD_ANKI_BOT;
+                            memcpy(&cmdPacket[1], &netSpot, 2);
+                            cmdPacket[3] = (uint8_t)std::min<size_t>(255, popupBundle.curVariantIdx);
+                            cmdPacket[4] = (uint8_t)std::min<size_t>(255, popupBundle.curEntryIdx);
+                        } else {
+                            uint16_t netV = htons((uint16_t)popupBundle.curVariantIdx);
+                            uint16_t netE = htons((uint16_t)popupBundle.curEntryIdx);
+                            cmdPacket[0] = CMD_ADD_ANKI;
+                            memcpy(&cmdPacket[1], &netV, 2);
+                            memcpy(&cmdPacket[3], &netE, 2);
+                        }
                         SendSessionPacket(cmdPacket, sizeof(cmdPacket), true);
                     } else if (needRedraw) {
                         RedrawBundlePopup();
@@ -6942,36 +7032,30 @@ namespace CTRPluginFramework
                                 MarkDisconnected(false);
                                 continue;
                             }
-                            bool hadCachedForScr = (cachedPopup.active && cachedPopup.sourceScreenId == targetScreenId);
-                            uint16_t savedX = cachedPopup.clickX;
-                            uint16_t savedY = cachedPopup.clickY;
+                            bool hadCachedForScr = (popupBundle.active && popupBundle.fromScreenBundle && popupBundle.sourceScreenId == targetScreenId);
+                            uint16_t savedX = popupBundle.x;
+                            uint16_t savedY = popupBundle.y;
                             screenBundles[targetScreenId] = ScreenBundle();
 
                             ScreenBundle nextSb;
                             int parseFailStep = 0;
                             uint32_t parseRawLen = 0;
                             bool parseOk = ParseScreenBundle(rawSb, payloadSize, nextSb, &parseFailStep, &parseRawLen);
-                            OCR_DiagLog("SB_RECV scr=%d sz=%lu rawIsSvc=%d parseOk=%d failStep=%d rawLen=%lu spots=%zu entries=%zu glyphs=%zu maxHeap=%zu",
-                                        targetScreenId, (unsigned long)payloadSize, rawSb.isSvc ? 1 : 0,
+                            OCR_DiagLog("SB_RECV scr=%d sz=%lu bufSvc=%d parseOk=%d failStep=%d rawLen=%lu spots=%zu entries=%zu maxHeap=%zu",
+                                        targetScreenId, (unsigned long)payloadSize, nextSb.rawBuf.isSvc ? 1 : 0,
                                         parseOk ? 1 : 0, parseFailStep, (unsigned long)parseRawLen,
-                                        nextSb.spots.size(), nextSb.entries.size(), nextSb.glyphs.size(), OCR_ProbeMaxHeap());
+                                        nextSb.spots.size(), nextSb.entryOffs.size(), OCR_ProbeMaxHeap());
                             if (parseOk && nextSb.sourceScreenId < 2) {
                                 rawSb.Free();
                                 uint8_t replacedScr = nextSb.sourceScreenId;
                                 screenBundles[replacedScr] = std::move(nextSb);
-                                if (cachedPopup.active && cachedPopup.sourceScreenId == replacedScr) {
+                                if (popupBundle.active && popupBundle.fromScreenBundle && popupBundle.sourceScreenId == replacedScr) {
                                     size_t newSpotIdx = 0;
-                                    if (FindScreenSpot(screenBundles[replacedScr], cachedPopup.clickX, cachedPopup.clickY, newSpotIdx)) {
-                                        cachedPopup.spotIdx = newSpotIdx;
-                                        cachedPopup.curVariantIdx = 0;
-                                        cachedPopup.curEntryIdx = 0;
-                                        cachedPopup.glossScrollY = 0;
-                                        cachedPopup.posScrollX = 0;
-                                        cachedPopup.statusBanner.clear();
-                                        cachedPopup.statusLevel = 0;
+                                    if (FindScreenSpot(screenBundles[replacedScr], popupBundle.x, popupBundle.y, newSpotIdx) &&
+                                        MaterializeSpotToPopupBundle(screenBundles[replacedScr], newSpotIdx, popupBundle.x, popupBundle.y, popupBundle)) {
                                         RedrawBundlePopup();
                                     } else {
-                                        cachedPopup.active = false;
+                                        popupBundle.active = false;
                                         hasPopup = false;
                                         for (int b = 0; b < 2; ++b) {
                                             const Screen &scr = (popupTargetScreen == SCREEN_ID_TOP) ? OSD::GetTopScreen() : OSD::GetBottomScreen();
@@ -6984,7 +7068,7 @@ namespace CTRPluginFramework
                             } else {
                                 rawSb.Free();
                                 if (hadCachedForScr) {
-                                    cachedPopup.active = false;
+                                    popupBundle.active = false;
                                     uint8_t clickPacket[5];
                                     uint16_t netX = htons(savedX);
                                     uint16_t netY = htons(savedY);
@@ -7044,15 +7128,9 @@ namespace CTRPluginFramework
                                 MarkDisconnected(false);
                                 continue;
                             }
-                            if (cachedPopup.active && cachedPopup.sourceScreenId < 2) {
-                                if (ParseStatusBannerPacket(rawSb.ptr, payloadSize,
-                                                            screenBundles[cachedPopup.sourceScreenId].glyphs,
-                                                            cachedPopup.statusBanner, cachedPopup.statusLevel)) {
-                                    RedrawBundlePopup();
-                                }
-                            } else if (popupBundle.active &&
-                                       ParseStatusBannerPacket(rawSb.ptr, payloadSize, popupBundle.glyphs,
-                                                               popupBundle.statusBanner, popupBundle.statusLevel)) {
+                            if (popupBundle.active &&
+                                ParseStatusBannerPacket(rawSb.ptr, payloadSize, popupBundle.glyphs,
+                                                        popupBundle.statusBanner, popupBundle.statusLevel)) {
                                 RedrawBundlePopup();
                             }
                             rawSb.Free();
@@ -7082,8 +7160,8 @@ namespace CTRPluginFramework
                                    (targetScreenId == SCREEN_ID_TOP || targetScreenId == SCREEN_ID_BOTTOM)) {
                             if (!s_kanjiTallBuffer.Alloc(0x07400000, KANJI_TALL_PAYLOAD_SIZE)) {
                                 OCR_DiagLog("KANJI_SRV_OOM1 maxHeap=%zu", OCR_ProbeMaxHeap());
-                                if (cachedPopup.active && cachedPopup.sourceScreenId < 2) {
-                                    screenBundles[1 - cachedPopup.sourceScreenId] = ScreenBundle();
+                                if (popupBundle.active && popupBundle.fromScreenBundle && popupBundle.sourceScreenId < 2) {
+                                    screenBundles[1 - popupBundle.sourceScreenId] = ScreenBundle();
                                 } else {
                                     screenBundles[0] = ScreenBundle();
                                     screenBundles[1] = ScreenBundle();
