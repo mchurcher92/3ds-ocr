@@ -358,6 +358,14 @@ namespace CTRPluginFramework
         bool isSvc = false;
 
         bool Alloc(u32 vaddr, u32 reqSize, u32 fallbackVaddr = 0) {
+            return AllocImpl(vaddr, reqSize, fallbackVaddr, true);
+        }
+
+        bool AllocSvcOnly(u32 vaddr, u32 reqSize, u32 fallbackVaddr = 0) {
+            return AllocImpl(vaddr, reqSize, fallbackVaddr, false);
+        }
+
+        bool AllocImpl(u32 vaddr, u32 reqSize, u32 fallbackVaddr, bool allowHeapFallback) {
             u32 aligned = (reqSize + 0xFFF) & ~0xFFF;
             if (ptr) {
                 if (size >= aligned) return true;
@@ -431,6 +439,8 @@ namespace CTRPluginFramework
             if (tryScanAlloc(MEMOP_REGION_SYSTEM)) return true;
             if (tryScanAlloc(MEMOP_REGION_APP)) return true;
 
+            if (!allowHeapFallback) return false;
+
             // Strategy 5 (Homebrew fallback): CTRPF plugin heap when RESLIMIT_COMMIT is exhausted
             void *m = memalign(0x1000, aligned);
             if (m) {
@@ -477,11 +487,26 @@ namespace CTRPluginFramework
     static SessionBuffer s_kanjiTallBuffer; // 384,000-byte tall canvas for local-scroll kanji
     static int s_kanjiScrollY;              // current scroll offset within tall buffer
     static int s_kanjiMaxScrollY;           // actual max scroll = max(0, content_height - POPUP_HEIGHT)
+    static FILE *s_sdSnapFp[2] = { nullptr, nullptr };
+    static const char * const OCR_SD_SNAP_TOP_PATH = "/luma/ocr_snap_top.bin";
+    static const char * const OCR_SD_SNAP_BOT_PATH = "/luma/ocr_snap_bot.bin";
 
     #define s_top_rgb    (s_topBuffer.ptr)
     #define s_bot_rgb    (s_botBuffer.ptr)
     #define s_popup_rgb  (s_popupBuffer.ptr)
     #define s_kanji_tall (s_kanjiTallBuffer.ptr)
+
+    static void OCR_CloseSdSnapshots(void)
+    {
+        for (int i = 0; i < 2; ++i) {
+            if (s_sdSnapFp[i]) {
+                fclose(s_sdSnapFp[i]);
+                s_sdSnapFp[i] = nullptr;
+            }
+        }
+        remove(OCR_SD_SNAP_TOP_PATH);
+        remove(OCR_SD_SNAP_BOT_PATH);
+    }
 
     static void OCR_FreePopupBuffer(void)
     {
@@ -501,6 +526,7 @@ namespace CTRPluginFramework
         s_botBuffer.Free();
         s_popupBuffer.Free();
         s_kanjiTallBuffer.Free();
+        OCR_CloseSdSnapshots();
     }
 
     // Parse host and port from "ip:port" or "ip" string
@@ -1810,6 +1836,45 @@ namespace CTRPluginFramework
         return res;
     }
 
+    static int send_encrypted_frame_from_file(int sock, sha256_stream_t *tx, FILE *fp, size_t len)
+    {
+        if (!fp || fseek(fp, 0, SEEK_SET) != 0) return -1;
+        uint8_t chunk[512];
+        uint8_t aad[9];
+        uint8_t full_mac[32];
+        hmac_sha256_ctx_t hctx;
+
+        aad[0] = tx->dir;
+        store_be64(&aad[1], tx->seq++);
+
+        hmac_sha256_init(&hctx, tx->mac_key, 32);
+        hmac_sha256_update(&hctx, aad, sizeof(aad));
+
+        size_t offset = 0;
+        while (offset < len) {
+            size_t n = (len - offset > sizeof(chunk)) ? sizeof(chunk) : (len - offset);
+            if (fread(chunk, 1, n, fp) != n) {
+                crypto_wipe(chunk, sizeof(chunk));
+                crypto_wipe(&hctx, sizeof(hctx));
+                return -1;
+            }
+            sha256_stream_xor(tx, chunk, n);
+            hmac_sha256_update(&hctx, chunk, n);
+            if (send_all(sock, chunk, n) < 0) {
+                crypto_wipe(chunk, sizeof(chunk));
+                crypto_wipe(&hctx, sizeof(hctx));
+                return -1;
+            }
+            offset += n;
+        }
+
+        hmac_sha256_final(&hctx, full_mac);
+        int res = send_all(sock, full_mac, STREAM_MAC_SIZE);
+        crypto_wipe(chunk, sizeof(chunk));
+        crypto_wipe(full_mac, sizeof(full_mac));
+        return res;
+    }
+
     static int recv_encrypted_frame(int sock, sha256_stream_t *rx, uint8_t *buf, size_t len)
     {
         uint8_t recv_mac[STREAM_MAC_SIZE];
@@ -2477,9 +2542,51 @@ namespace CTRPluginFramework
         }
     }
 
-    // Restore a rectangular region from saved pristine game framebuffer
+    static bool CaptureScreenToFile(const Screen &screen, u32 width, u32 height, FILE *fp)
+    {
+        if (!fp || width > TOP_WIDTH) return false;
+        if (fseek(fp, 0, SEEK_SET) != 0) return false;
+        u8 rowBuf[TOP_WIDTH * 3];
+        for (u32 y = 0; y < height; ++y) {
+            for (u32 x = 0; x < width; ++x) {
+                Color c;
+                screen.ReadPixel(x, y, c);
+                size_t idx = x * 3;
+                rowBuf[idx + 0] = c.r;
+                rowBuf[idx + 1] = c.g;
+                rowBuf[idx + 2] = c.b;
+            }
+            if (fwrite(rowBuf, 1, (size_t)width * 3, fp) != (size_t)width * 3) return false;
+        }
+        fflush(fp);
+        return true;
+    }
+
+    // Restore a rectangular region from saved pristine game framebuffer (or SD snapshot if screen_rgb == nullptr)
     static void RestoreRect(const Screen &screen, int rx, int ry, int rw, int rh, const u8 *screen_rgb, int screenW, int screenH)
     {
+        if (!screen_rgb) {
+            int scrIdx = (screenW == TOP_WIDTH) ? 0 : 1;
+            FILE *fp = s_sdSnapFp[scrIdx];
+            if (!fp) return;
+            int x0 = std::max(0, rx);
+            int x1 = std::min(screenW, rx + rw);
+            int y0 = std::max(0, ry);
+            int y1 = std::min(screenH, ry + rh);
+            if (x0 >= x1 || y0 >= y1) return;
+            int spanW = x1 - x0;
+            u8 rowBuf[TOP_WIDTH * 3];
+            for (int y = y0; y < y1; ++y) {
+                long off = ((long)y * screenW + x0) * 3L;
+                if (fseek(fp, off, SEEK_SET) != 0) break;
+                if (fread(rowBuf, 1, (size_t)spanW * 3, fp) != (size_t)spanW * 3) break;
+                for (int dx = 0; dx < spanW; ++dx) {
+                    size_t idx = (size_t)dx * 3;
+                    screen.DrawPixel(x0 + dx, y, Color(rowBuf[idx], rowBuf[idx + 1], rowBuf[idx + 2]));
+                }
+            }
+            return;
+        }
         for (int dy = 0; dy < rh; ++dy) {
             int y = ry + dy;
             if (y < 0 || y >= screenH) continue;
@@ -2539,6 +2646,43 @@ namespace CTRPluginFramework
     }
 
     // Cursor Drawing & Restoration
+    static void SaveCursorBg(int screenId, int x, int y, u8 *outRgb)
+    {
+        const Screen &screen = (screenId == SCREEN_ID_TOP) ? OSD::GetTopScreen() : OSD::GetBottomScreen();
+        int screenW = (screenId == SCREEN_ID_TOP) ? TOP_WIDTH : BOT_WIDTH;
+        size_t p = 0;
+        for (int dy = -CURSOR_HALF; dy <= CURSOR_HALF; ++dy) {
+            int py = y + dy;
+            for (int dx = -CURSOR_HALF; dx <= CURSOR_HALF; ++dx) {
+                int px = x + dx;
+                Color c = Color::Black;
+                if (py >= 0 && py < 240 && px >= 0 && px < screenW) {
+                    screen.ReadPixel(px, py, c);
+                }
+                outRgb[p++] = c.r;
+                outRgb[p++] = c.g;
+                outRgb[p++] = c.b;
+            }
+        }
+    }
+
+    static void RestoreCursorBg(int screenId, int x, int y, const u8 *savedRgb)
+    {
+        const Screen &screen = (screenId == SCREEN_ID_TOP) ? OSD::GetTopScreen() : OSD::GetBottomScreen();
+        int screenW = (screenId == SCREEN_ID_TOP) ? TOP_WIDTH : BOT_WIDTH;
+        size_t p = 0;
+        for (int dy = -CURSOR_HALF; dy <= CURSOR_HALF; ++dy) {
+            int py = y + dy;
+            for (int dx = -CURSOR_HALF; dx <= CURSOR_HALF; ++dx) {
+                int px = x + dx;
+                if (py >= 0 && py < 240 && px >= 0 && px < screenW) {
+                    screen.DrawPixel(px, py, Color(savedRgb[p], savedRgb[p + 1], savedRgb[p + 2]));
+                }
+                p += 3;
+            }
+        }
+    }
+
     static void RestoreCursorArea(int screenId, int x, int y, bool hasPopup, int popupTargetScreen, bool hasKanji = false, int kanjiTargetScreen = 0)
     {
         for (int dy = -CURSOR_HALF; dy <= CURSOR_HALF; ++dy) {
@@ -2591,6 +2735,23 @@ namespace CTRPluginFramework
         int ry1 = sb.drawn_ry1;
         int rx2 = rx1 + sb.drawn_w - 1;
         int ry2 = ry1 + sb.drawn_h - 1;
+
+        const u8 *scrRgb = (sb.screenId == SCREEN_ID_TOP) ? s_top_rgb : s_bot_rgb;
+        if (!scrRgb &&
+            !(hasPopup && popupTargetScreen == sb.screenId && s_popup_rgb) &&
+            !(hasKanji && kanjiTargetScreen == sb.screenId && s_kanji_tall)) {
+            const Screen &scr = (sb.screenId == SCREEN_ID_TOP) ? OSD::GetTopScreen() : OSD::GetBottomScreen();
+            int scrW = (sb.screenId == SCREEN_ID_TOP) ? TOP_WIDTH : BOT_WIDTH;
+            int w = rx2 - rx1 + 1;
+            int h = ry2 - ry1 + 1;
+            RestoreRect(scr, rx1, ry1, w, std::min(2, h), nullptr, scrW, 240);
+            if (h > 2) RestoreRect(scr, rx1, std::max(ry1 + 2, ry2 - 1), w, std::min(2, h - 2), nullptr, scrW, 240);
+            if (h > 4) {
+                RestoreRect(scr, rx1, ry1 + 2, std::min(2, w), h - 4, nullptr, scrW, 240);
+                if (w > 2) RestoreRect(scr, std::max(rx1 + 2, rx2 - 1), ry1 + 2, std::min(2, w - 2), h - 4, nullptr, scrW, 240);
+            }
+            return;
+        }
 
         for (int y = ry1; y <= ry2; ++y) {
             for (int x = rx1; x <= rx2; ++x) {
@@ -3966,8 +4127,10 @@ namespace CTRPluginFramework
 
     struct BufferState {
         bool hasCursor{false};
+        bool hasCursorBg{false};
         int  curScreen{0};
         int  curX{0}, curY{0};
+        u8   cursorBg[CURSOR_SIZE * CURSOR_SIZE * 3]{};
 
         bool hasSelBox{false};
         SelBoxState selbox;
@@ -4704,12 +4867,37 @@ namespace CTRPluginFramework
             return;
         }
 
-        // Allocate screen buffers dynamically for the session (popup buffer is allocated on-demand)
-        if (!s_topBuffer.Alloc(0x07250000, TOP_FB_RGB_SIZE) ||
-            !s_botBuffer.Alloc(0x072A0000, BOT_FB_RGB_SIZE)) {
-            OSD::Notify("OCR Error: Failed to allocate memory", Color::Red);
-            OCR_FreeSessionBuffers();
-            return;
+        const bool offlineMode = OCR_IsOfflineModeEnabled();
+        bool sdSnapMode = false;
+        if (offlineMode) {
+            // Allocate screen buffers dynamically for the session (popup buffer is allocated on-demand)
+            if (!s_topBuffer.Alloc(0x07250000, TOP_FB_RGB_SIZE) ||
+                !s_botBuffer.Alloc(0x072A0000, BOT_FB_RGB_SIZE)) {
+                OSD::Notify("OCR Error: Failed to allocate memory", Color::Red);
+                OCR_FreeSessionBuffers();
+                return;
+            }
+        } else {
+            // In online mode, prefer svcControlMemoryUnsafe so we never consume the 587 KiB newlib heap.
+            // If RESLIMIT_COMMIT is exhausted (e.g. O3DS Pokemon Y), stream snapshots to SD instead.
+            if (!s_topBuffer.AllocSvcOnly(0x07250000, TOP_FB_RGB_SIZE) ||
+                !s_botBuffer.AllocSvcOnly(0x072A0000, BOT_FB_RGB_SIZE)) {
+                s_topBuffer.Free();
+                s_botBuffer.Free();
+                s_sdSnapFp[0] = fopen(OCR_SD_SNAP_TOP_PATH, "wb+");
+                s_sdSnapFp[1] = fopen(OCR_SD_SNAP_BOT_PATH, "wb+");
+                if (s_sdSnapFp[0] && s_sdSnapFp[1]) {
+                    sdSnapMode = true;
+                } else {
+                    OCR_CloseSdSnapshots();
+                    if (!s_topBuffer.Alloc(0x07250000, TOP_FB_RGB_SIZE) ||
+                        !s_botBuffer.Alloc(0x072A0000, BOT_FB_RGB_SIZE)) {
+                        OSD::Notify("OCR Error: Failed to allocate memory", Color::Red);
+                        OCR_FreeSessionBuffers();
+                        return;
+                    }
+                }
+            }
         }
 
         // 1. Pause game process
@@ -4735,10 +4923,19 @@ namespace CTRPluginFramework
         // 2. Snapshot game screens
         const Screen &topScreen = OSD::GetTopScreen();
         const Screen &botScreen = OSD::GetBottomScreen();
-        CaptureScreen(topScreen, TOP_WIDTH, TOP_HEIGHT, s_top_rgb);
-        CaptureScreen(botScreen, BOT_WIDTH, BOT_HEIGHT, s_bot_rgb);
+        if (sdSnapMode) {
+            if (!CaptureScreenToFile(topScreen, TOP_WIDTH, TOP_HEIGHT, s_sdSnapFp[0]) ||
+                !CaptureScreenToFile(botScreen, BOT_WIDTH, BOT_HEIGHT, s_sdSnapFp[1])) {
+                OSD::Notify("OCR Error: Failed to write screen snapshot", Color::Red);
+                OCR_FreeSessionBuffers();
+                Process::Play();
+                return;
+            }
+        } else {
+            CaptureScreen(topScreen, TOP_WIDTH, TOP_HEIGHT, s_top_rgb);
+            CaptureScreen(botScreen, BOT_WIDTH, BOT_HEIGHT, s_bot_rgb);
+        }
 
-        const bool offlineMode = OCR_IsOfflineModeEnabled();
         if (offlineMode) {
             // Free any idle TLS session buffers before DBNet runs inside the 10 MiB plugin pool
             OfflineAnki::CloseIdleConnection();
@@ -4934,8 +5131,11 @@ namespace CTRPluginFramework
         uint8_t titleIdBuf[8];
         store_be64(titleIdBuf, titleId);
         if (send_encrypted_frame(sock, &tx_stream, titleIdBuf, sizeof(titleIdBuf)) < 0 ||
-            send_encrypted_frame(sock, &tx_stream, s_top_rgb, TOP_FB_RGB_SIZE) < 0 ||
-            send_encrypted_frame(sock, &tx_stream, s_bot_rgb, BOT_FB_RGB_SIZE) < 0 ||
+            (sdSnapMode
+                ? (send_encrypted_frame_from_file(sock, &tx_stream, s_sdSnapFp[0], TOP_FB_RGB_SIZE) < 0 ||
+                   send_encrypted_frame_from_file(sock, &tx_stream, s_sdSnapFp[1], BOT_FB_RGB_SIZE) < 0)
+                : (send_encrypted_frame(sock, &tx_stream, s_top_rgb, TOP_FB_RGB_SIZE) < 0 ||
+                   send_encrypted_frame(sock, &tx_stream, s_bot_rgb, BOT_FB_RGB_SIZE) < 0)) ||
             s_userCancelled) {
             if (!s_userCancelled && !OCR_ShouldAbortForSleep()) {
                 OSD::Notify("OCR Error: Screen upload failed", Color::Red);
@@ -5025,11 +5225,19 @@ namespace CTRPluginFramework
             bool cursorWasOnKanji = (hasKanjiWindow && kanjiWindowIsLocal && bufStates[activeBuf].hasCursor && bufStates[activeBuf].curScreen == kanjiTargetScreen);
             bool selWasOnKanji = (hasKanjiWindow && kanjiWindowIsLocal && bufStates[activeBuf].hasSelBox && bufStates[activeBuf].selbox.screenId == kanjiTargetScreen);
             if (bufStates[activeBuf].hasCursor) {
-                RestoreCursorArea(bufStates[activeBuf].curScreen,
-                                  bufStates[activeBuf].curX,
-                                  bufStates[activeBuf].curY,
-                                  hasPopup, popupTargetScreen,
-                                  hasKanjiWindow, kanjiTargetScreen);
+                if (bufStates[activeBuf].hasCursorBg) {
+                    RestoreCursorBg(bufStates[activeBuf].curScreen,
+                                    bufStates[activeBuf].curX,
+                                    bufStates[activeBuf].curY,
+                                    bufStates[activeBuf].cursorBg);
+                    bufStates[activeBuf].hasCursorBg = false;
+                } else {
+                    RestoreCursorArea(bufStates[activeBuf].curScreen,
+                                      bufStates[activeBuf].curX,
+                                      bufStates[activeBuf].curY,
+                                      hasPopup, popupTargetScreen,
+                                      hasKanjiWindow, kanjiTargetScreen);
+                }
                 bufStates[activeBuf].hasCursor = false;
             }
             if (bufStates[activeBuf].hasSelBox) {
@@ -5073,6 +5281,10 @@ namespace CTRPluginFramework
             }
 
             // 3. Draw cursor on THIS buffer
+            if (sdSnapMode) {
+                SaveCursorBg(curScreen, curX, curY, bufStates[activeBuf].cursorBg);
+                bufStates[activeBuf].hasCursorBg = true;
+            }
             DrawCursor(curScreen, curX, curY, translateMode, selbox.active);
             bufStates[activeBuf].hasCursor = true;
             bufStates[activeBuf].curScreen = curScreen;
@@ -5211,8 +5423,11 @@ namespace CTRPluginFramework
 
             bool uploadOk =
                 send_encrypted_frame(newSock, &newTx, reTitleBuf, sizeof(reTitleBuf)) >= 0 &&
-                send_encrypted_frame(newSock, &newTx, s_top_rgb, TOP_FB_RGB_SIZE) >= 0 &&
-                send_encrypted_frame(newSock, &newTx, s_bot_rgb, BOT_FB_RGB_SIZE) >= 0 &&
+                (sdSnapMode
+                    ? (send_encrypted_frame_from_file(newSock, &newTx, s_sdSnapFp[0], TOP_FB_RGB_SIZE) >= 0 &&
+                       send_encrypted_frame_from_file(newSock, &newTx, s_sdSnapFp[1], BOT_FB_RGB_SIZE) >= 0)
+                    : (send_encrypted_frame(newSock, &newTx, s_top_rgb, TOP_FB_RGB_SIZE) >= 0 &&
+                       send_encrypted_frame(newSock, &newTx, s_bot_rgb, BOT_FB_RGB_SIZE) >= 0)) &&
                 send_encrypted_frame(newSock, &newTx, reKeyLabels, sizeof(reKeyLabels)) >= 0 &&
                 send_encrypted_frame(newSock, &newTx, reCaps, sizeof(reCaps)) >= 0;
 
@@ -6787,6 +7002,14 @@ namespace CTRPluginFramework
                             }
                         } else if ((flagByte & POPUP_KANJI_FLAG) && payloadSize == KANJI_TALL_PAYLOAD_SIZE &&
                                    (targetScreenId == SCREEN_ID_TOP || targetScreenId == SCREEN_ID_BOTTOM)) {
+                            if (!s_kanjiTallBuffer.Alloc(0x07400000, KANJI_TALL_PAYLOAD_SIZE)) {
+                                if (cachedPopup.active && cachedPopup.sourceScreenId < 2) {
+                                    screenBundles[1 - cachedPopup.sourceScreenId] = ScreenBundle();
+                                } else {
+                                    screenBundles[0] = ScreenBundle();
+                                    screenBundles[1] = ScreenBundle();
+                                }
+                            }
                             if (!s_kanjiTallBuffer.Alloc(0x07400000, KANJI_TALL_PAYLOAD_SIZE)) {
                                 // Drain payload using stack buffer so TCP stream stays in sync without heap OOM
                                 if (!DrainEncryptedPayload(sock, &rx_stream, payloadSize)) {
