@@ -4228,24 +4228,43 @@ void DetScratch::InitArena() {
     static const size_t kTrySizes[] = {0x300000, 0x280000, 0x200000};
     for (size_t sz : kTrySizes) {
 #ifdef __3DS__
-        u32 out = 0;
-        if (R_SUCCEEDED(svcControlMemoryUnsafe(&out, 0x07600000, sz,
-                (MemOp)(MEMOP_REGION_SYSTEM | MEMOP_ALLOC),
-                (MemPerm)(MEMPERM_READ | MEMPERM_WRITE))) && out != 0) {
-            arenaBase = (uint8_t *)out;
-            arenaSize = sz;
-            arenaIsSvc = true;
-            break;
+        auto tryAllocAt = [&](u32 va) -> bool {
+            u32 out = 0;
+            if (R_SUCCEEDED(svcControlMemoryUnsafe(&out, va, sz,
+                    (MemOp)(MEMOP_REGION_SYSTEM | MEMOP_ALLOC),
+                    (MemPerm)(MEMPERM_READ | MEMPERM_WRITE))) && out != 0) {
+                arenaBase = (uint8_t *)out;
+                arenaSize = sz;
+                arenaIsSvc = true;
+                return true;
+            }
+            out = 0;
+            if (R_SUCCEEDED(svcControlMemoryUnsafe(&out, va, sz,
+                    (MemOp)(MEMOP_REGION_APP | MEMOP_ALLOC),
+                    (MemPerm)(MEMPERM_READ | MEMPERM_WRITE))) && out != 0) {
+                arenaBase = (uint8_t *)out;
+                arenaSize = sz;
+                arenaIsSvc = true;
+                return true;
+            }
+            return false;
+        };
+        u32 scanAddr = 0x07460000;
+        while (scanAddr < 0x07F00000) {
+            MemInfo mi;
+            PageInfo pi;
+            if (R_FAILED(svcQueryMemory(&mi, &pi, scanAddr))) break;
+            if (mi.state == MEMSTATE_FREE && mi.size >= sz) {
+                u32 cand = (mi.base_addr < scanAddr) ? scanAddr : mi.base_addr;
+                if (cand + sz <= mi.base_addr + mi.size && tryAllocAt(cand)) {
+                    break;
+                }
+            }
+            u32 next = mi.base_addr + mi.size;
+            if (next <= scanAddr) break;
+            scanAddr = next;
         }
-        out = 0;
-        if (R_SUCCEEDED(svcControlMemoryUnsafe(&out, 0x07600000, sz,
-                (MemOp)(MEMOP_REGION_APP | MEMOP_ALLOC),
-                (MemPerm)(MEMPERM_READ | MEMPERM_WRITE))) && out != 0) {
-            arenaBase = (uint8_t *)out;
-            arenaSize = sz;
-            arenaIsSvc = true;
-            break;
-        }
+        if (arenaBase) break;
         void *m = memalign(0x1000, sz);
         if (m) {
             arenaBase = (uint8_t *)m;
