@@ -59,7 +59,8 @@ namespace CTRPluginFramework
         if (__ctru_heap_size < 0x100000)
         {
             const u8 appMemType = *(const volatile u8 *)0x1FF80030;
-            if (appMemType != 2 && appMemType != 3)
+            // Expand only on New 3DS (appMemType >= 6) so Old 3DS keeps its full RESLIMIT_COMMIT.
+            if (appMemType >= 6)
             {
                 static const u32 kExtSizes[] = { 0x200000, 0x180000, 0x100000 };
                 for (u32 extSize : kExtSizes)
