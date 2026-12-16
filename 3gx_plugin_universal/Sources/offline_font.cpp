@@ -135,7 +135,7 @@ bool FontPack::FindGlyph(uint64_t key, GlyphData &out) {
             uint64_t needPacked = ((uint64_t)out.width * (uint64_t)out.height + 1ULL) / 2ULL;
             if ((uint64_t)(blob.size() - 5) < needPacked) return false;
             out.packed.assign(blob.begin() + 5, blob.end());
-            if (cache_.size() < 1024) {
+            if (cache_.size() < 256) {
                 cache_.emplace(key, out);
             }
             return true;

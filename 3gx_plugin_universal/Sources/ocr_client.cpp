@@ -358,12 +358,22 @@ namespace CTRPluginFramework
         bool isSvc = false;
 
         bool Alloc(u32 vaddr, u32 reqSize, u32 fallbackVaddr = 0) {
-            if (ptr) return true;
             u32 aligned = (reqSize + 0xFFF) & ~0xFFF;
+            if (ptr) {
+                if (size >= aligned) return true;
+                Free();
+            }
             u32 out = 0;
 
-            // Strategy 1: Dedicated memory in APP region at fixed vaddr (outside plugin heap)
-            if (vaddr != 0) {
+            auto overlapsPayloadArena = [&](u32 addr) -> bool {
+                if (addr == 0) return false;
+                u32 end = addr + aligned;
+                if (end < addr) return true; // overflow
+                return addr < 0x07400000u && end > 0x07300000u;
+            };
+
+            // Strategy 1: Dedicated memory in APP region at fixed vaddr (outside plugin heap & payload arena)
+            if (vaddr != 0 && !overlapsPayloadArena(vaddr)) {
                 Result r = svcControlMemoryUnsafe(&out, vaddr, aligned,
                     (MemOp)(MEMOP_REGION_APP | MEMOP_ALLOC), (MemPerm)(MEMPERM_READ | MEMPERM_WRITE));
                 if (R_SUCCEEDED(r) && out != 0) {
@@ -374,8 +384,8 @@ namespace CTRPluginFramework
                 }
             }
 
-            // Strategy 2: Fallback APP region address (e.g. 0x072E0000 or 0x07320000)
-            if (fallbackVaddr != 0 && fallbackVaddr != vaddr) {
+            // Strategy 2: Fallback APP region address
+            if (fallbackVaddr != 0 && fallbackVaddr != vaddr && !overlapsPayloadArena(fallbackVaddr)) {
                 out = 0;
                 Result r = svcControlMemoryUnsafe(&out, fallbackVaddr, aligned,
                     (MemOp)(MEMOP_REGION_APP | MEMOP_ALLOC), (MemPerm)(MEMPERM_READ | MEMPERM_WRITE));
@@ -387,18 +397,41 @@ namespace CTRPluginFramework
                 }
             }
 
-            // Strategy 3: SYSTEM region at 0x074C0000
-            out = 0;
-            Result r = svcControlMemoryUnsafe(&out, 0x074C0000, aligned,
-                (MemOp)(MEMOP_REGION_SYSTEM | MEMOP_ALLOC), (MemPerm)(MEMPERM_READ | MEMPERM_WRITE));
-            if (R_SUCCEEDED(r) && out != 0) {
-                ptr = (u8 *)out;
-                size = aligned;
-                isSvc = true;
-                return true;
-            }
+            // Strategy 3 & 4: Scan free VA in 0x07400000..0x07F00000 (SYSTEM first, then APP)
+            auto tryScanAlloc = [&](MemOp regionOp) -> bool {
+                u32 scanAddr = 0x07400000u;
+                while (scanAddr < 0x07F00000u) {
+                    MemInfo mi;
+                    PageInfo pi;
+                    if (R_FAILED(svcQueryMemory(&mi, &pi, scanAddr))) break;
+                    if (mi.state == MEMSTATE_FREE && mi.size >= aligned) {
+                        u32 start = std::max(mi.base_addr, scanAddr);
+                        u32 cand = (start + 0xFFFu) & ~0xFFFu;
+                        if (cand >= start && cand + aligned >= cand &&
+                            cand + aligned <= mi.base_addr + mi.size &&
+                            cand + aligned <= 0x07F00000u) {
+                            out = 0;
+                            Result r = svcControlMemoryUnsafe(&out, cand, aligned,
+                                (MemOp)(regionOp | MEMOP_ALLOC), (MemPerm)(MEMPERM_READ | MEMPERM_WRITE));
+                            if (R_SUCCEEDED(r) && out != 0) {
+                                ptr = (u8 *)out;
+                                size = aligned;
+                                isSvc = true;
+                                return true;
+                            }
+                        }
+                    }
+                    u32 next = mi.base_addr + mi.size;
+                    if (next <= scanAddr) break;
+                    scanAddr = next;
+                }
+                return false;
+            };
 
-            // Strategy 4 (Homebrew fallback): CTRPF plugin heap when RESLIMIT_COMMIT is exhausted
+            if (tryScanAlloc(MEMOP_REGION_SYSTEM)) return true;
+            if (tryScanAlloc(MEMOP_REGION_APP)) return true;
+
+            // Strategy 5 (Homebrew fallback): CTRPF plugin heap when RESLIMIT_COMMIT is exhausted
             void *m = memalign(0x1000, aligned);
             if (m) {
                 ptr = (u8 *)m;
@@ -3009,7 +3042,7 @@ namespace CTRPluginFramework
         const uint8_t *raw = buf + off;
         size_t rLen = len - off;
         if (compFlag & 1) {
-            if (!decompSb.Alloc(0x07420000, rawLen, 0x073E0000)) {
+            if (!decompSb.Alloc(0x074A0000, rawLen, 0x07460000)) {
                 return false;
             }
             uLongf destLen = (uLongf)rawLen;
@@ -5389,6 +5422,7 @@ namespace CTRPluginFramework
         auto OpenOfflineKanjiWindow = [&](uint32_t kanjiCp) -> bool {
             if (!localKanjiReady || !offlineDict.LookupKanjiDetails(kanjiCp, activeOfflineKanji)) return false;
             if (!s_kanjiTallBuffer.Alloc(0x07400000, KANJI_TALL_RGB_SIZE)) {
+                ShowOfflineStatus("Kanji Error: Out of memory");
                 OSD::Notify("Kanji Error: Out of memory", Color::Red);
                 return false;
             }
@@ -6551,11 +6585,12 @@ namespace CTRPluginFramework
                 if (pollRes < 0 || (pollRes > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) && !(pfd.revents & POLLIN))) {
                     MarkDisconnected(false);
                 } else if (pollRes > 0 && (pfd.revents & POLLIN)) {
-                    s_userCancelled = false;
-                    s_userCancelEnabled = true;
+                    struct ScopedUserCancel {
+                        ScopedUserCancel() { s_userCancelled = false; s_userCancelEnabled = true; }
+                        ~ScopedUserCancel() { s_userCancelEnabled = false; }
+                    } cancelGuard;
                     uint8_t hdr[5];
                     if (recv_encrypted_frame(sock, &rx_stream, hdr, sizeof(hdr)) < 0) {
-                        s_userCancelEnabled = false;
                         if (s_userCancelled) break;
                         MarkDisconnected(false);
                     } else {
@@ -6569,7 +6604,7 @@ namespace CTRPluginFramework
                             (targetScreenId == SCREEN_ID_TOP || targetScreenId == SCREEN_ID_BOTTOM)) {
                             SessionBuffer rawSb;
                             AutoFreeSessionBuffer rawGuard{rawSb};
-                            if (!rawSb.Alloc(0x073E0000, payloadSize, 0x07420000)) {
+                            if (!rawSb.Alloc(0x07460000, payloadSize, 0x074A0000)) {
                                 if (!DrainEncryptedPayload(sock, &rx_stream, payloadSize)) MarkDisconnected(false);
                                 continue;
                             }
@@ -6626,7 +6661,7 @@ namespace CTRPluginFramework
                             (targetScreenId == SCREEN_ID_TOP || targetScreenId == SCREEN_ID_BOTTOM)) {
                             SessionBuffer rawSb;
                             AutoFreeSessionBuffer rawGuard{rawSb};
-                            if (!rawSb.Alloc(0x073E0000, payloadSize, 0x07420000)) {
+                            if (!rawSb.Alloc(0x07460000, payloadSize, 0x074A0000)) {
                                 if (!DrainEncryptedPayload(sock, &rx_stream, payloadSize)) MarkDisconnected(false);
                                 continue;
                             }
@@ -6664,7 +6699,7 @@ namespace CTRPluginFramework
                                    (targetScreenId == SCREEN_ID_TOP || targetScreenId == SCREEN_ID_BOTTOM)) {
                             SessionBuffer rawSb;
                             AutoFreeSessionBuffer rawGuard{rawSb};
-                            if (!rawSb.Alloc(0x073E0000, payloadSize, 0x07420000)) {
+                            if (!rawSb.Alloc(0x07460000, payloadSize, 0x074A0000)) {
                                 if (!DrainEncryptedPayload(sock, &rx_stream, payloadSize)) MarkDisconnected(false);
                                 continue;
                             }
@@ -6708,11 +6743,12 @@ namespace CTRPluginFramework
                             }
                         } else if ((flagByte & POPUP_KANJI_FLAG) && payloadSize == KANJI_TALL_PAYLOAD_SIZE &&
                                    (targetScreenId == SCREEN_ID_TOP || targetScreenId == SCREEN_ID_BOTTOM)) {
-                            if (!s_kanjiTallBuffer.Alloc(0x07360000, KANJI_TALL_PAYLOAD_SIZE)) {
+                            if (!s_kanjiTallBuffer.Alloc(0x07400000, KANJI_TALL_PAYLOAD_SIZE)) {
                                 // Drain payload using stack buffer so TCP stream stays in sync without heap OOM
                                 if (!DrainEncryptedPayload(sock, &rx_stream, payloadSize)) {
                                     MarkDisconnected(false);
                                 } else {
+                                    ShowOfflineStatus("Out of memory for kanji window");
                                     OSD::Notify("OCR Error: Out of memory for kanji window", Color::Red);
                                 }
                                 continue;
@@ -6739,7 +6775,7 @@ namespace CTRPluginFramework
                             }
                         } else if (payloadSize == POPUP_RGB_SIZE && (targetScreenId == SCREEN_ID_TOP || targetScreenId == SCREEN_ID_BOTTOM)) {
                             DismissKanjiWindow();
-                            if (!s_popupBuffer.Alloc(0x072E0000, POPUP_RGB_SIZE) ||
+                            if (!s_popupBuffer.Alloc(0x07460000, POPUP_RGB_SIZE) ||
                                 recv_encrypted_frame(sock, &rx_stream, s_popup_rgb, POPUP_RGB_SIZE) < 0) {
                                 OCR_FreePopupBuffer();
                                 MarkDisconnected(false);
@@ -6772,7 +6808,6 @@ namespace CTRPluginFramework
                             }
                         }
                     }
-                    s_userCancelEnabled = false;
                     if (s_userCancelled) break;
                 }
             }
