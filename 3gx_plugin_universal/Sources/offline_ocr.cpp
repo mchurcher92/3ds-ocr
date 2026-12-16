@@ -4225,7 +4225,7 @@ static void ConvT2x2WorkerEntry(void *arg) {
 
 void DetScratch::InitArena() {
     if (arenaBase) return;
-    static const size_t kTrySizes[] = {0x300000, 0x280000, 0x200000};
+    static const size_t kTrySizes[] = {0x500000, 0x400000, 0x300000, 0x280000, 0x200000};
     for (size_t sz : kTrySizes) {
 #ifdef __3DS__
         auto tryAllocAt = [&](u32 va) -> bool {
