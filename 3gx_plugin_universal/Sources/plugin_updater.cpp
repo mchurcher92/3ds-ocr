@@ -2385,30 +2385,17 @@ namespace
 
     static const char *VariantDirName(const char *variantId)
     {
-        if (!variantId) return "full";
-        if (std::strcmp(variantId, "homebrew") == 0 || std::strcmp(variantId, "hb") == 0) return "homebrew";
-        if (std::strcmp(variantId, "slim") == 0) return "slim";
-        if (std::strcmp(variantId, "universal") == 0) return "universal";
-        if (std::strcmp(variantId, "n3ds_offline") == 0) return "n3ds_offline";
-        if (std::strcmp(variantId, "o3ds_offline") == 0) return "o3ds_offline";
-        return "full";
+        if (variantId && std::strcmp(variantId, "slim") == 0) return "slim";
+        return "universal";
     }
 
     static const ReleaseAsset *FindPluginAssetForVariant(const ReleaseInfo &rel, const char *variantId)
     {
         std::vector<std::string> candidates;
-        if (std::strcmp(variantId, "slim") == 0) {
+        if (variantId && std::strcmp(variantId, "slim") == 0) {
             candidates = {"default_slim.3gx", "slim_default.3gx", "slim.3gx"};
-        } else if (std::strcmp(variantId, "homebrew") == 0 || std::strcmp(variantId, "hb") == 0) {
-            candidates = {"default_hb.3gx", "homebrew_default.3gx", "homebrew.3gx", "hb.3gx"};
-        } else if (std::strcmp(variantId, "universal") == 0) {
-            candidates = {"default_universal.3gx", "universal_default.3gx", "universal.3gx"};
-        } else if (std::strcmp(variantId, "n3ds_offline") == 0) {
-            candidates = {"default_n3ds_offline.3gx", "n3ds_offline_default.3gx", "n3ds_offline.3gx"};
-        } else if (std::strcmp(variantId, "o3ds_offline") == 0) {
-            candidates = {"default_o3ds_offline.3gx", "o3ds_offline_default.3gx", "o3ds_offline.3gx"};
         } else {
-            candidates = {"default_full.3gx", "full_default.3gx", "full.3gx", "default.3gx"};
+            candidates = {"default_universal.3gx", "universal_default.3gx", "universal.3gx"};
         }
 
         for (size_t c = 0; c < candidates.size(); ++c) {
@@ -2869,14 +2856,11 @@ namespace
         };
         static const VariantChoice kVariants[] = {
             {"universal", "Universal (2MiB Auto)"},
-            {"full", "Full (PC Server)"},
             {"slim", "Slim (O3DS Mode 3)"},
-            {"homebrew", "Homebrew (PC Server)"},
-            {"n3ds_offline", "N3DS Offline (Standalone)"},
-            {"o3ds_offline", "O3DS Offline (Standalone)"},
         };
 
-        std::string targetVariantId = cfg.variantId ? cfg.variantId : "full";
+        std::string targetVariantId = cfg.variantId ? cfg.variantId : "universal";
+        if (targetVariantId != "slim") targetVariantId = "universal";
         std::string targetVariantLabel = cfg.variantLabel ? cfg.variantLabel : targetVariantId;
         for (size_t vi = 0; vi < sizeof(kVariants) / sizeof(kVariants[0]); ++vi) {
             if (targetVariantId == kVariants[vi].id) {

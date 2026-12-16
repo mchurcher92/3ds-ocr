@@ -18,7 +18,7 @@ ICON        := assets/icon.png
 
 ARCH        := -march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft
 CFLAGS      := -g -Wall -O2 -mword-relocations -ffunction-sections $(ARCH)
-CFLAGS      += -D__3DS__ -I$(CURDIR)/$(INCLUDES) -I$(LIBCTRU)/include -I$(PORTLIBS)/include -I/workspace/3gx_plugin_n3ds_offline/Sources
+CFLAGS      += -D__3DS__ -I$(CURDIR)/$(INCLUDES) -I$(LIBCTRU)/include -I$(PORTLIBS)/include -I/workspace/3gx_plugin_universal/Sources
 CXXFLAGS    := $(CFLAGS) -fno-rtti -fno-exceptions -std=gnu++17
 LDFLAGS     := -specs=3dsx.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)
 

@@ -1269,24 +1269,22 @@ static void DrawBottomMenu(int cursor, const ReleaseInfo &rel, bool hasRel, Load
     consoleSelect(&s_botCon);
     consoleClear();
     printf("\x1b[36m=== 3DS OCR Installer ===\x1b[0m\n");
-    printf("Console : %s\n", s_isNew3DS ? "New 3DS (Offline Ready)" : "Old 3DS (Slim Only)");
+    printf("Console : %s\n", s_isNew3DS ? "New 3DS (Offline Ready)" : "Old 3DS (Universal Auto)");
     printf("Release : %s\n", hasRel ? rel.tag.c_str() : "Not loaded");
     printf("Luma3DS : %s\n\n",
            lumaSt == LoaderStatus::Enabled ? "\x1b[32mPlugin Loader ON\x1b[0m"
            : (lumaSt == LoaderStatus::Disabled ? "\x1b[33mPlugin Loader OFF\x1b[0m"
                                                : "\x1b[33mNo config.ini\x1b[0m"));
 
-    const char *labels[8] = {
+    const char *labels[6] = {
         "Install/Update Universal (2MiB Auto)",
         "Update Universal (Plugin+Payload)",
-        "Install/Update N3DS Offline (Full)",
-        "Update N3DS Offline (Plugin+Payload)",
         "Install/Update Slim (Online Only)",
         "Enable Luma3DS Plugin Loader",
         "Refresh Release Info",
         "Exit"
     };
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < 6; ++i) {
         printf("%s %s\n", (i == cursor) ? "\x1b[33m>\x1b[0m" : " ", labels[i]);
     }
     printf("\n\x1b[90m[D-Pad] Move  [A] Select  [START] Exit\x1b[0m\n");
@@ -1352,19 +1350,6 @@ int main(int argc, char **argv)
         {"default_universal.3gx",        "/luma/plugins/default.3gx"},
         {"ocr_payload_universal.bin",    "/luma/ocr_offline/ocr_payload.bin"},
     };
-    static const InstallItem kFullOfflineItems[] = {
-        {"default_n3ds_offline.3gx",     "/luma/plugins/default.3gx"},
-        {"ocr_payload_n3ds_offline.bin", "/luma/ocr_offline/ocr_payload.bin"},
-        {"ocr_ppocrv4_int8.bin",         "/luma/ocr_offline/ocr_ppocrv4_int8.bin"},
-        {"ocr_det_int8.bin",             "/luma/ocr_offline/ocr_det_int8.bin"},
-        {"font_pack.bin",                "/luma/ocr_offline/font_pack.bin"},
-        {"jmdict_offline.bin",           "/luma/ocr_offline/jmdict_offline.bin"},
-        {"kanjidic_offline.bin",         "/luma/ocr_offline/kanjidic_offline.bin"},
-    };
-    static const InstallItem kPluginOnlyItems[] = {
-        {"default_n3ds_offline.3gx",     "/luma/plugins/default.3gx"},
-        {"ocr_payload_n3ds_offline.bin", "/luma/ocr_offline/ocr_payload.bin"},
-    };
     static const InstallItem kSlimItems[] = {
         {"default_slim.3gx", "/luma/plugins/default.3gx"},
     };
@@ -1375,19 +1360,19 @@ int main(int argc, char **argv)
         if (kDown & KEY_START) break;
 
         if (kDown & KEY_DOWN) {
-            cursor = (cursor + 1) % 8;
+            cursor = (cursor + 1) % 6;
             DrawBottomMenu(cursor, rel, hasRel, lumaSt);
         } else if (kDown & KEY_UP) {
-            cursor = (cursor + 7) % 8;
+            cursor = (cursor + 5) % 6;
             DrawBottomMenu(cursor, rel, hasRel, lumaSt);
         } else if (kDown & KEY_A) {
-            if (cursor == 7) break;
-            if (cursor == 6) {
+            if (cursor == 5) break;
+            if (cursor == 4) {
                 LogLine("\x1b[36m", "Refreshing release info...");
                 std::string rErr;
                 hasRel = FetchLatestRelease(rel, rErr);
                 LogLine(hasRel ? "\x1b[32m" : "\x1b[31m", hasRel ? ("Found: " + rel.tag) : rErr);
-            } else if (cursor == 5) {
+            } else if (cursor == 3) {
                 std::string lMsg;
                 bool ok = EnableLumaPluginLoader(lMsg);
                 LogLine(ok ? "\x1b[32m" : "\x1b[31m", lMsg);
@@ -1403,14 +1388,6 @@ int main(int argc, char **argv)
                                sizeof(kUniversalPluginOnlyItems) / sizeof(kUniversalPluginOnlyItems[0]));
                 lumaSt = CheckLumaPluginLoader();
             } else if (cursor == 2) {
-                RunInstallPack(rel, "n3ds_offline", kFullOfflineItems,
-                               sizeof(kFullOfflineItems) / sizeof(kFullOfflineItems[0]));
-                lumaSt = CheckLumaPluginLoader();
-            } else if (cursor == 3) {
-                RunInstallPack(rel, "n3ds_offline", kPluginOnlyItems,
-                               sizeof(kPluginOnlyItems) / sizeof(kPluginOnlyItems[0]));
-                lumaSt = CheckLumaPluginLoader();
-            } else if (cursor == 4) {
                 RunInstallPack(rel, "slim", kSlimItems,
                                sizeof(kSlimItems) / sizeof(kSlimItems[0]));
                 lumaSt = CheckLumaPluginLoader();

@@ -2,7 +2,7 @@
 """
 Build offline SD-card binary assets for New 3DS Offline OCR & Dictionary plugin.
 
-Outputs into n3ds_offline/sd_pack/luma/ocr_offline/:
+Outputs into universal/sd_pack/luma/ocr_offline/:
   1. ocr_ppocrv4_int8.bin  (~2.5 MB) - INT8 quantized PP-OCRv4 Japanese recognition model
   2. jmdict_offline.bin    (~10-14 MB) - Compressed JMdict + word_meta + JLPT dictionary
   3. kanjidic_offline.bin  (~0.8-1.2 MB) - Kanjidic2 + components + JLPT kanji
@@ -24,7 +24,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-OUT_DIR = os.path.join(ROOT_DIR, "n3ds_offline", "sd_pack", "luma", "ocr_offline")
+OUT_DIR = os.path.join(ROOT_DIR, "universal", "sd_pack", "luma", "ocr_offline")
 
 ONNX_V5_PATH = os.path.join(ROOT_DIR, "ocr_models", "ch_PP-OCRv5_rec_mobile.onnx")
 DICT_V5_PATH = os.path.join(ROOT_DIR, "ocr_models", "ppocrv5_dict.txt")

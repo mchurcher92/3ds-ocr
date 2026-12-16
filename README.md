@@ -11,9 +11,8 @@ Real-time dual-screen Japanese OCR, dictionary lookup, AI/neural translation, an
 
 - `3ds_ocr_installer/` — On-console 3DS installer (`.cia` & `.3dsx`) for installing/updating plugins and offline assets directly from GitHub Releases (`installer/fbi_qr_installer.png`).
 - `3gx_plugin_universal/` — Universal `2MiB` auto-detect `.3gx` plugin + hot-reloadable `ocr_payload.bin` (`build_universal_plugin.ps1` → `universal/`).
-- `3gx_plugin_n3ds_offline/` — Dedicated New 3DS offline `.3gx` plugin + `ocr_payload.bin` (`build_n3ds_offline_plugin.ps1` → `n3ds_offline/`).
 - `3gx_plugin_slim/` — Headless slim `.3gx` plugin for Old 3DS / Mode 3 extended-memory games (`build_slim_plugin.ps1` → `slim/`).
-- `CTRPluginFramework_Hb/` — Homebrew-compatible CTRPluginFramework library used by `universal` and `n3ds_offline`.
+- `CTRPluginFramework_Hb/` — Homebrew-compatible CTRPluginFramework library used by `universal`.
 - `ocr_launcher.py` — Desktop GUI launcher (QR code pairing, Paired 3DSes management, live OCR preview, settings, logs).
 - `ocr_server.py` — Socket/OCR/translation/Anki backend server.
 - `psk_store.py` — Thread-safe per-3DS PSK store and pairing registry (`ocr_psks.json`).
@@ -38,7 +37,6 @@ Real-time dual-screen Japanese OCR, dictionary lookup, AI/neural translation, an
 
 3. Launch **3DS OCR Installer** from the HOME Menu (or Homebrew Launcher) and choose your build:
    - **Universal (Recommended):** Auto-detects New 3DS, Old 3DS, and Mode 3 extended-memory games (`default_universal.3gx` + `ocr_payload_universal.bin` + offline assets).
-   - **N3DS Offline:** Dedicated New 3DS build (`default_n3ds_offline.3gx` + `ocr_payload_n3ds_offline.bin` + offline assets).
    - **Slim (Online Only):** Minimal headless `.3gx` for PC Server mode only.
 4. All downloads are SHA-256 verified against `SHA256SUMS.txt`.
 
@@ -46,20 +44,16 @@ Real-time dual-screen Japanese OCR, dictionary lookup, AI/neural translation, an
 Once installed, you can update without removing your SD card:
 1. Press **`Select`** in-game to open the Plugin Menu → **`Check for Plugin Updates`**.
 2. Updates download over HTTPS directly from GitHub Releases with multi-stream Range acceleration and SHA-256 verification.
-3. You can **switch builds** (Universal / N3DS Offline / Slim) directly from the update screen.
+3. You can **switch builds** (Universal / Slim) directly from the update screen.
 4. **Mid-game Hot-Reload:** Payload updates (`ocr_payload.bin`) can be hot-reloaded on the fly without restarting your game.
 
 ### Option C: Manual Install & Building From Source
-Prebuilt `.3gx`, `ocr_payload_*.bin`, and `user_param.bin` files are included in `universal/`, `n3ds_offline/`, and `slim/` (and published on [GitHub Releases](https://github.com/mchurcher92/3ds-ocr/releases)).
+Prebuilt `.3gx`, `ocr_payload_universal.bin`, and `user_param.bin` files are included in `universal/` and `slim/` (and published on [GitHub Releases](https://github.com/mchurcher92/3ds-ocr/releases)).
 
 To compile from source, ensure [Docker](https://www.docker.com/) is running locally (uses `pablomk7/libctrpf:0.8.0` and `devkitpro/devkitarm` — no local `devkitARM` install needed):
 - **Universal (`universal/default_universal.3gx` + `ocr_payload_universal.bin`):**
   ```powershell
   .\build_universal_plugin.ps1
-  ```
-- **N3DS Offline (`n3ds_offline/default.3gx` + `ocr_payload_n3ds_offline.bin`):**
-  ```powershell
-  .\build_n3ds_offline_plugin.ps1
   ```
 - **Slim (`slim/default.3gx` + `slim/user_param.bin`):**
   ```powershell
@@ -111,7 +105,7 @@ When a word translation popup is open on-screen, you can inspect any kanji in it
   ```bash
   python tools/build_offline_assets.py
   ```
-  Then copy `n3ds_offline/sd_pack/luma/ocr_offline/` to `/luma/ocr_offline/` on your 3DS SD card.
+  Then copy `universal/sd_pack/luma/ocr_offline/` to `/luma/ocr_offline/` on your 3DS SD card.
 
 ### Custom / Game-Specific User Dictionaries (Optional)
 Add your own terms directly on the SD card without rebuilding `jmdict_offline.bin`:
@@ -182,5 +176,5 @@ In the launcher's **Dictionaries & Anki Sync** card, switch **Server Mode** (`mu
 - **Multiple 3DS**: Ignores the server's Anki login completely. Each connecting 3DS uses its own AnkiWeb credentials (synced through isolated per-account mirrors under `anki_sync/users/<hash>/`).
 
 ### Setting AnkiWeb Login on the 3DS
-- **Universal / N3DS Offline builds:** Press **`Select`** to open the Plugin Menu → **`AnkiWeb Login: [...]`**.
+- **Universal build:** Press **`Select`** to open the Plugin Menu → **`AnkiWeb Login: [...]`**.
 - **Slim build / Mid-session (all builds):** Press **`Start + Select + L`** *(or your configured `Slim Menu` hotkey)* to set, update, or clear credentials live.
