@@ -1,2 +1,17 @@
-// Shared with full plugin (3gx_plugin/Includes/plugin_updater.hpp)
-#include "../../3gx_plugin/Includes/plugin_updater.hpp"
+#ifndef PLUGIN_UPDATER_HPP
+#define PLUGIN_UPDATER_HPP
+
+namespace PluginUpdater
+{
+    struct Config {
+        const char *variantId;             // "full", "slim", "homebrew", "n3ds_offline", "o3ds_offline"
+        const char *variantLabel;          // Human-readable name
+        const char *currentVersion;        // e.g. "1.0.0"
+        bool isOfflinePlugin;              // true for n3ds_offline / o3ds_offline
+        void (*releaseOfflineAssets)(void); // optional callback before overwriting /luma/ocr_offline/*
+    };
+
+    void CheckForUpdatesInteractive(const Config &cfg);
+}
+
+#endif // PLUGIN_UPDATER_HPP
