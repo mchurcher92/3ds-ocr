@@ -909,7 +909,11 @@ static void RunConv1x1Range(const Conv1x1RangeArgs *args, uint64_t *unpackTicksO
             runSlice(s, e);
         }
     } else {
-        runSlice(args->coStart, args->coEnd);
+        const int step = 16;
+        for (int s = args->coStart; s < args->coEnd; s += step) {
+            int e = std::min(args->coEnd, s + step);
+            runSlice(s, e);
+        }
     }
 }
 
@@ -1422,7 +1426,11 @@ static void RunDepthwiseRange(const DepthwiseRangeArgs *args) {
             runSlice(s, e);
         }
     } else {
-        runSlice(args->coStart, args->coEnd);
+        const int step = 16;
+        for (int s = args->coStart; s < args->coEnd; s += step) {
+            int e = std::min(args->coEnd, s + step);
+            runSlice(s, e);
+        }
     }
 }
 
