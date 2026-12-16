@@ -1676,12 +1676,32 @@ namespace CTRPluginFramework
         return len;
     }
 
+    static bool s_userCancelEnabled = false;
+    static bool s_userCancelled = false;
+
+    static bool OCR_CheckUserCancel(void)
+    {
+        if (!s_userCancelEnabled) return false;
+        if (s_userCancelled) return true;
+        Controller::Update();
+        if (Controller::IsKeysDown(g_ocrKeys.exitSession) || Controller::IsKeysDown(Key::B)) {
+            s_userCancelled = true;
+            return true;
+        }
+        return false;
+    }
+
+    static bool OCR_ShouldAbortNet(void)
+    {
+        return OCR_ShouldAbortForSleep() || OCR_CheckUserCancel();
+    }
+
     static int send_all(int sock, const void *buf, size_t len)
     {
         const uint8_t *p = (const uint8_t *)buf;
         size_t total = 0;
         while (total < len) {
-            if (OCR_ShouldAbortForSleep()) return -1;
+            if (OCR_ShouldAbortNet()) return -1;
             struct pollfd pfd;
             pfd.fd = sock;
             pfd.events = POLLOUT;
@@ -1704,7 +1724,7 @@ namespace CTRPluginFramework
         uint8_t *p = (uint8_t *)buf;
         size_t total = 0;
         while (total < len) {
-            if (OCR_ShouldAbortForSleep()) return -1;
+            if (OCR_ShouldAbortNet()) return -1;
             struct pollfd pfd;
             pfd.fd = sock;
             pfd.events = POLLIN;
@@ -1896,7 +1916,7 @@ namespace CTRPluginFramework
                 pfd.events = POLLOUT;
                 pfd.revents = 0;
                 while (remaining_ms > 0) {
-                    if (OCR_ShouldAbortForSleep()) {
+                    if (OCR_ShouldAbortNet()) {
                         out_err = ECANCELED;
                         closesocket(sock);
                         return -1;
@@ -2008,13 +2028,13 @@ namespace CTRPluginFramework
 
         if (pendingConnEvent != 0) {
             for (int i = 0; i < 120; ++i) {
-                if (OCR_ShouldAbortForSleep()) break;
+                if (OCR_ShouldAbortNet()) break;
                 if (R_SUCCEEDED(svcWaitSynchronization(pendingConnEvent, 50000000ULL))) break;
             }
             svcCloseHandle(pendingConnEvent);
         }
 
-        if (needConnect && !OCR_ShouldAbortForSleep()) {
+        if (needConnect && !OCR_ShouldAbortNet()) {
             bool needStart = false;
             {
                 Lock lock(s_netMutex);
@@ -2041,7 +2061,7 @@ namespace CTRPluginFramework
                         if (R_SUCCEEDED(cr)) {
                             // Wait up to 6 seconds for Wi-Fi association in 50ms slices so sleep aborts immediately
                             for (int i = 0; i < 120; ++i) {
-                                if (OCR_ShouldAbortForSleep()) break;
+                                if (OCR_ShouldAbortNet()) break;
                                 wr = svcWaitSynchronization(connEvent, 50000000ULL);
                                 if (R_SUCCEEDED(wr)) break;
                             }
@@ -2260,6 +2280,10 @@ namespace CTRPluginFramework
                 return sock;
             }
             diag += "ERR " + std::to_string(lastErr) + " (" + strerror(lastErr) + ")\n";
+        }
+        if (OCR_ShouldAbortNet()) {
+            if (out_diag) *out_diag = diag;
+            return -1;
         }
 
         // 2. Fallback to external WAN host with 5000ms timeout
@@ -4721,6 +4745,23 @@ namespace CTRPluginFramework
         }
 
         // 3. Connect TCP socket & mutual X25519 ECDH + SHA256-CTR + HMAC handshake
+        auto CancelToGameplay = [&](void) {
+            s_userCancelEnabled = false;
+            if (sock >= 0) {
+                closesocket(sock);
+                sock = -1;
+            }
+            if (!OCR_ShouldAbortForSleep()) {
+                for (int b = 0; b < 2; ++b) {
+                    RestoreRect(OSD::GetBottomScreen(), 0, 224, 320, 16, s_bot_rgb, BOT_WIDTH, 240);
+                    OSD::SwapBuffers();
+                }
+            }
+            OCR_FreeSessionBuffers();
+            WaitKeysReleased(g_ocrKeys.exitSession | Key::B);
+            Process::Play();
+        };
+
         while (true) {
             if (OCR_ShouldAbortForSleep()) {
                 OCR_FreeSessionBuffers();
@@ -4735,19 +4776,16 @@ namespace CTRPluginFramework
                 RestoreRect(top, 0, 0, TOP_WIDTH, 240, s_top_rgb, TOP_WIDTH, 240);
                 RestoreRect(bot, 0, 0, BOT_WIDTH, 240, s_bot_rgb, BOT_WIDTH, 240);
                 bot.DrawRect(0, 224, 320, 16, Color(20, 20, 30));
-                bot.Draw("Connecting to OCR Server...", 10, 227, Color(255, 230, 0), Color::Black);
+                bot.Draw("Connecting to OCR Server... [B] Cancel", 10, 227, Color(255, 230, 0), Color::Black);
                 OSD::SwapBuffers();
             }
 
+            s_userCancelled = false;
+            s_userCancelEnabled = true;
             std::string diag;
             sock = OCR_ConnectServer(&diag);
-            if (OCR_ShouldAbortForSleep()) {
-                if (sock >= 0) {
-                    closesocket(sock);
-                    sock = -1;
-                }
-                OCR_FreeSessionBuffers();
-                Process::Play();
+            if (s_userCancelled || OCR_ShouldAbortForSleep()) {
+                CancelToGameplay();
                 return;
             }
 
@@ -4759,17 +4797,12 @@ namespace CTRPluginFramework
                     sock = -1;
                     diag += "Handshake Failed: Invalid PSK or mismatch.\n";
                 }
-                if (OCR_ShouldAbortForSleep()) {
-                    if (sock >= 0) {
-                        closesocket(sock);
-                        sock = -1;
-                    }
-                    OCR_FreeSessionBuffers();
-                    WaitKeysReleased(Key::B);
-                    Process::Play();
+                if (s_userCancelled || OCR_ShouldAbortForSleep()) {
+                    CancelToGameplay();
                     return;
                 }
             }
+            s_userCancelEnabled = false;
 
             if (sock >= 0 && handshakeOk) {
                 // Connected and authenticated successfully!
@@ -4833,29 +4866,24 @@ namespace CTRPluginFramework
         for (int b = 0; b < 2; ++b) {
             const Screen &bot = OSD::GetBottomScreen();
             bot.DrawRect(0, 224, 320, 16, Color(20, 20, 30));
-            bot.Draw("Uploading Screen Capture...", 10, 227, Color(0, 229, 255), Color::Black);
+            bot.Draw("Uploading Screen Capture... [B] Cancel", 10, 227, Color(0, 229, 255), Color::Black);
             OSD::SwapBuffers();
         }
 
         // 4. Send Active Title ID (8 bytes) + Encrypted Screen Framebuffers
+        s_userCancelled = false;
+        s_userCancelEnabled = true;
         u64 titleId = Process::GetTitleID();
         uint8_t titleIdBuf[8];
         store_be64(titleIdBuf, titleId);
         if (send_encrypted_frame(sock, &tx_stream, titleIdBuf, sizeof(titleIdBuf)) < 0 ||
             send_encrypted_frame(sock, &tx_stream, s_top_rgb, TOP_FB_RGB_SIZE) < 0 ||
-            send_encrypted_frame(sock, &tx_stream, s_bot_rgb, BOT_FB_RGB_SIZE) < 0) {
-            if (!OCR_ShouldAbortForSleep()) {
+            send_encrypted_frame(sock, &tx_stream, s_bot_rgb, BOT_FB_RGB_SIZE) < 0 ||
+            s_userCancelled) {
+            if (!s_userCancelled && !OCR_ShouldAbortForSleep()) {
                 OSD::Notify("OCR Error: Screen upload failed", Color::Red);
             }
-            closesocket(sock);
-            if (!OCR_ShouldAbortForSleep()) {
-                for (int b = 0; b < 2; ++b) {
-                    RestoreRect(OSD::GetBottomScreen(), 0, 224, 320, 16, s_bot_rgb, BOT_WIDTH, 240);
-                    OSD::SwapBuffers();
-                }
-            }
-            OCR_FreeSessionBuffers();
-            Process::Play();
+            CancelToGameplay();
             return;
         }
 
@@ -4874,12 +4902,19 @@ namespace CTRPluginFramework
         send_encrypted_frame(sock, &tx_stream, capsPkt, sizeof(capsPkt));
 
         // Send per-user AnkiWeb credentials if configured on SD card
-        if (!s_ankiUser.empty() && !s_ankiPass.empty()) {
+        if (!s_userCancelled && !s_ankiUser.empty() && !s_ankiPass.empty()) {
             OCR_SendAnkiCredentials(sock, &tx_stream);
         }
 
         // Send 3DS console identity so server records/updates this device
-        OCR_SendDeviceInfo(sock, &tx_stream);
+        if (!s_userCancelled) {
+            OCR_SendDeviceInfo(sock, &tx_stream);
+        }
+        s_userCancelEnabled = false;
+        if (s_userCancelled) {
+            CancelToGameplay();
+            return;
+        }
 
         // Clear status bar region on both buffers
         for (int b = 0; b < 2; ++b) {
@@ -5051,7 +5086,7 @@ namespace CTRPluginFramework
                 for (int b = 0; b < 2; ++b) {
                     const Screen &bot = OSD::GetBottomScreen();
                     bot.DrawRect(0, 224, 320, 16, Color(20, 20, 30));
-                    bot.Draw("Reconnecting to OCR Server...", 10, 227, Color(255, 230, 0), Color::Black);
+                    bot.Draw("Reconnecting to OCR Server... [B] Cancel", 10, 227, Color(255, 230, 0), Color::Black);
                     OSD::SwapBuffers();
                 }
                 drewBottomBar = true;
@@ -5066,22 +5101,26 @@ namespace CTRPluginFramework
                 }
             };
 
+            s_userCancelled = false;
+            s_userCancelEnabled = true;
             std::string diag;
             int newSock = OCR_ConnectServer(&diag);
-            if (OCR_ShouldAbortForSleep() || newSock < 0) {
+            if (s_userCancelled || OCR_ShouldAbortForSleep() || newSock < 0) {
+                s_userCancelEnabled = false;
                 if (newSock >= 0) closesocket(newSock);
                 RestoreBottomBarIfNeeded();
-                ShowOfflineStatus("Offline: reconnect failed");
+                if (!s_userCancelled) ShowOfflineStatus("Offline: reconnect failed");
                 return false;
             }
 
             sha256_stream_t newTx, newRx;
-            if (!OCR_PerformHandshake(newSock, &newTx, &newRx)) {
+            if (!OCR_PerformHandshake(newSock, &newTx, &newRx) || s_userCancelled) {
+                s_userCancelEnabled = false;
                 closesocket(newSock);
                 crypto_wipe(&newTx, sizeof(newTx));
                 crypto_wipe(&newRx, sizeof(newRx));
                 RestoreBottomBarIfNeeded();
-                ShowOfflineStatus("Offline: handshake failed");
+                if (!s_userCancelled) ShowOfflineStatus("Offline: handshake failed");
                 return false;
             }
 
@@ -5115,14 +5154,16 @@ namespace CTRPluginFramework
                 if (send_encrypted_frame(newSock, &newTx, modePacket, sizeof(modePacket)) < 0) uploadOk = false;
             }
 
-            if (!uploadOk || OCR_ShouldAbortForSleep()) {
+            if (!uploadOk || s_userCancelled || OCR_ShouldAbortForSleep()) {
+                s_userCancelEnabled = false;
                 closesocket(newSock);
                 crypto_wipe(&newTx, sizeof(newTx));
                 crypto_wipe(&newRx, sizeof(newRx));
                 RestoreBottomBarIfNeeded();
-                ShowOfflineStatus("Offline: reconnect upload failed");
+                if (!s_userCancelled) ShowOfflineStatus("Offline: reconnect upload failed");
                 return false;
             }
+            s_userCancelEnabled = false;
 
             crypto_wipe(&tx_stream, sizeof(tx_stream));
             crypto_wipe(&rx_stream, sizeof(rx_stream));
@@ -6510,8 +6551,12 @@ namespace CTRPluginFramework
                 if (pollRes < 0 || (pollRes > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) && !(pfd.revents & POLLIN))) {
                     MarkDisconnected(false);
                 } else if (pollRes > 0 && (pfd.revents & POLLIN)) {
+                    s_userCancelled = false;
+                    s_userCancelEnabled = true;
                     uint8_t hdr[5];
                     if (recv_encrypted_frame(sock, &rx_stream, hdr, sizeof(hdr)) < 0) {
+                        s_userCancelEnabled = false;
+                        if (s_userCancelled) break;
                         MarkDisconnected(false);
                     } else {
                         uint8_t flagByte = hdr[0];
@@ -6727,9 +6772,15 @@ namespace CTRPluginFramework
                             }
                         }
                     }
+                    s_userCancelEnabled = false;
+                    if (s_userCancelled) break;
                 }
             }
 
+            if (s_userCancelled) {
+                s_userCancelled = false;
+                break;
+            }
             if (OCR_ShouldAbortForSleep()) {
                 break;
             }
