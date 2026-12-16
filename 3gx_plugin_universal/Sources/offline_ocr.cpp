@@ -556,11 +556,6 @@ static PersistentHelper &GetPersistentHelper(int core) {
     return s_helpers[idx];
 }
 
-static void ProbePingEntry(void *arg) {
-    std::atomic<bool> *pong = (std::atomic<bool> *)arg;
-    pong->store(true, std::memory_order_release);
-}
-
 static bool IsNew3dsRuntime() {
     static int s_cached = -1;
     if (s_cached < 0) {
@@ -571,36 +566,14 @@ static bool IsNew3dsRuntime() {
     return s_cached == 1;
 }
 
+extern "C" bool Host_ProbeCoreSchedulable(int core);
+
 static bool ProbeCoreSchedulable(int core) {
     if (core == 0) return true;
     if (!IsNew3dsRuntime()) return false;
     if (core == 2) return true;
     if (core < 0 || core >= 4) return false;
-    static std::atomic<int> s_probeState[4];
-    int st = s_probeState[core].load(std::memory_order_acquire);
-    if (st != 0) return st > 0;
-
-    std::atomic<bool> *pong = new std::atomic<bool>(false);
-    CTRPluginFramework::ThreadEx *probe = new CTRPluginFramework::ThreadEx(ProbePingEntry, 4096, 0x32, core);
-    if (R_FAILED(probe->Start(pong))) {
-        delete probe;
-        delete pong;
-        s_probeState[core].store(-1, std::memory_order_release);
-        return false;
-    }
-    for (int i = 0; i < 10; ++i) {
-        if (pong->load(std::memory_order_acquire)) {
-            probe->Join(true);
-            delete probe;
-            delete pong;
-            s_probeState[core].store(1, std::memory_order_release);
-            return true;
-        }
-        svcSleepThread(5000000ULL);
-    }
-    // Timed out: leave probe/pong allocated and never Join() so we never deadlock.
-    s_probeState[core].store(-1, std::memory_order_release);
-    return false;
+    return Host_ProbeCoreSchedulable(core);
 }
 
 static void DispatchHelpers(int effCore, void (*fn)(void *), void *arg,
