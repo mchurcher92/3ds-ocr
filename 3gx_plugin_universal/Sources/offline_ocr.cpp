@@ -2195,7 +2195,7 @@ static void RunConv2D(
     TensorLayout inLayout = LAY_F32_CHW, float inScale = 0.0f,
     TensorLayout outLayout = LAY_F32_CHW, float outScale = 0.0f,
     const int16_t *inS16 = nullptr, int16_t *outS16 = nullptr,
-    DetScratch *detScratch = nullptr)
+    DetScratch *detScratch = nullptr, RecScratch *recScratch = nullptr)
 {
     const bool hasPost = (postScale != 1.0f || postBias != 0.0f);
     const int outHW = hout * wout;
@@ -2385,12 +2385,18 @@ static void RunConv2D(
             int16_t *ptr{nullptr};
             bool fromArena{false};
             std::vector<int16_t> fallback;
-            int16_t *Alloc(DetScratch *scratch, size_t count, bool zeroInit) {
+            int16_t *Alloc(DetScratch *scratch, ModelBuffer *recBuf, size_t count, bool zeroInit) {
                 if (scratch && scratch->arenaBase) {
                     ds = scratch;
                     ptr = (int16_t *)ds->AllocBytes(count * sizeof(int16_t), fromArena);
                     if (zeroInit && count > 0) std::memset(ptr, 0, count * sizeof(int16_t));
                     return ptr;
+                }
+                if (recBuf) {
+                    const size_t needBytes = count * sizeof(int16_t);
+                    if (recBuf->size() < needBytes) recBuf->Alloc(needBytes, 0);
+                    if (zeroInit && needBytes > 0 && recBuf->data()) std::memset(recBuf->data(), 0, needBytes);
+                    return (int16_t *)recBuf->data();
                 }
                 if (zeroInit) fallback.assign(count, 0);
                 else fallback.resize(count);
@@ -2405,13 +2411,13 @@ static void RunConv2D(
         const float xScale = maxAbs / 2048.0f;
         const float invXScale = 2048.0f / maxAbs;
         ScopedArenaS16 inQBuf;
-        int16_t *inQData = inQBuf.Alloc(detScratch, (size_t)totalIn, false);
+        int16_t *inQData = inQBuf.Alloc(detScratch, recScratch ? &recScratch->convInQ : nullptr, (size_t)totalIn, false);
         QuantizeFlatToS16(in, inQData, totalIn, invXScale, effCore);
 
 #ifdef __3DS__
         if (effCore >= 0 && hout < 4 && cout >= 8 && (size_t)cout * (size_t)outHW * (size_t)kDim >= 65536) {
             ScopedArenaS16 fullColBuf;
-            int16_t *fullColData = fullColBuf.Alloc(detScratch, (size_t)outHW * kPad, true);
+            int16_t *fullColData = fullColBuf.Alloc(detScratch, recScratch ? &recScratch->convCol : nullptr, (size_t)outHW * kPad, true);
             const int kPerC = kh * kw;
             for (int oy = 0; oy < hout; ++oy) {
                 const int iy0 = oy * sh - ph;
@@ -2456,7 +2462,7 @@ static void RunConv2D(
 #endif
 
         ScopedArenaS16 wAllBuf;
-        int16_t *wAllData = wAllBuf.Alloc(detScratch, (size_t)cout * kPad, true);
+        int16_t *wAllData = wAllBuf.Alloc(detScratch, recScratch ? &recScratch->convW : nullptr, (size_t)cout * kPad, true);
         for (int co = 0; co < cout; ++co) {
             int16_t *dstW = wAllData + (size_t)co * kPad;
             if (wq16) {
@@ -2632,7 +2638,8 @@ static void LinearWorkerEntry(void *arg) {
 
 static void RunLinear(const float *in, float *out, int T, int inDim, int outDim,
                       const float *scales, const float *bias, const int8_t *wq,
-                      bool allowDualCore = false, int helperCore = 2)
+                      bool allowDualCore = false, int helperCore = 2,
+                      ModelBuffer *scratchIn16 = nullptr)
 {
     const int inPad = (inDim + 1) & ~1;
     const int nPairs = inPad / 2;
@@ -2645,10 +2652,21 @@ static void RunLinear(const float *in, float *out, int T, int inDim, int outDim,
     const float xScale = maxAbs / 2048.0f;
     const float invXScale = 2048.0f / maxAbs;
 
-    std::vector<int16_t> in16((size_t)T * inPad, 0);
+    std::vector<int16_t> localIn16;
+    int16_t *in16Data = nullptr;
+    const size_t needIn16 = (size_t)T * inPad;
+    const size_t needIn16Bytes = needIn16 * sizeof(int16_t);
+    if (scratchIn16) {
+        if (scratchIn16->size() < needIn16Bytes) scratchIn16->Alloc(needIn16Bytes, 0);
+        if (needIn16Bytes > 0 && scratchIn16->data()) std::memset(scratchIn16->data(), 0, needIn16Bytes);
+        in16Data = (int16_t *)scratchIn16->data();
+    } else {
+        localIn16.assign(needIn16, 0);
+        in16Data = localIn16.data();
+    }
     for (int t = 0; t < T; ++t) {
         const float *src = in + (size_t)t * inDim;
-        int16_t *dst = in16.data() + (size_t)t * inPad;
+        int16_t *dst = in16Data + (size_t)t * inPad;
         for (int i = 0; i < inDim; ++i) {
             float q = src[i] * invXScale;
             int32_t qi = (int32_t)(q >= 0.0f ? (q + 0.5f) : (q - 0.5f));
@@ -2659,7 +2677,7 @@ static void RunLinear(const float *in, float *out, int T, int inDim, int outDim,
     }
 
     std::atomic<int> nextO(0);
-    LinearRangeArgs args{in16.data(), out, scales, bias, wq, T, inDim, outDim, inPad, nPairs, xScale, &nextO, 16};
+    LinearRangeArgs args{in16Data, out, scales, bias, wq, T, inDim, outDim, inPad, nPairs, xScale, &nextO, 16};
 #ifdef __3DS__
     const int effCore = allowDualCore ? helperCore : -1;
     if (effCore >= 0 && outDim >= 64 && T >= 8) {
@@ -3119,23 +3137,22 @@ bool RunPreprocessed(const float *nchw, int width, const LoadedModel &model,
             if (count == 0) return true;
             return ReadExact(out.data(), count * 4);
         }
-        const int8_t *ReadWeights(size_t nBytes, std::vector<uint8_t> &scratchVec) {
+        const int8_t *ReadWeights(size_t nBytes, ModelBuffer &scratchBuf) {
             if (!HasBytes(nBytes)) return nullptr;
             if (!isFile) {
                 const int8_t *p = (const int8_t *)(buf + memPos);
                 memPos += nBytes;
                 return p;
             }
-            if (scratchVec.size() < nBytes) scratchVec.resize(nBytes);
-            if (nBytes > 0 && !file.ReadExact(scratchVec.data(), nBytes)) return nullptr;
+            if (scratchBuf.size() < nBytes && !scratchBuf.Alloc(nBytes, 0)) return nullptr;
+            if (nBytes > 0 && !file.ReadExact(scratchBuf.data(), nBytes)) return nullptr;
             filePos += nBytes;
-            return (const int8_t *)scratchVec.data();
+            return (const int8_t *)scratchBuf.data();
         }
     };
 
     OpStream stream;
     if (!stream.Open(model, err)) return false;
-    std::vector<uint8_t> weightScratch;
     const uint32_t numOps = model.numOps;
     const std::vector<std::string> &vocab = model.vocab;
 
@@ -3259,19 +3276,23 @@ bool RunPreprocessed(const float *nchw, int width, const LoadedModel &model,
             }
 
             if (opType == OP_CONV_S16) {
-                std::vector<int16_t> w16Vec(wCnt);
-                if (wBytes > 0 && !stream.ReadExact(w16Vec.data(), wBytes)) { err = "Truncated conv s16 weights"; return false; }
+                if (wBytes > 0 && sc.w16Buf.size() < wBytes && !sc.w16Buf.Alloc(wBytes, 0)) {
+                    err = "Out of memory for conv s16 weights";
+                    return false;
+                }
+                if (wBytes > 0 && !stream.ReadExact(sc.w16Buf.data(), wBytes)) { err = "Truncated conv s16 weights"; return false; }
                 RunConv2D(curPtr, curC, curH, curW, convOut, cout, hout, wout,
                           kh, kw, sh, sw, ph, pw, grp, scalesVec.data(), biasVec.data(), nullptr,
-                          act, postScale, postBias, allowDualCore, helperCore, w16Vec.data(), &sc.inHwc, prof, (int)opIdx,
-                          curLayout, curScale, outLayout, outScale, inS16, outS16);
+                          act, postScale, postBias, allowDualCore, helperCore,
+                          wBytes > 0 ? (const int16_t *)sc.w16Buf.data() : nullptr, &sc.inHwc, prof, (int)opIdx,
+                          curLayout, curScale, outLayout, outScale, inS16, outS16, nullptr, &sc);
             } else {
-                const int8_t *wq = stream.ReadWeights(wBytes, weightScratch);
+                const int8_t *wq = stream.ReadWeights(wBytes, sc.weightScratch);
                 if (!wq && wBytes > 0) { err = "Truncated conv s8 weights"; return false; }
                 RunConv2D(curPtr, curC, curH, curW, convOut, cout, hout, wout,
                           kh, kw, sh, sw, ph, pw, grp, scalesVec.data(), biasVec.data(), wq,
                           act, postScale, postBias, allowDualCore, helperCore, nullptr, &sc.inHwc, prof, (int)opIdx,
-                          curLayout, curScale, outLayout, outScale, inS16, outS16);
+                          curLayout, curScale, outLayout, outScale, inS16, outS16, nullptr, &sc);
             }
             if (saveSlot == 1) {
                 curPtr = (float *)slot1.data();
@@ -3431,7 +3452,7 @@ bool RunPreprocessed(const float *nchw, int width, const LoadedModel &model,
                 return false;
             }
 
-            struct Lin { uint16_t od, id; std::vector<float> sc, bv; const int8_t *wq{nullptr}; std::vector<int8_t> wqOwned; } lins[4];
+            struct Lin { uint16_t od, id; std::vector<float> sc, bv; const int8_t *wq{nullptr}; } lins[4];
             for (int l = 0; l < 4; ++l) {
                 uint8_t lhdr[4];
                 if (!stream.ReadExact(lhdr, 4)) { err = "Truncated svtr lin"; return false; }
@@ -3444,14 +3465,17 @@ bool RunPreprocessed(const float *nchw, int width, const LoadedModel &model,
                 }
                 size_t lbytes = (size_t)lins[l].od * lins[l].id;
                 if (stream.isFile) {
-                    lins[l].wqOwned.resize(lbytes);
-                    if (lbytes > 0 && !stream.ReadExact(lins[l].wqOwned.data(), lbytes)) {
+                    if (lbytes > 0 && sc.svtrW[l].size() < lbytes && !sc.svtrW[l].Alloc(lbytes, 0)) {
+                        err = "Out of memory for svtr lin weights";
+                        return false;
+                    }
+                    if (lbytes > 0 && !stream.ReadExact(sc.svtrW[l].data(), lbytes)) {
                         err = "Truncated svtr lin weights";
                         return false;
                     }
-                    lins[l].wq = lins[l].wqOwned.data();
+                    lins[l].wq = lbytes > 0 ? (const int8_t *)sc.svtrW[l].data() : nullptr;
                 } else {
-                    lins[l].wq = stream.ReadWeights(lbytes, weightScratch);
+                    lins[l].wq = stream.ReadWeights(lbytes, sc.weightScratch);
                     if (!lins[l].wq && lbytes > 0) { err = "Truncated svtr lin weights"; return false; }
                 }
             }
@@ -3474,8 +3498,15 @@ bool RunPreprocessed(const float *nchw, int width, const LoadedModel &model,
             const int hdim = C / nHeads;
             const float qScale = 1.0f / std::sqrt((float)hdim);
 
-            std::vector<float> tmp((size_t)T * C * 3);
-            std::vector<float> attnCtx((size_t)T * C);
+            const size_t needTmpBytes = (size_t)T * std::max((size_t)C * 3, (size_t)lins[2].od) * sizeof(float);
+            const size_t needAttnBytes = (size_t)T * C * sizeof(float);
+            if ((sc.svtrTmp.size() < needTmpBytes && !sc.svtrTmp.Alloc(needTmpBytes, 0)) ||
+                (sc.svtrAttn.size() < needAttnBytes && !sc.svtrAttn.Alloc(needAttnBytes, 0))) {
+                err = "Out of memory for svtr scratch";
+                return false;
+            }
+            float *tmp = (float *)sc.svtrTmp.data();
+            float *attnCtx = (float *)sc.svtrAttn.data();
             std::vector<float> scores((size_t)T);
 
             uint64_t tSvtr0 = prof ? NowTicks() : 0;
@@ -3484,16 +3515,16 @@ bool RunPreprocessed(const float *nchw, int width, const LoadedModel &model,
             // LN1 -> QKV
             RunLayerNorm(curPtr, nxtPtr, T, C, ln1G.data(), ln1B.data(), eps1);
             tL0 = prof ? NowTicks() : 0;
-            RunLinear(nxtPtr, tmp.data(), T, C, C * 3, lins[0].sc.data(), lins[0].bv.data(), lins[0].wq, allowDualCore, helperCore);
+            RunLinear(nxtPtr, tmp, T, C, C * 3, lins[0].sc.data(), lins[0].bv.data(), lins[0].wq, allowDualCore, helperCore, &sc.linIn16);
             if (prof) tLin += NowTicks() - tL0;
 
             // Multi-head self attention
             for (int h = 0; h < nHeads; ++h) {
                 for (int ti = 0; ti < T; ++ti) {
-                    const float *q = tmp.data() + ((size_t)ti * 3 * C) + h * hdim;
+                    const float *q = tmp + ((size_t)ti * 3 * C) + h * hdim;
                     float maxS = -1e30f;
                     for (int tj = 0; tj < T; ++tj) {
-                        const float *k = tmp.data() + ((size_t)tj * 3 * C) + C + h * hdim;
+                        const float *k = tmp + ((size_t)tj * 3 * C) + C + h * hdim;
                         float dot = 0.0f;
                         for (int d = 0; d < hdim; ++d) dot += q[d] * k[d];
                         float s = dot * qScale;
@@ -3506,11 +3537,11 @@ bool RunPreprocessed(const float *nchw, int width, const LoadedModel &model,
                         sumExp += scores[tj];
                     }
                     const float invSum = 1.0f / sumExp;
-                    float *outH = attnCtx.data() + (size_t)ti * C + h * hdim;
+                    float *outH = attnCtx + (size_t)ti * C + h * hdim;
                     for (int d = 0; d < hdim; ++d) outH[d] = 0.0f;
                     for (int tj = 0; tj < T; ++tj) {
                         const float w = scores[tj] * invSum;
-                        const float *v = tmp.data() + ((size_t)tj * 3 * C) + 2 * C + h * hdim;
+                        const float *v = tmp + ((size_t)tj * 3 * C) + 2 * C + h * hdim;
                         for (int d = 0; d < hdim; ++d) outH[d] += w * v[d];
                     }
                 }
@@ -3518,18 +3549,18 @@ bool RunPreprocessed(const float *nchw, int width, const LoadedModel &model,
 
             // Proj + residual
             tL0 = prof ? NowTicks() : 0;
-            RunLinear(attnCtx.data(), nxtPtr, T, C, C, lins[1].sc.data(), lins[1].bv.data(), lins[1].wq, allowDualCore, helperCore);
+            RunLinear(attnCtx, nxtPtr, T, C, C, lins[1].sc.data(), lins[1].bv.data(), lins[1].wq, allowDualCore, helperCore, &sc.linIn16);
             if (prof) tLin += NowTicks() - tL0;
             for (int i = 0; i < T * C; ++i) curPtr[i] += nxtPtr[i];
 
             // LN2 -> FFN1 -> Swish -> FFN2 + residual
             RunLayerNorm(curPtr, nxtPtr, T, C, ln2G.data(), ln2B.data(), eps2);
             tL0 = prof ? NowTicks() : 0;
-            RunLinear(nxtPtr, tmp.data(), T, C, lins[2].od, lins[2].sc.data(), lins[2].bv.data(), lins[2].wq, allowDualCore, helperCore);
+            RunLinear(nxtPtr, tmp, T, C, lins[2].od, lins[2].sc.data(), lins[2].bv.data(), lins[2].wq, allowDualCore, helperCore, &sc.linIn16);
             if (prof) tLin += NowTicks() - tL0;
             for (int i = 0; i < T * lins[2].od; ++i) tmp[i] = ApplyAct(tmp[i], ACT_SWISH);
             tL0 = prof ? NowTicks() : 0;
-            RunLinear(tmp.data(), nxtPtr, T, lins[2].od, C, lins[3].sc.data(), lins[3].bv.data(), lins[3].wq, allowDualCore, helperCore);
+            RunLinear(tmp, nxtPtr, T, lins[2].od, C, lins[3].sc.data(), lins[3].bv.data(), lins[3].wq, allowDualCore, helperCore, &sc.linIn16);
             if (prof) tLin += NowTicks() - tL0;
             for (int i = 0; i < T * C; ++i) curPtr[i] += nxtPtr[i];
             if (prof) {
@@ -3564,8 +3595,9 @@ bool RunPreprocessed(const float *nchw, int width, const LoadedModel &model,
             if (!stream.ReadExact(cth, 4)) { err = "Truncated ctc"; return false; }
             uint16_t od = ReadU16(cth);
             uint16_t id = ReadU16(cth + 2);
-            std::vector<float> sc, bv;
-            if (!stream.ReadF32Vec(od, sc) || !stream.ReadF32Vec(od, bv)) {
+            std::vector<float> &ctcSc = sc.scalesVec;
+            std::vector<float> &ctcBv = sc.biasVec;
+            if (!stream.ReadF32Vec(od, ctcSc) || !stream.ReadF32Vec(od, ctcBv)) {
                 err = "Truncated ctc params";
                 return false;
             }
@@ -3604,10 +3636,10 @@ bool RunPreprocessed(const float *nchw, int width, const LoadedModel &model,
                 const uint32_t kCtcChunk = 256;
                 for (uint32_t oBase = 0; oBase < od; oBase += kCtcChunk) {
                     uint32_t chunkO = std::min<uint32_t>(kCtcChunk, od - oBase);
-                    const int8_t *wqChunk = stream.ReadWeights((size_t)chunkO * id, weightScratch);
+                    const int8_t *wqChunk = stream.ReadWeights((size_t)chunkO * id, sc.weightScratch);
                     if (!wqChunk) { err = "Truncated ctc chunk"; return false; }
                     CtcRangeArgs chunkArgs{
-                        x16.data(), sc.data() + oBase, bv.data() + oBase, wqChunk,
+                        x16.data(), ctcSc.data() + oBase, ctcBv.data() + oBase, wqChunk,
                         bestLogits.data(), bestIds.data(),
                         T, (int)id, inPad, nPairs, 0, chunkO, xScale,
                         nullptr, 0, chunkO, oBase
@@ -3615,9 +3647,9 @@ bool RunPreprocessed(const float *nchw, int width, const LoadedModel &model,
                     RunCtcRange(&chunkArgs);
                 }
             } else {
-                const int8_t *wq = stream.ReadWeights(totalCtcBytes, weightScratch);
+                const int8_t *wq = stream.ReadWeights(totalCtcBytes, sc.weightScratch);
                 CtcRangeArgs mainCtc{
-                    x16.data(), sc.data(), bv.data(), wq,
+                    x16.data(), ctcSc.data(), ctcBv.data(), wq,
                     bestLogits.data(), bestIds.data(),
                     T, (int)id, inPad, nPairs, 0, od, xScale,
                     nullptr, 0, od, 0
@@ -4769,15 +4801,23 @@ bool DetectScreenTextLinesDbNet(const uint8_t *rgb, int imgW, int imgH,
 
     const float thresh = 0.30f;
     const float boxThresh = 0.45f;
-    ds.visited.resize((size_t)detH * detW);
-    std::memset(ds.visited.data(), 0, (size_t)detH * detW);
-    std::vector<uint8_t> &visited = ds.visited;
-    std::vector<int> &qx = ds.qx;
-    std::vector<int> &qy = ds.qy;
-    qx.clear();
-    qy.clear();
-    qx.reserve(512);
-    qy.reserve(512);
+    const size_t detHW = (size_t)detH * detW;
+    bool visFromArena = false, qxFromArena = false, qyFromArena = false;
+    uint8_t *visited = (uint8_t *)ds.AllocBytes(detHW, visFromArena);
+    int16_t *qx = (int16_t *)ds.AllocBytes(detHW * sizeof(int16_t), qxFromArena);
+    int16_t *qy = (int16_t *)ds.AllocBytes(detHW * sizeof(int16_t), qyFromArena);
+    struct BfsGuard {
+        DetScratch &ds;
+        uint8_t *v; bool vf;
+        int16_t *x; bool xf;
+        int16_t *y; bool yf;
+        ~BfsGuard() {
+            if (v) ds.FreeBytes(v, vf);
+            if (x) ds.FreeBytes(x, xf);
+            if (y) ds.FreeBytes(y, yf);
+        }
+    } bfsGuard{ds, visited, visFromArena, qx, qxFromArena, qy, qyFromArena};
+    std::memset(visited, 0, detHW);
 
     const float scaleX = (float)imgW / (float)detW;
     const float scaleY = (float)imgH / (float)detH;
@@ -4787,14 +4827,16 @@ bool DetectScreenTextLinesDbNet(const uint8_t *rgb, int imgW, int imgH,
             size_t idx = (size_t)y * detW + x;
             if (visited[idx] || prob.ptr[idx] <= thresh) continue;
 
-            qx.clear(); qy.clear();
-            qx.push_back(x); qy.push_back(y);
+            size_t qTail = 0;
+            qx[qTail] = (int16_t)x;
+            qy[qTail] = (int16_t)y;
+            ++qTail;
             visited[idx] = 1;
 
             int minX = x, maxX = x, minY = y, maxY = y;
             double probSum = 0.0;
             size_t head = 0;
-            while (head < qx.size()) {
+            while (head < qTail) {
                 int cx = qx[head], cy = qy[head];
                 ++head;
                 probSum += prob.ptr[(size_t)cy * detW + cx];
@@ -4811,14 +4853,15 @@ bool DetectScreenTextLinesDbNet(const uint8_t *rgb, int imgW, int imgH,
                         size_t nidx = (size_t)ny * detW + nx;
                         if (!visited[nidx] && prob.ptr[nidx] > thresh) {
                             visited[nidx] = 1;
-                            qx.push_back(nx);
-                            qy.push_back(ny);
+                            qx[qTail] = (int16_t)nx;
+                            qy[qTail] = (int16_t)ny;
+                            ++qTail;
                         }
                     }
                 }
             }
 
-            int area = (int)qx.size();
+            int area = (int)qTail;
             if (area < 4) continue;
             float meanProb = (float)(probSum / (double)area);
             if (meanProb < boxThresh) continue;
