@@ -160,6 +160,68 @@ namespace CTRPluginFramework
             && addr >= mi.base_addr && (addr - mi.base_addr + minSize) <= mi.size;
     }
 
+    extern "C" void CTRPF_SessionIrrstBegin(void)
+    {
+        EnsureHidLock();
+        LightLock_Lock(&s_hidMemLock);
+        bool n3ds = false;
+        APT_CheckNew3DS(&n3ds);
+        if (n3ds && s_gameIrrstAddr == 0 && !s_pluginOwnIrrst)
+        {
+            if (R_SUCCEEDED(irrstInit()))
+                s_pluginOwnIrrst = true;
+        }
+        __dmb();
+        LightLock_Unlock(&s_hidMemLock);
+    }
+
+    extern "C" void CTRPF_SessionIrrstEnd(void)
+    {
+        EnsureHidLock();
+        LightLock_Lock(&s_hidMemLock);
+        if (s_pluginOwnIrrst)
+        {
+            s_pluginOwnIrrst = false;
+            irrstExit();
+            irrstSharedMem = (s_gameIrrstAddr != 0)
+                ? reinterpret_cast<vu32*>(s_gameIrrstAddr)
+                : s_dummyIrrstMem;
+        }
+        __dmb();
+        LightLock_Unlock(&s_hidMemLock);
+    }
+
+    extern "C" void CTRPF_ReadCStickPosition(s16 *outX, s16 *outY)
+    {
+        if (outX) *outX = 0;
+        if (outY) *outY = 0;
+        EnsureHidLock();
+        LightLock_Lock(&s_hidMemLock);
+        vu32 *imem = irrstSharedMem;
+        if (imem != nullptr && imem != s_dummyIrrstMem
+            && IsAddrReadable(reinterpret_cast<u32>(imem), 0x98))
+        {
+            u32 idx = imem[4];
+            if (idx > 7)
+                idx = 7;
+            bool valid = true;
+            if (idx == 0)
+            {
+                u64 tickOld = reinterpret_cast<vu64*>(imem)[1];
+                u64 tickNew = reinterpret_cast<vu64*>(imem)[0];
+                if (tickNew == tickOld || static_cast<s64>(tickNew) < 0)
+                    valid = false;
+            }
+            if (valid)
+            {
+                u32 raw = imem[9 + idx * 4];
+                if (outX) *outX = static_cast<s16>(raw & 0xFFFF);
+                if (outY) *outY = static_cast<s16>(raw >> 16);
+            }
+        }
+        LightLock_Unlock(&s_hidMemLock);
+    }
+
     static u32 ReadGameIrrstKeysHeld(vu32* imem)
     {
         if (imem == nullptr || imem == s_dummyIrrstMem)

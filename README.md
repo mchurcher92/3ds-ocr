@@ -72,7 +72,7 @@ To compile from source, ensure [Docker](https://www.docker.com/) is running loca
 
 1. Press **`R + Start + Select`** *(customizable in the Plugin Menu)* in-game to capture both screens and start OCR.
    - If using **Online (PC Server)** mode for the first time, scan the QR code displayed by `ocr_launcher.py` when prompted.
-2. Move the cursor using the **Circle Pad** or by tapping directly on the touchscreen.
+2. Move the cursor using the **Circle Pad**, **C-Stick** (New 3DS), or by tapping directly on the touchscreen.
 3. **Word Lookup Style:** Toggle between strict forward lookup and context-aware word snapping in the Plugin Menu settings.
 4. **Grammar / POS Scrolling:** Wrapped conjugation & grammar tags support **D-Pad Left / Right** scrolling when they exceed 3 lines.
 5. **Local Kanji Lookup (Offline & Online):** When `kanjidic_offline.bin` and `font_pack.bin` are present on the SD card, kanji inspection runs locally on-console in **both** Offline and Online modes for instant results.

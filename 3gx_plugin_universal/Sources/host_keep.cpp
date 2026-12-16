@@ -25,6 +25,12 @@
 #endif
 
 extern "C" {
+    void CTRPF_SessionIrrstBegin(void);
+    void CTRPF_SessionIrrstEnd(void);
+    void CTRPF_ReadCStickPosition(s16 *outX, s16 *outY);
+}
+
+extern "C" {
     extern Handle SOCU_handle;
     int _net_convert_error(s32 sock_retval);
     ssize_t soc_recvfrom(int sockfd, void *buf, size_t len, int flags, struct sockaddr *src_addr, socklen_t *addrlen);
@@ -197,6 +203,9 @@ static const void * const kHostKeep[] = {
     (const void *)&Host_GetBuildId,
     (const void *)&Host_GetNetState,
     (const void *)&Host_ProbeCoreSchedulable,
+    (const void *)&CTRPF_SessionIrrstBegin,
+    (const void *)&CTRPF_SessionIrrstEnd,
+    (const void *)&CTRPF_ReadCStickPosition,
 };
 
 extern "C" const void * const * Host_GetKeepTable(void)

@@ -23,6 +23,12 @@
 #include <string.h>
 #include <stdlib.h>
 #include <errno.h>
+
+extern "C" {
+    void CTRPF_SessionIrrstBegin(void);
+    void CTRPF_SessionIrrstEnd(void);
+    void CTRPF_ReadCStickPosition(s16 *outX, s16 *outY);
+}
 #include <fcntl.h>
 #include <string>
 #include <algorithm>
@@ -4627,6 +4633,10 @@ namespace CTRPluginFramework
 
         // 1. Pause game process
         ScopedPausedOverlay pauseGuard;
+        struct ScopedCStickSession {
+            ScopedCStickSession() { CTRPF_SessionIrrstBegin(); }
+            ~ScopedCStickSession() { CTRPF_SessionIrrstEnd(); }
+        } cstickGuard;
         Process::Pause();
         Sleep(Milliseconds(20));
 
@@ -5433,6 +5443,7 @@ namespace CTRPluginFramework
         // 6. Interactive Modal Loop
         u64 lastLoopTick = svcGetSystemTick();
         float cpadFracX = 0.0f, cpadFracY = 0.0f;
+        float cstickFracX = 0.0f, cstickFracY = 0.0f;
         while (true) {
             if (OCR_ShouldAbortForSleep()) {
                 break;
@@ -5580,6 +5591,26 @@ namespace CTRPluginFramework
             } else {
                 cpadFracX = 0.0f;
                 cpadFracY = 0.0f;
+            }
+
+            // C-Stick movement (New 3DS)
+            s16 csX = 0, csY = 0;
+            CTRPF_ReadCStickPosition(&csX, &csY);
+            if (abs((int)csX) > 12 || abs((int)csY) > 12) {
+                cstickFracX += ((float)csX / 32.0f) * dtScale;
+                cstickFracY -= ((float)csY / 32.0f) * dtScale;
+                int dx = (int)cstickFracX;
+                int dy = (int)cstickFracY;
+                cstickFracX -= (float)dx;
+                cstickFracY -= (float)dy;
+                if (dx != 0 || dy != 0) {
+                    newX += dx;
+                    newY += dy;
+                    moved = true;
+                }
+            } else {
+                cstickFracX = 0.0f;
+                cstickFracY = 0.0f;
             }
 
             // Screen Switch Key: Switch screen directly
