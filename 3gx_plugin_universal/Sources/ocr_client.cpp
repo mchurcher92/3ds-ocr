@@ -5554,7 +5554,7 @@ namespace CTRPluginFramework
                 }
             }
 
-            // Circle Pad / D-Pad movement
+            // Circle Pad movement
             int newScreen = curScreen;
             int newX = curX, newY = curY;
             bool moved = false;
@@ -5580,14 +5580,6 @@ namespace CTRPluginFramework
             } else {
                 cpadFracX = 0.0f;
                 cpadFracY = 0.0f;
-            }
-
-            // D-Pad fine-stepping if not navigating popup
-            if (!hasPopup) {
-                if (kDown & Key::DPadUp)    { newY -= 1; moved = true; }
-                if (kDown & Key::DPadDown)  { newY += 1; moved = true; }
-                if (kDown & Key::DPadLeft)  { newX -= 1; moved = true; }
-                if (kDown & Key::DPadRight) { newX += 1; moved = true; }
             }
 
             // Screen Switch Key: Switch screen directly

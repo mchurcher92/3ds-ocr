@@ -1005,50 +1005,6 @@ namespace CTRPluginFramework
         }
     }
 
-    static bool s_pluginOwnIrrst = false;
-
-    static void OCR_InitCStick(void)
-    {
-        if (System::IsNew3DS()) {
-            if (irrstSharedMem == nullptr && !s_pluginOwnIrrst) {
-                Result res = irrstInit();
-                if (R_SUCCEEDED(res)) {
-                    s_pluginOwnIrrst = true;
-                }
-            }
-        }
-    }
-
-    static void OCR_ExitCStick(void)
-    {
-        if (s_pluginOwnIrrst) {
-            s_pluginOwnIrrst = false;
-            irrstExit();
-        }
-    }
-
-    static shortVector GetCStickPosition(void)
-    {
-        circlePosition cPos = {0, 0};
-        irrstCstickRead(&cPos);
-        if (cPos.dx == 0 && cPos.dy == 0 && irrstSharedMem != nullptr) {
-            vu32 *imem = irrstSharedMem;
-            u32 idx = imem[4];
-            if (idx > 7) idx = 7;
-            if (idx == 0) {
-                u64 tickOld = reinterpret_cast<vu64*>(imem)[1];
-                u64 tickNew = reinterpret_cast<vu64*>(imem)[0];
-                if (tickNew == tickOld || static_cast<s64>(tickNew) < 0) {
-                    return shortVector(0, 0);
-                }
-            }
-            u32 raw = imem[9 + idx * 4];
-            cPos.dx = (s16)(raw & 0xFFFF);
-            cPos.dy = (s16)(raw >> 16);
-        }
-        return shortVector(cPos.dx, cPos.dy);
-    }
-
     void OCR_Initialize(void)
     {
         static bool s_initialized = false;
@@ -1114,7 +1070,6 @@ namespace CTRPluginFramework
         WipeStringBuffer(s_ankiPass);
         s_ankiUser.clear();
         OCR_FreeSessionBuffers();
-        OCR_ExitCStick();
     }
 
     static size_t OCR_LoadPskFromSd(char *out_psk, size_t max_len)
@@ -3894,10 +3849,8 @@ namespace CTRPluginFramework
         }
 
         // 5. Initialize Interactive Session State & Double-Buffering
-        OCR_InitCStick();
         int curScreen = SCREEN_ID_TOP;
         int curX = 200, curY = 120;
-        float cstickAccX = 0.0f, cstickAccY = 0.0f;
         bool translateMode = false;
         bool hasPopup = false;
         int popupTargetScreen = SCREEN_ID_BOTTOM;
@@ -4324,49 +4277,6 @@ namespace CTRPluginFramework
                 newX += cpad.x / CPAD_SPEED_DIV;
                 newY -= cpad.y / CPAD_SPEED_DIV;
                 moved = true;
-            }
-
-            // C-Stick movement (New 3DS pointer control)
-            shortVector cstick = GetCStickPosition();
-            if (abs(cstick.x) > CSTICK_DEADZONE) {
-                cstickAccX += (float)cstick.x / CSTICK_SPEED_DIV;
-                int stepX = (int)cstickAccX;
-                if (stepX != 0) {
-                    newX += stepX;
-                    cstickAccX -= (float)stepX;
-                    moved = true;
-                }
-            } else {
-                cstickAccX = 0.0f;
-            }
-
-            if (abs(cstick.y) > CSTICK_DEADZONE) {
-                cstickAccY += (float)cstick.y / CSTICK_SPEED_DIV;
-                int stepY = (int)cstickAccY;
-                if (stepY != 0) {
-                    newY -= stepY;
-                    cstickAccY -= (float)stepY;
-                    moved = true;
-                }
-            } else {
-                cstickAccY = 0.0f;
-            }
-
-            // Fallback: Digital C-Stick directions (e.g. if analog mapping is unavailable or tapped)
-            if (abs(cstick.x) <= CSTICK_DEADZONE && abs(cstick.y) <= CSTICK_DEADZONE) {
-                u32 kHeld = Controller::GetKeysDown();
-                if (kHeld & Key::CStickUp)    { newY -= 2; moved = true; }
-                if (kHeld & Key::CStickDown)  { newY += 2; moved = true; }
-                if (kHeld & Key::CStickLeft)  { newX -= 2; moved = true; }
-                if (kHeld & Key::CStickRight) { newX += 2; moved = true; }
-            }
-
-            // D-Pad fine-stepping if not navigating popup
-            if (!hasPopup) {
-                if (kDown & Key::DPadUp)    { newY -= 1; moved = true; }
-                if (kDown & Key::DPadDown)  { newY += 1; moved = true; }
-                if (kDown & Key::DPadLeft)  { newX -= 1; moved = true; }
-                if (kDown & Key::DPadRight) { newX += 1; moved = true; }
             }
 
             // Screen Switch Key: Switch screen directly
@@ -5014,8 +4924,6 @@ namespace CTRPluginFramework
 
         // Free session snapshot buffers to return ~750 KB to the game process
         OCR_FreeSessionBuffers();
-
-        OCR_ExitCStick();
 
         if (!abortedForSleep) {
             while (Controller::IsKeysDown(g_ocrKeys.exitSession) && !OCR_ShouldAbortForSleep()) {

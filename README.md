@@ -42,7 +42,7 @@ Real-time dual-screen Japanese OCR, dictionary lookup, AI/neural translation, an
 
 ### Option B: In-Plugin OTA Updates & Hot-Reload
 Once installed, you can update without removing your SD card:
-1. Press **`Select`** in-game to open the Plugin Menu → **`Check for Plugin Updates`**.
+1. Press **`Select`** *(customizable in Plugin Settings)* in-game to open the Plugin Menu → **`Check for Plugin Updates`**.
 2. Updates download over HTTPS directly from GitHub Releases with multi-stream Range acceleration and SHA-256 verification.
 3. You can **switch builds** (Universal / Slim) directly from the update screen.
 4. **Mid-game Hot-Reload:** Payload updates (`ocr_payload.bin`) can be hot-reloaded on the fly without restarting your game.
@@ -72,7 +72,7 @@ To compile from source, ensure [Docker](https://www.docker.com/) is running loca
 
 1. Press **`R + Start + Select`** *(customizable in the Plugin Menu)* in-game to capture both screens and start OCR.
    - If using **Online (PC Server)** mode for the first time, scan the QR code displayed by `ocr_launcher.py` when prompted.
-2. Move the cursor using the **Circle Pad** or **C-Stick** (New 3DS), D-Pad fine-stepping, or by tapping directly on the touchscreen.
+2. Move the cursor using the **Circle Pad** or by tapping directly on the touchscreen.
 3. **Word Lookup Style:** Toggle between strict forward lookup and context-aware word snapping in the Plugin Menu settings.
 4. **Grammar / POS Scrolling:** Wrapped conjugation & grammar tags support **D-Pad Left / Right** scrolling when they exceed 3 lines.
 5. **Local Kanji Lookup (Offline & Online):** When `kanjidic_offline.bin` and `font_pack.bin` are present on the SD card, kanji inspection runs locally on-console in **both** Offline and Online modes for instant results.
@@ -176,5 +176,5 @@ In the launcher's **Dictionaries & Anki Sync** card, switch **Server Mode** (`mu
 - **Multiple 3DS**: Ignores the server's Anki login completely. Each connecting 3DS uses its own AnkiWeb credentials (synced through isolated per-account mirrors under `anki_sync/users/<hash>/`).
 
 ### Setting AnkiWeb Login on the 3DS
-- **Universal build:** Press **`Select`** to open the Plugin Menu → **`AnkiWeb Login: [...]`**.
+- **Universal build:** Press **`Select`** *(customizable)* to open the Plugin Menu → **`AnkiWeb Login: [...]`**.
 - **Slim build / Mid-session (all builds):** Press **`Start + Select + L`** *(or your configured `Slim Menu` hotkey)* to set, update, or clear credentials live.
