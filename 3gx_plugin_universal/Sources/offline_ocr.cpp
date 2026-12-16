@@ -2190,7 +2190,7 @@ static void RunConv2D(
     int kh, int kw, int sh, int sw, int ph, int pw, int groups,
     const float *scales, const float *bias, const int8_t *wq,
     uint8_t act, float postScale, float postBias, bool allowDualCore = true, int helperCore = 2,
-    const int16_t *wq16 = nullptr, std::vector<int16_t> *scratchInHwc = nullptr,
+    const int16_t *wq16 = nullptr, ModelBuffer *scratchInHwc = nullptr,
     OcrProfile *prof = nullptr, int opIdx = -1,
     TensorLayout inLayout = LAY_F32_CHW, float inScale = 0.0f,
     TensorLayout outLayout = LAY_F32_CHW, float outScale = 0.0f,
@@ -2225,15 +2225,20 @@ static void RunConv2D(
             if (prof) prof->quantMaxAbsTicks += tMaxEnd - tQuant0;
 
             const size_t needInHwc = (size_t)outHW * (size_t)cinPad;
+            const size_t needInHwcBytes = needInHwc * sizeof(int16_t);
             int16_t *inHwcData = nullptr;
             if (!scratchInHwc && detScratch && detScratch->arenaBase) {
-                arenaInHwc = (int16_t *)detScratch->AllocBytes(needInHwc * sizeof(int16_t), arenaInHwcFromArena);
-                std::memset(arenaInHwc, 0, needInHwc * sizeof(int16_t));
+                arenaInHwc = (int16_t *)detScratch->AllocBytes(needInHwcBytes, arenaInHwcFromArena);
+                std::memset(arenaInHwc, 0, needInHwcBytes);
                 inHwcData = arenaInHwc;
+            } else if (scratchInHwc) {
+                if (scratchInHwc->size() < needInHwcBytes) {
+                    scratchInHwc->Alloc(needInHwcBytes, 0);
+                }
+                inHwcData = (int16_t *)scratchInHwc->data();
             } else {
-                std::vector<int16_t> &inHwc = scratchInHwc ? *scratchInHwc : localInHwc;
-                if (inHwc.size() < needInHwc) inHwc.resize(needInHwc);
-                inHwcData = inHwc.data();
+                if (localInHwc.size() < needInHwc) localInHwc.resize(needInHwc);
+                inHwcData = localInHwc.data();
             }
 
             std::atomic<int> nextP(0);
@@ -3214,7 +3219,7 @@ bool RunPreprocessed(const float *nchw, int width, const LoadedModel &model,
             TensorLayout outLayout = LAY_F32_CHW;
             float outScale = 0.0f;
             int16_t *outS16 = nullptr;
-            const int16_t *inS16 = (curLayout == LAY_S16_HWC) ? sc.inHwc.data() : (const int16_t *)curPtr;
+            const int16_t *inS16 = (curLayout == LAY_S16_HWC) ? (const int16_t *)sc.inHwc.data() : (const int16_t *)curPtr;
             if (!calMaxAbsOut && opIdx < model.actOutScales.size() &&
                 model.actOutScales[opIdx] > 0.0f && saveSlot == 0) {
                 outScale = model.actOutScales[opIdx];
@@ -3222,9 +3227,13 @@ bool RunPreprocessed(const float *nchw, int width, const LoadedModel &model,
                     outLayout = LAY_S16_HWC;
                     const int coutPad = (cout + 1) & ~1;
                     const size_t needHwc = (size_t)hout * (size_t)wout * (size_t)coutPad;
-                    if (sc.inHwc.size() < needHwc) { std::vector<int16_t>().swap(sc.inHwc); sc.inHwc.resize(needHwc); }
-                    if (coutPad > cout) std::fill(sc.inHwc.begin(), sc.inHwc.begin() + needHwc, 0);
-                    outS16 = sc.inHwc.data();
+                    const size_t needHwcBytes = needHwc * sizeof(int16_t);
+                    if (sc.inHwc.size() < needHwcBytes && !sc.inHwc.Alloc(needHwcBytes, 0)) {
+                        err = "Out of memory for OCR inHwc buffer";
+                        return false;
+                    }
+                    if (coutPad > cout) std::memset(sc.inHwc.data(), 0, needHwcBytes);
+                    outS16 = (int16_t *)sc.inHwc.data();
                 } else {
                     outLayout = LAY_S16_CHW;
                     outS16 = (int16_t *)nxtPtr;
@@ -3321,10 +3330,14 @@ bool RunPreprocessed(const float *nchw, int width, const LoadedModel &model,
 
                 const int cinPad = (slot1C + 1) & ~1;
                 const size_t needHwc = (size_t)hw * (size_t)cinPad;
-                if (sc.inHwc.size() < needHwc) { std::vector<int16_t>().swap(sc.inHwc); sc.inHwc.resize(needHwc); }
+                const size_t needHwcBytes = needHwc * sizeof(int16_t);
+                if (sc.inHwc.size() < needHwcBytes && !sc.inHwc.Alloc(needHwcBytes, 0)) {
+                    err = "Out of memory for OCR inHwc buffer";
+                    return false;
+                }
 
                 std::atomic<int> nextP(0);
-                MulQuantTransposeArgs mqArgs{(const float *)slot1.data(), chScale.data(), sc.inHwc.data(), slot1C, cinPad, hw, hw, &nextP, 32};
+                MulQuantTransposeArgs mqArgs{(const float *)slot1.data(), chScale.data(), (int16_t *)sc.inHwc.data(), slot1C, cinPad, hw, hw, &nextP, 32};
                 uint64_t tQt0 = prof ? NowTicks() : 0;
                 uint64_t tQtWait = 0;
 #ifdef __3DS__
@@ -3689,10 +3702,10 @@ bool RunPreprocessed(const float *nchw, int width, const LoadedModel &model,
 }
 
 // Bilinear resize of RGB24 crop [x1..x2, y1..y2] into normalized NCHW [1, 3, 48, outW]
-static void PreprocessCropToNchw(const uint8_t *rgb, int imgW, int imgH,
-                                  int x1, int y1, int x2, int y2,
-                                  std::vector<float> &outNchw, int &outW,
-                                  int maxOutW = 256, float widthScale = 1.0f)
+static bool PreprocessCropToNchw(const uint8_t *rgb, int imgW, int imgH,
+                                 int x1, int y1, int x2, int y2,
+                                 ModelBuffer &outNchw, int &outW,
+                                 int maxOutW = 256, float widthScale = 1.0f)
 {
     int cw = std::max(1, x2 - x1);
     int ch = std::max(1, y2 - y1);
@@ -3701,7 +3714,12 @@ static void PreprocessCropToNchw(const uint8_t *rgb, int imgW, int imgH,
     outW = ((targetW + 7) / 8) * 8;
     if (outW > maxOutW) outW = maxOutW;
 
-    outNchw.assign((size_t)3 * 48 * outW, 0.0f);
+    const size_t needBytes = (size_t)3 * 48 * (size_t)outW * sizeof(float);
+    if (outNchw.size() < needBytes && !outNchw.Alloc(needBytes, 0)) {
+        return false;
+    }
+    float *dst = (float *)outNchw.data();
+    std::memset(dst, 0, needBytes);
     const int hw = 48 * outW;
 
     for (int dy = 0; dy < 48; ++dy) {
@@ -3734,10 +3752,11 @@ static void PreprocessCropToNchw(const uint8_t *rgb, int imgW, int imgH,
             for (int c = 0; c < 3; ++c) {
                 int srcC = 2 - c; // BGR order to match PaddleOCR PP-OCRv4
                 float px = p00[srcC] * w00 + p01[srcC] * w01 + p10[srcC] * w10 + p11[srcC] * w11;
-                outNchw[(size_t)c * hw + outIdx] = (px / 255.0f - 0.5f) / 0.5f;
+                dst[(size_t)c * hw + outIdx] = (px / 255.0f - 0.5f) / 0.5f;
             }
         }
     }
+    return true;
 }
 
 // Compute horizontal edge/contrast projection to tighten a text band around clickY
@@ -5011,17 +5030,20 @@ bool RunBox(const uint8_t *rgb, int imgW, int imgH, const TextBox &box,
     ExpandClippedBoxEdges(rgb, imgW, imgH, bx1, box.y1, bx2, box.y2,
                           bx1 == box.x1, bx2 == box.x2);
 
-    std::vector<float> localNchw;
-    std::vector<float> &nchw = scratch ? scratch->nchw : localNchw;
+    ModelBuffer localNchw;
+    ModelBuffer &nchw = scratch ? scratch->nchw : localNchw;
     int outW = 0;
     uint64_t tPre0 = prof ? NowTicks() : 0;
-    PreprocessCropToNchw(rgb, imgW, imgH, bx1, box.y1, bx2, box.y2, nchw, outW, 224, 0.65f);
+    if (!PreprocessCropToNchw(rgb, imgW, imgH, bx1, box.y1, bx2, box.y2, nchw, outW, 224, 0.65f)) {
+        err = "Out of memory for OCR input buffer";
+        return false;
+    }
     if (prof) {
         prof->preprocTicks += NowTicks() - tPre0;
         prof->boxCount += 1;
         prof->totalOutW += (uint32_t)outW;
     }
-    if (!RunPreprocessed(nchw.data(), outW, model, outLine, err, allowDualCore, abortFlag, helperCore, scratch, prof)) return false;
+    if (!RunPreprocessed((const float *)nchw.data(), outW, model, outLine, err, allowDualCore, abortFlag, helperCore, scratch, prof)) return false;
 
     outLine.cropX1 = bx1;
     outLine.cropY1 = box.y1;
@@ -5109,11 +5131,14 @@ bool RunWord(const uint8_t *rgb, int imgW, int imgH, int clickX, int clickY,
         }
     }
 
-    std::vector<float> nchw;
+    ModelBuffer nchw;
     int outW = 0;
-    PreprocessCropToNchw(rgb, imgW, imgH, x1, y1, x2, y2, nchw, outW, kWordMaxW, 0.65f);
+    if (!PreprocessCropToNchw(rgb, imgW, imgH, x1, y1, x2, y2, nchw, outW, kWordMaxW, 0.65f)) {
+        err = "Out of memory for OCR input buffer";
+        return false;
+    }
 
-    if (!RunPreprocessed(nchw.data(), outW, model, outLine, err, allowDualCore, abortFlag, helperCore)) return false;
+    if (!RunPreprocessed((const float *)nchw.data(), outW, model, outLine, err, allowDualCore, abortFlag, helperCore)) return false;
     outLine.cropX1 = x1; outLine.cropY1 = y1;
     outLine.cropX2 = x2; outLine.cropY2 = y2;
 
@@ -5218,10 +5243,13 @@ bool RunNextLineContinuation(const uint8_t *rgb, int imgW, int imgH, const OcrLi
     TrimBoxEdgeBorders(rgb, imgW, imgH, nx1, ny1, nx2, ny2);
     if (nx2 - nx1 < 12) return false;
 
-    std::vector<float> nchw;
+    ModelBuffer nchw;
     int outW = 0;
-    PreprocessCropToNchw(rgb, imgW, imgH, nx1, ny1, nx2, ny2, nchw, outW, 128, 0.65f);
-    if (!RunPreprocessed(nchw.data(), outW, model, outNextLine, err, allowDualCore, abortFlag, helperCore)) return false;
+    if (!PreprocessCropToNchw(rgb, imgW, imgH, nx1, ny1, nx2, ny2, nchw, outW, 128, 0.65f)) {
+        err = "Out of memory for OCR input buffer";
+        return false;
+    }
+    if (!RunPreprocessed((const float *)nchw.data(), outW, model, outNextLine, err, allowDualCore, abortFlag, helperCore)) return false;
 
     outNextLine.cropX1 = nx1;
     outNextLine.cropY1 = ny1;
@@ -5315,9 +5343,12 @@ bool RunRegion(const uint8_t *rgb, int imgW, int imgH,
         int ly1 = std::max(y1, y1 + b.y0 - 2);
         int ly2 = std::min(y2, y1 + b.y1 + 3);
         int outW = 0;
-        PreprocessCropToNchw(rgb, imgW, imgH, x1, ly1, x2, ly2, scratch.nchw, outW, kRegMaxW, 0.65f);
+        if (!PreprocessCropToNchw(rgb, imgW, imgH, x1, ly1, x2, ly2, scratch.nchw, outW, kRegMaxW, 0.65f)) {
+            err = "Out of memory for OCR input buffer";
+            return false;
+        }
         OcrLine line;
-        if (!RunPreprocessed(scratch.nchw.data(), outW, model, line, err, allowDualCore, abortFlag, helperCore, &scratch)) return false;
+        if (!RunPreprocessed((const float *)scratch.nchw.data(), outW, model, line, err, allowDualCore, abortFlag, helperCore, &scratch)) return false;
         line.cropX1 = x1; line.cropY1 = ly1;
         line.cropX2 = x2; line.cropY2 = ly2;
         if (!line.text.empty()) {

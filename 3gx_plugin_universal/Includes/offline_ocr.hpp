@@ -92,8 +92,8 @@ struct RecScratch {
     ModelBuffer bufB;
     ModelBuffer slot1;
     std::vector<float> slot2;
-    std::vector<float> nchw;
-    std::vector<int16_t> inHwc;
+    ModelBuffer nchw;
+    ModelBuffer inHwc;
     std::vector<float> scalesVec;
     std::vector<float> biasVec;
 };
