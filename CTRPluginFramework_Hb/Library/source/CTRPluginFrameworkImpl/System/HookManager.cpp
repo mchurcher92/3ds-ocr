@@ -21,7 +21,7 @@ HookManager::HookManager(void)
 
 extern "C" __attribute__((__used__))  void    __hook__CheckTlsValue(u32 value)
 {
-    if (value && (value < 0x06000000 || value > 0x07000000))
+    if (value && (value < 0x06000000 || (value > 0x07000000 && (value < 0x07D00000 || value >= 0x07F00000))))
     {
         // A little flash to notify the user that there's an error
         for (u32 i = 0; i < 64; i++)
