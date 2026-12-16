@@ -61,7 +61,18 @@ struct LoadedModel {
     ModelBuffer modelBuf;
     size_t opsOffset{0};
     uint32_t numOps{0};
-    std::vector<std::string> vocab;
+    ModelBuffer vocabBuf;
+    uint32_t vocabCount{0};
+    std::string GetVocabToken(uint32_t id) const {
+        if (id >= vocabCount || vocabBuf.empty()) return std::string();
+        const uint32_t *offs = (const uint32_t *)vocabBuf.data();
+        uint32_t off = offs[id];
+        if (off >= vocabBuf.size()) return std::string();
+        const uint8_t *p = vocabBuf.data() + off;
+        uint8_t slen = p[0];
+        if (off + 1 + slen > vocabBuf.size()) return std::string();
+        return std::string((const char *)(p + 1), slen);
+    }
     std::vector<float> actOutScales;
     bool streamed{false};
     bool loaded{false};

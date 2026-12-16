@@ -2849,23 +2849,43 @@ bool LoadModel(const char *modelPath, LoadedModel &outModel, std::string &err, b
             return false;
         }
         size_t pos = 20;
-        outModel.vocab.resize(vocabSz);
+        const uint32_t offsBytes = vocabSz * 4u;
+        if (!outModel.vocabBuf.Alloc(offsBytes + 65536u, 0)) {
+            f.Close();
+            err = "Out of memory loading vocab";
+            return false;
+        }
+        uint32_t *offs = (uint32_t *)outModel.vocabBuf.data();
+        uint32_t cursor = offsBytes;
         char sbuf[64];
         for (uint32_t i = 0; i < vocabSz; ++i) {
             uint8_t slen = 0;
             if (!f.ReadExact(&slen, 1) || slen > sizeof(sbuf)) {
                 f.Close();
+                outModel.vocabBuf.Clear();
                 err = "Truncated vocab";
                 return false;
             }
             if (slen > 0 && !f.ReadExact(sbuf, slen)) {
                 f.Close();
+                outModel.vocabBuf.Clear();
                 err = "Truncated vocab str";
                 return false;
             }
-            outModel.vocab[i].assign(sbuf, slen);
+            if ((uint64_t)cursor + 1u + (uint64_t)slen > outModel.vocabBuf.size()) {
+                f.Close();
+                outModel.vocabBuf.Clear();
+                err = "Vocab overflow";
+                return false;
+            }
+            offs[i] = cursor;
+            uint8_t *dst = outModel.vocabBuf.data() + cursor;
+            dst[0] = slen;
+            if (slen > 0) std::memcpy(dst + 1, sbuf, slen);
+            cursor += 1u + (uint32_t)slen;
             pos += 1 + (size_t)slen;
         }
+        outModel.vocabCount = vocabSz;
         if (ver == 2) {
             uint64_t scBytes = (uint64_t)outModel.numOps * 4ULL;
             if (pos > fsz || scBytes > fsz - pos) {
@@ -2919,14 +2939,33 @@ bool LoadModel(const char *modelPath, LoadedModel &outModel, std::string &err, b
         return false;
     }
 
-    outModel.vocab.resize(vocabSz);
+    size_t scanPos = pos;
+    uint32_t vocabBlobBytes = 0;
     for (uint32_t i = 0; i < vocabSz; ++i) {
-        if (pos >= len) { outModel.modelBuf.Clear(); err = "Truncated vocab"; return false; }
+        if (scanPos >= len) { outModel.modelBuf.Clear(); err = "Truncated vocab"; return false; }
+        uint8_t slen = buf[scanPos++];
+        if (scanPos + slen > len) { outModel.modelBuf.Clear(); err = "Truncated vocab str"; return false; }
+        vocabBlobBytes += 1u + (uint32_t)slen;
+        scanPos += slen;
+    }
+    const uint32_t offsBytes = vocabSz * 4u;
+    if (!outModel.vocabBuf.Alloc(offsBytes + vocabBlobBytes, 0)) {
+        outModel.modelBuf.Clear();
+        err = "Out of memory loading vocab";
+        return false;
+    }
+    uint32_t *offs = (uint32_t *)outModel.vocabBuf.data();
+    uint32_t cursor = offsBytes;
+    for (uint32_t i = 0; i < vocabSz; ++i) {
         uint8_t slen = buf[pos++];
-        if (pos + slen > len) { outModel.modelBuf.Clear(); err = "Truncated vocab str"; return false; }
-        outModel.vocab[i].assign((const char *)(buf + pos), slen);
+        offs[i] = cursor;
+        uint8_t *dst = outModel.vocabBuf.data() + cursor;
+        dst[0] = slen;
+        if (slen > 0) std::memcpy(dst + 1, buf + pos, slen);
+        cursor += 1u + (uint32_t)slen;
         pos += slen;
     }
+    outModel.vocabCount = vocabSz;
     if (ver == 2) {
         uint64_t scBytes = (uint64_t)outModel.numOps * 4ULL;
         if (pos > len || scBytes > (uint64_t)(len - pos)) {
@@ -3127,7 +3166,6 @@ bool RunPreprocessed(const float *nchw, int width, const LoadedModel &model,
     OpStream stream;
     if (!stream.Open(model, err)) return false;
     const uint32_t numOps = model.numOps;
-    const std::vector<std::string> &vocab = model.vocab;
 
     // Peak activation: in ver=2 (compactS16), saveSlot==0 ops need <= 384*W floats;
     // saveSlot==1 ops write directly to slot1. Free before grow to avoid double-allocation.
@@ -3684,8 +3722,8 @@ bool RunPreprocessed(const float *nchw, int width, const LoadedModel &model,
             uint32_t prevId = 0;
             for (int t = 0; t < T; ++t) {
                 uint32_t bestId = bestIds[t];
-                if (bestId != 0 && bestId != prevId && bestId < vocab.size()) {
-                    const std::string &tok = vocab[bestId];
+                if (bestId != 0 && bestId != prevId && bestId < model.vocabCount) {
+                    std::string tok = model.GetVocabToken(bestId);
                     outLine.text += tok;
                     CharSpan sp;
                     sp.cp = Utf8FirstCodepoint(tok);
