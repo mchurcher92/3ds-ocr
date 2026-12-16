@@ -1,9 +1,15 @@
 #include "offline_dict.hpp"
 
+#ifdef __3DS__
+#include <3ds.h>
+#include "csvc.h"
+#endif
+
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <new>
 #include <unordered_set>
 #include <zlib.h>
 
@@ -945,27 +951,64 @@ bool DictionaryEngine::Open(const char *jmdictPath, const char *kanjidicPath, st
     keyBlobFileOff_ = sparseFileOff_ + sparseBytes;
     blockOffTableFileOff_ = keyBlobFileOff_ + keyBlobBytes_;
 
-    std::vector<uint8_t> sparseBuf(sparseBytes);
-    if (!jmdictFile_.ReadExact(sparseBuf.data(), sparseBytes)) {
-        jmdictFile_.Close();
+    uint32_t offsBytePos = (sparseBytes + 3u) & ~3u;
+    uint32_t totalBytes = offsBytePos + numSparse * 4u;
+    uint8_t *base = nullptr;
+
+#ifdef __3DS__
+    uint32_t allocSz = (totalBytes + 0xFFFu) & ~0xFFFu;
+    u32 outAddr = 0;
+    bool mapped = false;
+    const MemOp regs[2] = {
+        (MemOp)(MEMOP_ALLOC | MEMREGION_APPLICATION),
+        (MemOp)(MEMOP_ALLOC | MEMREGION_SYSTEM)
+    };
+    const MemPerm rw = (MemPerm)(MEMPERM_READ | MEMPERM_WRITE);
+    for (int r = 0; r < 2 && !mapped; ++r) {
+        if (R_SUCCEEDED(svcControlMemoryUnsafe(&outAddr, 0x07430000u, allocSz, regs[r], rw)) && outAddr) {
+            mapped = true;
+            break;
+        }
+        for (u32 va = 0x07460000u; va <= 0x07EC0000u; va += 0x40000u) {
+            if (R_SUCCEEDED(svcControlMemoryUnsafe(&outAddr, va, allocSz, regs[r], rw)) && outAddr) {
+                mapped = true;
+                break;
+            }
+        }
+    }
+    if (mapped) {
+        sparseMem_ = (uint8_t *)(uintptr_t)outAddr;
+        sparseMemAllocSz_ = allocSz;
+        base = sparseMem_;
+    }
+#endif
+
+    if (!base) {
+        sparseFallback_.resize(totalBytes);
+        base = sparseFallback_.data();
+    }
+
+    if (!jmdictFile_.ReadExact(base, sparseBytes)) {
+        Close();
         err = "Failed to read JMdict sparse index";
         return false;
     }
-    sparseKeys_.reserve(numSparse);
+
+    uint32_t *offs = (uint32_t *)(base + offsBytePos);
+    uint32_t count = 0;
     size_t sp = 0;
     for (uint32_t i = 0; i < numSparse && sp + 5 <= sparseBytes; ++i) {
-        SparseKey sk;
-        sk.keyOff = RdU32(sparseBuf.data() + sp);
-        uint8_t kl = sparseBuf[sp + 4];
-        sp += 5;
-        if (sp + kl > sparseBytes) break;
-        sk.key.assign((const char *)(sparseBuf.data() + sp), kl);
-        sp += kl;
-        sparseKeys_.push_back(std::move(sk));
+        uint8_t kl = base[sp + 4];
+        if (sp + 5 + kl > sparseBytes) break;
+        offs[count++] = (uint32_t)sp;
+        sp += 5 + kl;
     }
+    sparseBlob_ = base;
+    sparseOffs_ = offs;
+    sparseCount_ = count;
 
-    cache_.resize(16);
-    keyCache_.resize(16);
+    cache_.resize(4);
+    keyCache_.resize(4);
 
     if (kanjiFile_.OpenRead(kanjidicPath)) {
         uint8_t khdr[16];
@@ -1004,7 +1047,18 @@ bool DictionaryEngine::OpenKanjiOnly(const char *kanjidicPath, std::string &err)
 void DictionaryEngine::Close() {
     jmdictFile_.Close();
     kanjiFile_.Close();
-    sparseKeys_.clear();
+#ifdef __3DS__
+    if (sparseMem_ && sparseMemAllocSz_) {
+        svcControlMemoryUnsafe(nullptr, (u32)(uintptr_t)sparseMem_, sparseMemAllocSz_, MEMOP_FREE, (MemPerm)0);
+    }
+#endif
+    sparseMem_ = nullptr;
+    sparseMemAllocSz_ = 0;
+    sparseFallback_.clear();
+    sparseFallback_.shrink_to_fit();
+    sparseBlob_ = nullptr;
+    sparseOffs_ = nullptr;
+    sparseCount_ = 0;
     cache_.clear();
     keyCache_.clear();
     userEntries_.clear();
@@ -1237,20 +1291,25 @@ bool DictionaryEngine::LookupSurface(const std::string &surface, std::vector<Dic
         }
     }
 
-    if (added >= maxResults || !jmdictFile_.IsOpen() || sparseKeys_.empty()) {
+    if (added >= maxResults || !jmdictFile_.IsOpen() || sparseCount_ == 0 || !sparseBlob_ || !sparseOffs_) {
         return added > 0;
     }
 
-    // Binary search sparseKeys_ for largest index i where sparseKeys_[i].key <= surface
-    size_t lo = 0, hi = sparseKeys_.size();
+    // Binary search sparse index for largest index i where key <= surface
+    size_t lo = 0, hi = sparseCount_;
     while (lo + 1 < hi) {
         size_t mid = lo + (hi - lo) / 2;
-        if (sparseKeys_[mid].key <= surface) lo = mid;
+        uint32_t off = sparseOffs_[mid];
+        uint8_t kl = sparseBlob_[off + 4];
+        const char *kp = (const char *)(sparseBlob_ + off + 5);
+        size_t cmpLen = (kl < surface.size()) ? (size_t)kl : surface.size();
+        int cmp = std::memcmp(kp, surface.data(), cmpLen);
+        if (cmp < 0 || (cmp == 0 && kl <= surface.size())) lo = mid;
         else hi = mid;
     }
 
-    uint32_t startOff = sparseKeys_[lo].keyOff;
-    uint32_t endOff = (lo + 1 < sparseKeys_.size()) ? sparseKeys_[lo + 1].keyOff : keyBlobBytes_;
+    uint32_t startOff = RdU32(sparseBlob_ + sparseOffs_[lo]);
+    uint32_t endOff = (lo + 1 < sparseCount_) ? RdU32(sparseBlob_ + sparseOffs_[lo + 1]) : keyBlobBytes_;
     if (endOff <= startOff || endOff - startOff > 65536) return false;
 
     const std::vector<uint8_t> *chunkPtr = nullptr;

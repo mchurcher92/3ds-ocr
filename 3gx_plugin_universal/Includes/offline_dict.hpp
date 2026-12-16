@@ -44,6 +44,11 @@ struct KanjiDetails {
 
 class DictionaryEngine {
 public:
+    DictionaryEngine() = default;
+    ~DictionaryEngine() { Close(); }
+    DictionaryEngine(const DictionaryEngine &) = delete;
+    DictionaryEngine &operator=(const DictionaryEngine &) = delete;
+
     bool Open(const char *jmdictPath, const char *kanjidicPath, std::string &err);
     bool OpenKanjiOnly(const char *kanjidicPath, std::string &err);
     void Close();
@@ -71,11 +76,6 @@ public:
     bool LookupKanjiDetails(uint32_t cp, KanjiDetails &outDetails);
 
 private:
-    struct SparseKey {
-        uint32_t keyOff;
-        std::string key;
-    };
-
     struct BlockCacheSlot {
         uint32_t blockId{0xFFFFFFFFu};
         uint32_t stamp{0};
@@ -89,7 +89,12 @@ private:
     uint64_t keyBlobFileOff_{0};
     uint32_t keyBlobBytes_{0};
     uint64_t blockOffTableFileOff_{0};
-    std::vector<SparseKey> sparseKeys_;
+    uint8_t *sparseMem_{nullptr};
+    uint32_t sparseMemAllocSz_{0};
+    std::vector<uint8_t> sparseFallback_;
+    const uint8_t *sparseBlob_{nullptr};
+    const uint32_t *sparseOffs_{nullptr};
+    uint32_t sparseCount_{0};
     std::vector<BlockCacheSlot> cache_;
     std::vector<BlockCacheSlot> keyCache_;
     uint32_t cacheStamp_{0};
