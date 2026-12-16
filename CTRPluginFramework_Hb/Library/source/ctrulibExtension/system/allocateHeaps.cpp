@@ -53,5 +53,28 @@ namespace CTRPluginFramework
         // Set up newlib heap
         fake_heap_start = reinterpret_cast<char*>(__ctru_heap);
         fake_heap_end = fake_heap_start + __ctru_heap_size;
+
+        // On 2MiB Universal builds (__ctru_heap_size < 1 MiB), expand newlib heap in SYSTEM RAM
+        // (skip O3DS Mode3 extended-memory games where SYSTEM RAM is tight).
+        if (__ctru_heap_size < 0x100000)
+        {
+            const u8 appMemType = *(const volatile u8 *)0x1FF80030;
+            if (appMemType != 2 && appMemType != 3)
+            {
+                static const u32 kExtSizes[] = { 0x200000, 0x180000, 0x100000 };
+                for (u32 extSize : kExtSizes)
+                {
+                    u32 extHeap = 0;
+                    if (R_SUCCEEDED(svcControlMemoryUnsafe(&extHeap, 0x07D00000, extSize,
+                            (MemOp)(MEMOP_REGION_SYSTEM | MEMOP_ALLOC),
+                            (MemPerm)(MEMPERM_READ | MEMPERM_WRITE))) && extHeap != 0)
+                    {
+                        fake_heap_start = reinterpret_cast<char*>(extHeap);
+                        fake_heap_end = fake_heap_start + extSize;
+                        break;
+                    }
+                }
+            }
+        }
     }
 }
