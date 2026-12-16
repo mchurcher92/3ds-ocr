@@ -2375,20 +2375,43 @@ static void RunConv2D(
         const int nPairs = kPad / 2;
         const int totalIn = cin * inHW;
 
+        struct ScopedArenaS16 {
+            DetScratch *ds{nullptr};
+            int16_t *ptr{nullptr};
+            bool fromArena{false};
+            std::vector<int16_t> fallback;
+            int16_t *Alloc(DetScratch *scratch, size_t count, bool zeroInit) {
+                if (scratch && scratch->arenaBase) {
+                    ds = scratch;
+                    ptr = (int16_t *)ds->AllocBytes(count * sizeof(int16_t), fromArena);
+                    if (zeroInit && count > 0) std::memset(ptr, 0, count * sizeof(int16_t));
+                    return ptr;
+                }
+                if (zeroInit) fallback.assign(count, 0);
+                else fallback.resize(count);
+                return fallback.data();
+            }
+            ~ScopedArenaS16() {
+                if (ds && ptr) ds->FreeBytes(ptr, fromArena);
+            }
+        };
+
         float maxAbs = ComputeMaxAbs(in, totalIn, effCore);
         const float xScale = maxAbs / 2048.0f;
         const float invXScale = 2048.0f / maxAbs;
-        std::vector<int16_t> inQ((size_t)totalIn);
-        QuantizeFlatToS16(in, inQ.data(), totalIn, invXScale, effCore);
+        ScopedArenaS16 inQBuf;
+        int16_t *inQData = inQBuf.Alloc(detScratch, (size_t)totalIn, false);
+        QuantizeFlatToS16(in, inQData, totalIn, invXScale, effCore);
 
 #ifdef __3DS__
         if (effCore >= 0 && hout < 4 && cout >= 8 && (size_t)cout * (size_t)outHW * (size_t)kDim >= 65536) {
-            std::vector<int16_t> fullCol((size_t)outHW * kPad, 0);
+            ScopedArenaS16 fullColBuf;
+            int16_t *fullColData = fullColBuf.Alloc(detScratch, (size_t)outHW * kPad, true);
             const int kPerC = kh * kw;
             for (int oy = 0; oy < hout; ++oy) {
                 const int iy0 = oy * sh - ph;
                 for (int ci = 0; ci < cin; ++ci) {
-                    const int16_t *inC = inQ.data() + (size_t)ci * inHW;
+                    const int16_t *inC = inQData + (size_t)ci * inHW;
                     const int dstBase = ci * kPerC;
                     for (int ky = 0; ky < kh; ++ky) {
                         const int iy = iy0 + ky;
@@ -2397,7 +2420,7 @@ static void RunConv2D(
                         const int dstOff = dstBase + ky * kw;
                         for (int ox = 0; ox < wout; ++ox) {
                             const int ix0 = ox * sw - pw;
-                            int16_t *dst = fullCol.data() + ((size_t)oy * wout + ox) * kPad + dstOff;
+                            int16_t *dst = fullColData + ((size_t)oy * wout + ox) * kPad + dstOff;
                             for (int kx = 0; kx < kw; ++kx) {
                                 const int ix = ix0 + kx;
                                 if (ix >= 0 && ix < win) dst[kx] = inRow[ix];
@@ -2408,7 +2431,7 @@ static void RunConv2D(
             }
             std::atomic<int> nextCo(0);
             Im2ColCoArgs coArgs{
-                fullCol.data(),
+                fullColData,
                 (outLayout == LAY_F32_CHW) ? out : nullptr,
                 (outLayout == LAY_S16_CHW) ? outS16 : nullptr,
                 scales, bias, wq, wq16,
@@ -2427,9 +2450,10 @@ static void RunConv2D(
         }
 #endif
 
-        std::vector<int16_t> wAll((size_t)cout * kPad, 0);
+        ScopedArenaS16 wAllBuf;
+        int16_t *wAllData = wAllBuf.Alloc(detScratch, (size_t)cout * kPad, true);
         for (int co = 0; co < cout; ++co) {
-            int16_t *dstW = wAll.data() + (size_t)co * kPad;
+            int16_t *dstW = wAllData + (size_t)co * kPad;
             if (wq16) {
                 std::memcpy(dstW, wq16 + (size_t)co * kDim, (size_t)kDim * sizeof(int16_t));
             } else {
@@ -2439,10 +2463,10 @@ static void RunConv2D(
         }
 
         Im2ColConvArgs mainArgs{
-            inQ.data(),
+            inQData,
             (outLayout == LAY_F32_CHW) ? out : nullptr,
             (outLayout == LAY_S16_CHW) ? outS16 : nullptr,
-            scales, bias, wAll.data(),
+            scales, bias, wAllData,
             cin, hin, win, cout, hout, wout, inHW, outHW,
             kh, kw, sh, sw, ph, pw,
             kDim, kPad, nPairs,
