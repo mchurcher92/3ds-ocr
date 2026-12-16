@@ -1256,7 +1256,6 @@ static bool RunInstallPack(const ReleaseInfo &rel, const char *variant,
         std::string lMsg;
         if (EnableLumaPluginLoader(lMsg)) {
             LogLine("\x1b[32m", "[OK] " + lMsg);
-            LogLine("\x1b[33m", "NOTE: Reboot 3DS once for Luma Plugin Loader.");
         } else {
             LogLine("\x1b[33m", "Enable Plugin Loader in Rosalina (L+Down+Select).");
         }

@@ -31,7 +31,7 @@ Real-time dual-screen Japanese OCR, dictionary lookup, AI/neural translation, an
 ## 1. 3DS Installation & Updates
 
 ### Option A: FBI QR Code / 3DS OCR Installer (Recommended)
-1. Enable **Game Patching** and **Plugin Loader** in Luma3DS (`Select` on boot) — or let the installer enable it for you.
+1. Enable **Plugin Loader** in Luma3DS (`L + Down + Select` in Rosalina) — or let the installer enable it for you.
 2. Open **FBI** on your 3DS → **Remote Install** → **Scan QR Code** and scan the installer QR code below *(or download `3ds-ocr-installer.3dsx` / `.cia` from [GitHub Releases](https://github.com/mchurcher92/3ds-ocr/releases))*:
 
 ![FBI QR Code for 3DS OCR Installer](installer/fbi_qr_installer.png)
@@ -40,7 +40,7 @@ Real-time dual-screen Japanese OCR, dictionary lookup, AI/neural translation, an
    - **Universal (Recommended):** Auto-detects New 3DS, Old 3DS, and Mode 3 extended-memory games (`default_universal.3gx` + `ocr_payload_universal.bin` + offline assets).
    - **N3DS Offline:** Dedicated New 3DS build (`default_n3ds_offline.3gx` + `ocr_payload_n3ds_offline.bin` + offline assets).
    - **Slim (Online Only):** Minimal headless `.3gx` for PC Server mode only.
-4. All downloads are SHA-256 verified against `SHA256SUMS.txt`. Reboot once if the installer newly enabled Luma3DS Plugin Loader.
+4. All downloads are SHA-256 verified against `SHA256SUMS.txt`.
 
 ### Option B: In-Plugin OTA Updates & Hot-Reload
 Once installed, you can update without removing your SD card:
