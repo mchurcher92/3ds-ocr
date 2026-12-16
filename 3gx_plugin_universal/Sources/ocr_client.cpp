@@ -2178,8 +2178,12 @@ namespace CTRPluginFramework
             };
 
             // Strategies 1-3: Outside plugin heap using dynamic free VA scan (avoiding 10 MiB plugin block)
+            // On Old 3DS, cap at SOC_BUFFER_SIZE (288 KiB) so MEMOP_REGION_SYSTEM keeps ~736 KiB free
+            // for session screen/kanji buffers in standard 64 MiB titles (e.g. Pokemon Y).
+            const bool isN3ds = OCR_IsNew3DS();
             const u32 svcSizes[3] = { SOC_BUFFER_SIZE_XL, SOC_BUFFER_SIZE_LARGE, SOC_BUFFER_SIZE };
-            for (int si = 0; si < 3 && !s_socInitialized && socRes != static_cast<Result>(0xC8A0700B); ++si) {
+            const int svcStart = isN3ds ? 0 : 2;
+            for (int si = svcStart; si < 3 && !s_socInitialized && socRes != static_cast<Result>(0xC8A0700B); ++si) {
                 u32 sz = svcSizes[si];
                 trySocControlMem(OCR_FindFreeVa(sz), MEMOP_REGION_APP, sz);
                 trySocControlMem(OCR_FindFreeVa(sz), MEMOP_REGION_SYSTEM, sz);
@@ -2189,7 +2193,8 @@ namespace CTRPluginFramework
             if (!s_socInitialized && socRes != static_cast<Result>(0xC8A0700B)) {
                 Result mapRes = 0;
                 const u32 heapSizes[2] = { SOC_BUFFER_SIZE_LARGE, SOC_BUFFER_SIZE };
-                for (int hi = 0; hi < 2 && !s_socInitialized && socRes != static_cast<Result>(0xC8A0700B); ++hi) {
+                const int heapStart = isN3ds ? 0 : 1;
+                for (int hi = heapStart; hi < 2 && !s_socInitialized && socRes != static_cast<Result>(0xC8A0700B); ++hi) {
                     u32 sz = heapSizes[hi];
                     void *heapSocBuf = memalign(0x1000, sz);
                     if (heapSocBuf) {
