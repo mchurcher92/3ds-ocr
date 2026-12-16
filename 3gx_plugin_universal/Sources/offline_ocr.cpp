@@ -2865,16 +2865,41 @@ bool LoadModel(const char *modelPath, LoadedModel &outModel, std::string &err, b
         }
         uint32_t *offs = (uint32_t *)outModel.vocabBuf.data();
         uint32_t cursor = offsBytes;
+        uint8_t ioBuf[4096];
+        size_t ioPos = 0, ioLen = 0;
+        uint64_t fReadPos = pos;
+        auto readBuf = [&](void *dst, size_t n) -> bool {
+            uint8_t *out = (uint8_t *)dst;
+            size_t rem = n;
+            while (rem > 0) {
+                if (ioPos == ioLen) {
+                    if (fReadPos >= fsz) return false;
+                    size_t take = (size_t)std::min<uint64_t>(sizeof(ioBuf), fsz - fReadPos);
+                    if (!f.ReadExact(ioBuf, take)) return false;
+                    fReadPos += take;
+                    ioPos = 0;
+                    ioLen = take;
+                }
+                size_t avail = ioLen - ioPos;
+                size_t copyN = (rem < avail) ? rem : avail;
+                std::memcpy(out, ioBuf + ioPos, copyN);
+                ioPos += copyN;
+                out += copyN;
+                rem -= copyN;
+            }
+            return true;
+        };
+
         char sbuf[64];
         for (uint32_t i = 0; i < vocabSz; ++i) {
             uint8_t slen = 0;
-            if (!f.ReadExact(&slen, 1) || slen > sizeof(sbuf)) {
+            if (!readBuf(&slen, 1) || slen > sizeof(sbuf)) {
                 f.Close();
                 outModel.vocabBuf.Clear();
                 err = "Truncated vocab";
                 return false;
             }
-            if (slen > 0 && !f.ReadExact(sbuf, slen)) {
+            if (slen > 0 && !readBuf(sbuf, slen)) {
                 f.Close();
                 outModel.vocabBuf.Clear();
                 err = "Truncated vocab str";
@@ -2902,7 +2927,7 @@ bool LoadModel(const char *modelPath, LoadedModel &outModel, std::string &err, b
                 return false;
             }
             outModel.actOutScales.resize(outModel.numOps);
-            if (scBytes > 0 && !f.ReadExact(outModel.actOutScales.data(), (size_t)scBytes)) {
+            if (scBytes > 0 && !readBuf(outModel.actOutScales.data(), (size_t)scBytes)) {
                 f.Close();
                 err = "Failed reading activation scales";
                 return false;
