@@ -5169,8 +5169,9 @@ bool RunWord(const uint8_t *rgb, int imgW, int imgH, int clickX, int clickY,
     int y1 = 0, y2 = 0;
     TightenBandY(rgb, imgW, imgH, searchX1, searchX2, clickY, 16, y1, y2);
 
-#ifdef OFFLINE_O3DS_BUILD
-    const int kWordMaxW = 192;
+#ifdef __3DS__
+    const bool isO3ds = (*(const volatile uint8_t *)0x1FF80030 < 6);
+    const int kWordMaxW = isO3ds ? 192 : 224;
 #else
     const int kWordMaxW = 224;
 #endif
@@ -5396,8 +5397,9 @@ bool RunRegion(const uint8_t *rgb, int imgW, int imgH,
     }
 
     RecScratch scratch;
-#ifdef OFFLINE_O3DS_BUILD
-    const int kRegMaxW = 192;
+#ifdef __3DS__
+    const bool isO3ds = (*(const volatile uint8_t *)0x1FF80030 < 6);
+    const int kRegMaxW = isO3ds ? 192 : 256;
 #else
     const int kRegMaxW = 256;
 #endif

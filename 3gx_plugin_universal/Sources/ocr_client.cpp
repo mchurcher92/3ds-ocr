@@ -5890,7 +5890,7 @@ namespace CTRPluginFramework
         bgOcr.fullScreenDone[1].store(false, std::memory_order_relaxed);
         ThreadEx *bgOcrThread = nullptr;
         bool bgOcrStarted = false;
-        if (offlineMode) {
+        if (offlineMode && OCR_IsNew3DS()) {
             bgOcr.model = &offlineModel;
             bgOcr.topRgb = s_top_rgb;
             bgOcr.botRgb = s_bot_rgb;
@@ -6276,7 +6276,124 @@ namespace CTRPluginFramework
                     }
 
                     if (offlineMode) {
-                        // Check cached OCR lines first for instant 0-ms lookup
+                        auto stitchFromCached = [&](size_t startIdx) -> std::string {
+                            const auto &lines = cachedOfflineLines[curScreen];
+                            if (startIdx >= lines.size() || lines[startIdx].text.empty()) return "";
+                            std::vector<bool> used(lines.size(), false);
+                            used[startIdx] = true;
+                            std::string out = lines[startIdx].text;
+
+                            int rowY1 = lines[startIdx].cropY1;
+                            int rowY2 = lines[startIdx].cropY2;
+                            int rowH = std::max(8, rowY2 - rowY1);
+                            int curTailX2 = lines[startIdx].cropX2;
+                            int rowLeftX1 = lines[startIdx].cropX1;
+                            for (const auto &cl : lines) {
+                                if (std::abs(cl.cropY1 - rowY1) <= 6) {
+                                    rowLeftX1 = std::min(rowLeftX1, cl.cropX1);
+                                }
+                            }
+
+                            int curTailX1 = lines[startIdx].cropX1;
+                            auto chainRow = [&](int curY1, int &tailX1, int &tailX2, int &curY2) {
+                                while (true) {
+                                    int bestX1 = 999999;
+                                    size_t bestJ = lines.size();
+                                    for (size_t j = 0; j < lines.size(); ++j) {
+                                        if (!used[j] && !lines[j].text.empty() &&
+                                            std::abs(lines[j].cropY1 - curY1) <= 6 &&
+                                            lines[j].cropX1 >= tailX1 - 2 &&
+                                            lines[j].cropX2 > tailX2 + 4 &&
+                                            lines[j].cropX1 <= tailX2 + 24 &&
+                                            lines[j].cropX1 < bestX1) {
+                                            bestX1 = lines[j].cropX1;
+                                            bestJ = j;
+                                        }
+                                    }
+                                    if (bestJ >= lines.size()) break;
+                                    used[bestJ] = true;
+                                    const auto &nx = lines[bestJ];
+                                    if (nx.cropX1 >= tailX2 - 4 || nx.chars.empty()) {
+                                        out += nx.text;
+                                    } else {
+                                        float nxW = (float)std::max(1, nx.cropX2 - nx.cropX1);
+                                        for (const auto &cs : nx.chars) {
+                                            float cx = (float)nx.cropX1 + 0.5f * (cs.xStartRatio + cs.xEndRatio) * nxW;
+                                            if (cx > (float)tailX2 - 1.0f) {
+                                                uint32_t cp = cs.cp;
+                                                if (cp < 0x80) { out.push_back((char)cp); }
+                                                else if (cp < 0x800) {
+                                                    out.push_back((char)(0xC0 | (cp >> 6)));
+                                                    out.push_back((char)(0x80 | (cp & 0x3F)));
+                                                } else if (cp < 0x10000) {
+                                                    out.push_back((char)(0xE0 | (cp >> 12)));
+                                                    out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+                                                    out.push_back((char)(0x80 | (cp & 0x3F)));
+                                                } else {
+                                                    out.push_back((char)(0xF0 | (cp >> 18)));
+                                                    out.push_back((char)(0x80 | ((cp >> 12) & 0x3F)));
+                                                    out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+                                                    out.push_back((char)(0x80 | (cp & 0x3F)));
+                                                }
+                                            }
+                                        }
+                                    }
+                                    tailX1 = nx.cropX1;
+                                    tailX2 = nx.cropX2;
+                                    curY2 = std::max(curY2, nx.cropY2);
+                                }
+                            };
+
+                            chainRow(rowY1, curTailX1, curTailX2, rowY2);
+
+                            while (true) {
+                                int maxNextY1 = rowY2 + std::max(14, (int)(rowH * 1.25f));
+                                int maxNextX1 = std::max(rowLeftX1 + 48, curTailX2);
+                                int bestNextY1 = 999999;
+                                for (size_t j = 0; j < lines.size(); ++j) {
+                                    if (used[j] || lines[j].text.empty()) continue;
+                                    int nh = std::max(1, lines[j].cropY2 - lines[j].cropY1);
+                                    if (lines[j].cropY1 >= rowY2 - 4 &&
+                                        lines[j].cropY1 <= maxNextY1 &&
+                                        nh >= rowH / 2 && nh <= rowH * 2 &&
+                                        lines[j].cropX1 >= rowLeftX1 - 32 &&
+                                        lines[j].cropX1 <= maxNextX1) {
+                                        bestNextY1 = std::min(bestNextY1, lines[j].cropY1);
+                                    }
+                                }
+                                if (bestNextY1 >= 999999) break;
+
+                                int bestNextX1 = 999999;
+                                size_t nextIdx = lines.size();
+                                for (size_t j = 0; j < lines.size(); ++j) {
+                                    if (used[j] || lines[j].text.empty()) continue;
+                                    int nh = std::max(1, lines[j].cropY2 - lines[j].cropY1);
+                                    if (lines[j].cropY1 >= rowY2 - 4 &&
+                                        lines[j].cropY1 <= bestNextY1 + 6 &&
+                                        nh >= rowH / 2 && nh <= rowH * 2 &&
+                                        lines[j].cropX1 >= rowLeftX1 - 32 &&
+                                        lines[j].cropX1 <= maxNextX1 &&
+                                        lines[j].cropX1 < bestNextX1) {
+                                        bestNextX1 = lines[j].cropX1;
+                                        nextIdx = j;
+                                    }
+                                }
+                                if (nextIdx >= lines.size()) break;
+
+                                used[nextIdx] = true;
+                                out += lines[nextIdx].text;
+                                rowY1 = lines[nextIdx].cropY1;
+                                rowY2 = lines[nextIdx].cropY2;
+                                rowH = std::max(8, rowY2 - rowY1);
+                                curTailX1 = lines[nextIdx].cropX1;
+                                curTailX2 = lines[nextIdx].cropX2;
+                                rowLeftX1 = std::min(rowLeftX1, lines[nextIdx].cropX1);
+                                chainRow(rowY1, curTailX1, curTailX2, rowY2);
+                            }
+                            return out;
+                        };
+
+                        // Check cached OCR lines first for instant 0-ms lookup (prefer widest matching box)
                         OfflineOcr::OcrLine hitCopy;
                         std::string stitchedText;
                         bool foundCached = false;
@@ -6284,101 +6401,23 @@ namespace CTRPluginFramework
                             Lock lock(bgOcr.cacheMutex);
                             const auto &lines = cachedOfflineLines[curScreen];
                             size_t hitIdx = 0;
+                            int bestW = -1;
                             for (size_t i = 0; i < lines.size(); ++i) {
                                 const auto &cl = lines[i];
-                                if (curX >= cl.cropX1 && curX <= cl.cropX2 &&
+                                if (!cl.text.empty() &&
+                                    curX >= cl.cropX1 && curX <= cl.cropX2 &&
                                     curY >= cl.cropY1 - 3 && curY <= cl.cropY2 + 3) {
-                                    hitCopy = cl;
-                                    hitIdx = i;
-                                    foundCached = true;
-                                    break;
+                                    int w = cl.cropX2 - cl.cropX1;
+                                    if (w > bestW) {
+                                        bestW = w;
+                                        hitCopy = cl;
+                                        hitIdx = i;
+                                        foundCached = true;
+                                    }
                                 }
                             }
                             if (foundCached && !hitCopy.text.empty()) {
-                                std::vector<bool> used(lines.size(), false);
-                                used[hitIdx] = true;
-                                stitchedText = hitCopy.text;
-
-                                int rowY1 = hitCopy.cropY1;
-                                int rowY2 = hitCopy.cropY2;
-                                int rowH = std::max(8, rowY2 - rowY1);
-                                int curTailX2 = hitCopy.cropX2;
-                                int rowLeftX1 = hitCopy.cropX1;
-                                for (const auto &cl : lines) {
-                                    if (std::abs(cl.cropY1 - rowY1) <= 6) {
-                                        rowLeftX1 = std::min(rowLeftX1, cl.cropX1);
-                                    }
-                                }
-
-                                // 1. Chain all adjacent right-hand boxes on the current row, then wrap across
-                                //    all consecutive lines in the same paragraph block (uncapped).
-                                auto chainRow = [&](int curY1, int &tailX2, int &curY2) {
-                                    while (true) {
-                                        int bestX1 = 999999;
-                                        size_t bestJ = lines.size();
-                                        for (size_t j = 0; j < lines.size(); ++j) {
-                                            if (!used[j] && !lines[j].text.empty() &&
-                                                std::abs(lines[j].cropY1 - curY1) <= 6 &&
-                                                lines[j].cropX1 >= tailX2 - 8 &&
-                                                lines[j].cropX1 <= tailX2 + 24 &&
-                                                lines[j].cropX1 < bestX1) {
-                                                bestX1 = lines[j].cropX1;
-                                                bestJ = j;
-                                            }
-                                        }
-                                        if (bestJ >= lines.size()) break;
-                                        used[bestJ] = true;
-                                        stitchedText += lines[bestJ].text;
-                                        tailX2 = lines[bestJ].cropX2;
-                                        curY2 = std::max(curY2, lines[bestJ].cropY2);
-                                    }
-                                };
-
-                                chainRow(rowY1, curTailX2, rowY2);
-
-                                while (true) {
-                                    int maxNextY1 = rowY2 + std::max(14, (int)(rowH * 1.25f));
-                                    int maxNextX1 = std::max(rowLeftX1 + 48, curTailX2);
-                                    int bestNextY1 = 999999;
-                                    for (size_t j = 0; j < lines.size(); ++j) {
-                                        if (used[j] || lines[j].text.empty()) continue;
-                                        int nh = std::max(1, lines[j].cropY2 - lines[j].cropY1);
-                                        if (lines[j].cropY1 >= rowY2 - 4 &&
-                                            lines[j].cropY1 <= maxNextY1 &&
-                                            nh >= rowH / 2 && nh <= rowH * 2 &&
-                                            lines[j].cropX1 >= rowLeftX1 - 32 &&
-                                            lines[j].cropX1 <= maxNextX1) {
-                                            bestNextY1 = std::min(bestNextY1, lines[j].cropY1);
-                                        }
-                                    }
-                                    if (bestNextY1 >= 999999) break;
-
-                                    int bestNextX1 = 999999;
-                                    size_t nextIdx = lines.size();
-                                    for (size_t j = 0; j < lines.size(); ++j) {
-                                        if (used[j] || lines[j].text.empty()) continue;
-                                        int nh = std::max(1, lines[j].cropY2 - lines[j].cropY1);
-                                        if (lines[j].cropY1 >= rowY2 - 4 &&
-                                            lines[j].cropY1 <= bestNextY1 + 6 &&
-                                            nh >= rowH / 2 && nh <= rowH * 2 &&
-                                            lines[j].cropX1 >= rowLeftX1 - 32 &&
-                                            lines[j].cropX1 <= maxNextX1 &&
-                                            lines[j].cropX1 < bestNextX1) {
-                                            bestNextX1 = lines[j].cropX1;
-                                            nextIdx = j;
-                                        }
-                                    }
-                                    if (nextIdx >= lines.size()) break;
-
-                                    used[nextIdx] = true;
-                                    stitchedText += lines[nextIdx].text;
-                                    rowY1 = lines[nextIdx].cropY1;
-                                    rowY2 = lines[nextIdx].cropY2;
-                                    rowH = std::max(8, rowY2 - rowY1);
-                                    curTailX2 = lines[nextIdx].cropX2;
-                                    rowLeftX1 = std::min(rowLeftX1, lines[nextIdx].cropX1);
-                                    chainRow(rowY1, curTailX2, rowY2);
-                                }
+                                stitchedText = stitchFromCached(hitIdx);
                             }
                         }
 
@@ -6403,10 +6442,10 @@ namespace CTRPluginFramework
                             continue;
                         }
 
-                        PauseBgOcr();
-                        if (!EnsureOfflineModelLoaded()) { ResumeBgOcr(); continue; }
-                        popupBundle = PopupBundle();
                         DrawOfflineBusyBar("Running Offline OCR...");
+                        PauseBgOcr();
+                        if (!EnsureOfflineModelLoaded()) { RestoreOfflineBusyBar(); ResumeBgOcr(); continue; }
+                        popupBundle = PopupBundle();
                         const int srcW = (curScreen == SCREEN_ID_TOP) ? TOP_WIDTH : BOT_WIDTH;
                         const int srcH = (curScreen == SCREEN_ID_TOP) ? TOP_HEIGHT : BOT_HEIGHT;
                         OfflineOcr::OcrLine line;
@@ -6429,15 +6468,27 @@ namespace CTRPluginFramework
                                 cs.xStartRatio = std::min(1.0f, cs.xStartRatio * unpadScale);
                                 cs.xEndRatio = std::min(1.0f, cs.xEndRatio * unpadScale);
                             }
+                            std::string wordText;
                             {
                                 Lock lock(bgOcr.cacheMutex);
-                                cachedOfflineLines[curScreen].push_back(std::move(cachedCopy));
+                                auto &lines = cachedOfflineLines[curScreen];
+                                lines.erase(
+                                    std::remove_if(lines.begin(), lines.end(), [&](const OfflineOcr::OcrLine &cl) {
+                                        return std::abs(cl.cropY1 - cachedCopy.cropY1) <= 6 &&
+                                               cl.cropX1 >= cachedCopy.cropX1 - 2 &&
+                                               cl.cropX2 <= cachedCopy.cropX2 + 2;
+                                    }),
+                                    lines.end());
+                                size_t newIdx = lines.size();
+                                lines.push_back(std::move(cachedCopy));
+                                wordText = stitchFromCached(newIdx);
                             }
+                            if (wordText.empty()) wordText = line.text;
 
                             u64 td0 = svcGetSystemTick();
-                            offlineDict.LookupWordAt(line.text, charIdx, dictEnts, OCR_IsLookupSnapToWord());
+                            offlineDict.LookupWordAt(wordText, charIdx, dictEnts, OCR_IsLookupSnapToWord());
                             if (curScreen == SCREEN_ID_BOTTOM) RestoreOfflineBusyBar();
-                            ShowOfflineEntries(dictEnts, line.text, curScreen, curX, curY, "", 0);
+                            ShowOfflineEntries(dictEnts, wordText, curScreen, curX, curY, "", 0);
                         } else {
                             RestoreOfflineBusyBar();
                             ShowOfflineEntries(dictEnts, ok ? "" : oErr, curScreen, curX, curY,
