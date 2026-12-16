@@ -1685,23 +1685,28 @@ static bool HttpsRequestKeepAlive(HttpsSession &sess, const std::string &host, u
     if (contentType && *contentType) req += std::string("Content-Type: ") + contentType + "\r\n";
     if (std::strcmp(method, "POST") == 0) req += "Content-Length: " + std::to_string(body.size()) + "\r\n";
     req += "\r\n";
-    if (!body.empty()) req += body;
+
+    auto writeAll = [&](const char *data, size_t len) -> bool {
+        size_t sent = 0;
+        while (sent < len) {
+            int w = mbedtls_ssl_write(&sess.ssl, (const unsigned char *)data + sent, len - sent);
+            if (w <= 0) {
+                if (w == MBEDTLS_ERR_SSL_WANT_READ || w == MBEDTLS_ERR_SSL_WANT_WRITE) continue;
+                return false;
+            }
+            sent += (size_t)w;
+        }
+        return true;
+    };
 
     for (int attempt = 0; attempt < 2; ++attempt) {
         if (!sess.active) {
             if (!OpenHttpsSession(sess, host, port, err)) return false;
         }
 
-        size_t sent = 0;
-        bool ioErr = false;
-        while (sent < req.size()) {
-            int w = mbedtls_ssl_write(&sess.ssl, (const unsigned char *)req.data() + sent, req.size() - sent);
-            if (w <= 0) {
-                if (w == MBEDTLS_ERR_SSL_WANT_READ || w == MBEDTLS_ERR_SSL_WANT_WRITE) continue;
-                ioErr = true;
-                break;
-            }
-            sent += (size_t)w;
+        bool ioErr = !writeAll(req.data(), req.size());
+        if (!ioErr && !body.empty()) {
+            ioErr = !writeAll(body.data(), body.size());
         }
         if (ioErr) {
             sess.Close();
@@ -2013,8 +2018,6 @@ bool PrewarmAnkiWeb(const UploadConfig &cfg, const std::atomic<bool> *cancelFlag
 static bool UploadViaAnkiWeb(const AnkiCard &card, const UploadConfig &cfg,
                              std::string &statusOut, std::string &err)
 {
-    std::string frontHtml, backHtml, tags;
-    BuildCardHtml(card, frontHtml, backHtml, tags);
     std::string deck = cfg.deckName.empty() ? "3DS OCR" : cfg.deckName;
     std::string hwPrefix = "<div style=\"font-size:28px;font-weight:bold;\">" + HtmlEscape(card.headword) + "</div>";
 
@@ -2053,22 +2056,34 @@ static bool UploadViaAnkiWeb(const AnkiCard &card, const UploadConfig &cfg,
             }
         }
 
+        std::string frontHtml, backHtml, tags;
+        BuildCardHtml(card, frontHtml, backHtml, tags);
+
+        bool isO3ds = false;
+#ifdef __3DS__
+        isO3ds = (*(const volatile uint8_t *)0x1FF80030 < 6);
+#endif
         std::vector<uint8_t> lazySmall;
         const std::vector<uint8_t> *pngPtr = &card.screenshotPngSmall;
         if (pngPtr->empty() && card.topRgb && card.botRgb) {
-            if (EncodeDualScreenJpeg(card.topRgb, card.botRgb, false, lazySmall, 78)) {
+            if (EncodeDualScreenJpeg(card.topRgb, card.botRgb, isO3ds, lazySmall, isO3ds ? 72 : 78)) {
                 pngPtr = &lazySmall;
             }
         }
         if (!pngPtr->empty()) {
             std::string b64 = Base64Encode(pngPtr->data(), pngPtr->size());
-            frontHtml += "<div style=\"margin-top:10px;\"><img src=\"data:image/jpeg;base64," +
-                         b64 + "\" style=\"max-width:100%;height:auto;border-radius:6px;\"></div>";
+            std::vector<uint8_t>().swap(lazySmall);
+            frontHtml.append("<div style=\"margin-top:10px;\"><img src=\"data:image/jpeg;base64,");
+            frontHtml.append(b64);
+            frontHtml.append("\" style=\"max-width:100%;height:auto;border-radius:6px;\"></div>");
         }
 
         int status = 0;
         std::string resp, dummyCookie;
         std::string reqBin = PbEncodeAddNoteReq(frontHtml, backHtml, tags, s_cachedNtId, s_cachedDeckId);
+        std::string().swap(frontHtml);
+        std::string().swap(backHtml);
+        std::string().swap(tags);
         if (!HttpsRequest("ankiuser.net", 443, "POST", "/svc/editor/add-or-update",
                           "application/octet-stream", s_ankiWebCookie, reqBin,
                           status, resp, dummyCookie, err)) {
@@ -2139,16 +2154,21 @@ static bool UploadViaAnkiConnect(const AnkiCard &card, const UploadConfig &cfg,
         }
     }
 
+    bool isO3ds = false;
+#ifdef __3DS__
+    isO3ds = (*(const volatile uint8_t *)0x1FF80030 < 6);
+#endif
     std::vector<uint8_t> lazyFull;
     const std::vector<uint8_t> *pngPtr = &card.screenshotPng;
     if (pngPtr->empty() && card.topRgb && card.botRgb) {
-        if (EncodeDualScreenJpeg(card.topRgb, card.botRgb, false, lazyFull, 78)) {
+        if (EncodeDualScreenJpeg(card.topRgb, card.botRgb, isO3ds, lazyFull, isO3ds ? 72 : 78)) {
             pngPtr = &lazyFull;
         }
     }
     if (!pngPtr->empty()) {
         std::string fname = card.screenshotName.empty() ? "3ds_ocr_screen.jpg" : card.screenshotName;
         std::string b64 = Base64Encode(pngPtr->data(), pngPtr->size());
+        std::vector<uint8_t>().swap(lazyFull);
         int ms = 0;
         std::string mr, mErr;
         if (HttpPlainPost(cfg.connectHost, port, BuildAnkiConnectStoreMediaJson(fname, b64), ms, mr, mErr) && ms == 200) {
