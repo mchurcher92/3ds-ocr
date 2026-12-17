@@ -20,6 +20,12 @@ struct DictEntry {
     bool found{false};
 };
 
+struct FuriganaSpan {
+    int charStart{0};
+    int charEnd{0};
+    std::string reading;
+};
+
 struct KanjiDetails {
     uint32_t cp{0};
     std::string literal;
@@ -70,6 +76,10 @@ public:
     // followed by full dictionary entries for each unique content word.
     bool GlossRegion(const std::vector<std::string> &linesUtf8,
                      std::vector<DictEntry> &outEntries);
+
+    // Annotate kanji spans in a single OCR line with hiragana furigana readings.
+    void AnnotateLineFurigana(const std::string &lineUtf8,
+                              std::vector<FuriganaSpan> &outSpans);
 
     // Kanjidic2 lookup for a single Unicode codepoint
     bool LookupKanji(uint32_t cp, DictEntry &outEntry);

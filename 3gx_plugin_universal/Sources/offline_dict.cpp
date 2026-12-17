@@ -2058,4 +2058,165 @@ bool DictionaryEngine::GlossRegion(const std::vector<std::string> &linesUtf8,
     return true;
 }
 
+static std::string ExtractCleanKanjiReading(const KanjiDetails &kd)
+{
+    auto cleanOne = [](const std::string &raw) -> std::string {
+        // Take first comma/space separated item
+        std::string item;
+        for (char ch : raw) {
+            if (ch == ',' || ch == ' ' || ch == ';') {
+                if (!item.empty()) break;
+                continue;
+            }
+            item.push_back(ch);
+        }
+        // Strip okurigana marker ('.') and prefix/suffix '-'
+        std::string stripped;
+        for (char ch : item) {
+            if (ch == '.') break;
+            if (ch == '-') continue;
+            stripped.push_back(ch);
+        }
+        return KatakanaToHiragana(stripped);
+    };
+    if (!kd.kunReadings.empty()) {
+        std::string r = cleanOne(kd.kunReadings);
+        if (!r.empty()) return r;
+    }
+    if (!kd.onReadings.empty()) {
+        std::string r = cleanOne(kd.onReadings);
+        if (!r.empty()) return r;
+    }
+    return "";
+}
+
+void DictionaryEngine::AnnotateLineFurigana(const std::string &lineUtf8,
+                                            std::vector<FuriganaSpan> &outSpans)
+{
+    outSpans.clear();
+    if (lineUtf8.empty()) return;
+
+    std::vector<uint32_t> cps = Utf8ToCps(lineUtf8);
+    bool hasAnyKanji = false;
+    for (uint32_t cp : cps) {
+        if (IsKanji(cp)) { hasAnyKanji = true; break; }
+    }
+    if (!hasAnyKanji) return;
+
+    std::vector<bool> covered(cps.size(), false);
+    auto toHiraCps = [](const std::string &s) -> std::vector<uint32_t> {
+        return Utf8ToCps(KatakanaToHiragana(s));
+    };
+
+    size_t pos = 0;
+    while (pos < cps.size()) {
+        if (!IsJapaneseChar(cps[pos])) {
+            ++pos;
+            continue;
+        }
+        size_t spanEnd = pos;
+        while (spanEnd < cps.size() && IsJapaneseChar(cps[spanEnd]) && (spanEnd - pos) < 64) {
+            ++spanEnd;
+        }
+        std::vector<SegmentedToken> tokens;
+        SegmentSpan(cps, pos, spanEnd, tokens);
+
+        for (const SegmentedToken &tok : tokens) {
+            if (tok.cpos == CPOS_UNK || tok.isParticle) continue;
+            int firstK = -1, lastK = -1;
+            for (int k = tok.start; k < tok.end; ++k) {
+                if (IsKanji(cps[k])) {
+                    if (firstK < 0) firstK = k;
+                    lastK = k;
+                }
+            }
+            if (firstK < 0) continue;
+
+            std::string rawReading = tok.entry.reading;
+            std::string rawHeadword = tok.entry.headword;
+            if (rawReading.empty()) {
+                std::vector<DictEntry> ents;
+                if (LookupWordAt(lineUtf8, tok.start, ents, false) && !ents.empty()) {
+                    rawReading = ents[0].reading;
+                    rawHeadword = ents[0].headword;
+                }
+            }
+            if (rawReading.empty()) continue;
+
+            std::vector<uint32_t> rCps = toHiraCps(rawReading);
+            // Strip matching leading kana (e.g. お話 -> はなし)
+            int leadKana = firstK - tok.start;
+            int rStart = 0;
+            for (int i = 0; i < leadKana && rStart < (int)rCps.size(); ++i) {
+                uint32_t surfH = Utf8ToCps(KatakanaToHiragana(CpsToUtf8(cps, tok.start + i, 1)))[0];
+                if (rCps[rStart] == surfH) ++rStart;
+                else break;
+            }
+
+            // Strip trailing okurigana using either surface match or headword trailing kana count
+            int rEnd = (int)rCps.size();
+            int surfTrail = tok.end - 1 - lastK;
+            bool strippedTrail = false;
+            if (surfTrail > 0 && rEnd - rStart > surfTrail) {
+                bool exact = true;
+                for (int i = 0; i < surfTrail; ++i) {
+                    uint32_t surfH = Utf8ToCps(KatakanaToHiragana(CpsToUtf8(cps, tok.end - 1 - i, 1)))[0];
+                    if (rCps[rEnd - 1 - i] != surfH) { exact = false; break; }
+                }
+                if (exact) {
+                    rEnd -= surfTrail;
+                    strippedTrail = true;
+                }
+            }
+            if (!strippedTrail && !rawHeadword.empty()) {
+                std::vector<uint32_t> hwCps = toHiraCps(rawHeadword);
+                int hwLastK = -1;
+                for (int i = 0; i < (int)hwCps.size(); ++i) {
+                    if (IsKanji(hwCps[i])) hwLastK = i;
+                }
+                int hwTrail = (hwLastK >= 0) ? ((int)hwCps.size() - 1 - hwLastK) : 0;
+                if (hwTrail > 0 && rEnd - rStart > hwTrail) {
+                    bool hwMatch = true;
+                    for (int i = 0; i < hwTrail; ++i) {
+                        if (rCps[rEnd - 1 - i] != hwCps[hwCps.size() - 1 - i]) {
+                            hwMatch = false;
+                            break;
+                        }
+                    }
+                    if (hwMatch) rEnd -= hwTrail;
+                }
+            }
+
+            if (rEnd > rStart) {
+                FuriganaSpan fs;
+                fs.charStart = firstK;
+                fs.charEnd = lastK + 1;
+                fs.reading = CpsToUtf8(rCps, rStart, rEnd - rStart);
+                if (!fs.reading.empty()) {
+                    outSpans.push_back(std::move(fs));
+                    for (int k = firstK; k <= lastK; ++k) covered[k] = true;
+                }
+            }
+        }
+        pos = spanEnd;
+    }
+
+    // Fallback for any uncovered kanji via kanjidic2
+    for (size_t i = 0; i < cps.size(); ++i) {
+        if (covered[i] || !IsKanji(cps[i])) continue;
+        KanjiDetails kd;
+        if (LookupKanjiDetails(cps[i], kd)) {
+            std::string kr = ExtractCleanKanjiReading(kd);
+            if (!kr.empty()) {
+                FuriganaSpan fs;
+                fs.charStart = (int)i;
+                fs.charEnd = (int)i + 1;
+                fs.reading = std::move(kr);
+                outSpans.push_back(std::move(fs));
+                covered[i] = true;
+            }
+        }
+    }
+}
+
 } // namespace OfflineDict

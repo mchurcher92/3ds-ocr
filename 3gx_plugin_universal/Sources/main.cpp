@@ -38,6 +38,7 @@ namespace CTRPluginFramework
     static MenuEntry *s_entryLookupStyle = nullptr;
 
     static MenuEntry *s_entryActivation = nullptr;
+    static MenuEntry *s_entryFurigana = nullptr;
     static MenuEntry *s_entryLookup = nullptr;
     static MenuEntry *s_entryModeToggle = nullptr;
     static MenuEntry *s_entrySwitchScreen = nullptr;
@@ -95,6 +96,8 @@ namespace CTRPluginFramework
         }
         if (s_entryActivation)
             s_entryActivation->Name() = "OCR Activation: [" + s_api->KeyToString(keys->activation) + "]";
+        if (s_entryFurigana)
+            s_entryFurigana->Name() = "Furigana Overlay: [" + s_api->KeyToString(keys->furigana) + "]";
         if (s_entryLookup)
             s_entryLookup->Name() = "Word / Region Point: [" + s_api->KeyToString(keys->lookup) + "]";
         if (s_entryModeToggle)
@@ -479,6 +482,7 @@ namespace CTRPluginFramework
     }
 
     static void MenuEntry_SetActivation(MenuEntry *entry)   { if (s_api) EditHotkey(s_api->GetKeyBindings()->activation, "Activation Hotkey", "Activation hotkey updated!"); else EnsurePayloadReady(); }
+    static void MenuEntry_SetFurigana(MenuEntry *entry)     { if (s_api) EditHotkey(s_api->GetKeyBindings()->furigana, "Furigana Overlay Hotkey", "Furigana hotkey updated!"); else EnsurePayloadReady(); }
     static void MenuEntry_SetLookup(MenuEntry *entry)       { if (s_api) EditHotkey(s_api->GetKeyBindings()->lookup, "Lookup / Point Key", "Lookup key updated!"); else EnsurePayloadReady(); }
     static void MenuEntry_SetModeToggle(MenuEntry *entry)   { if (s_api) EditHotkey(s_api->GetKeyBindings()->modeToggle, "Mode Toggle Key", "Mode toggle key updated!"); else EnsurePayloadReady(); }
     static void MenuEntry_SetSwitchScreen(MenuEntry *entry) { if (s_api) EditHotkey(s_api->GetKeyBindings()->switchScreen, "Screen Switch Key", "Screen switch key updated!"); else EnsurePayloadReady(); }
@@ -541,6 +545,8 @@ namespace CTRPluginFramework
             "Toggle between Cursor-Forward (strictly from clicked character) and Word-Start (snap to segmented word start).");
         s_entryActivation = new MenuEntry("OCR Activation", nullptr, MenuEntry_SetActivation,
             "Press [A] to change the hotkey combination that activates OCR during gameplay.");
+        s_entryFurigana = new MenuEntry("Furigana Overlay", nullptr, MenuEntry_SetFurigana,
+            "Press [A] to change the hotkey combination that displays furigana over kanji on both screens.");
         s_entryLookup = new MenuEntry("Word / Region Point", nullptr, MenuEntry_SetLookup,
             "Press [A] to change the button used to look up a single word or place selection box corners.");
         s_entryModeToggle = new MenuEntry("Mode Toggle", nullptr, MenuEntry_SetModeToggle,
@@ -564,6 +570,7 @@ namespace CTRPluginFramework
 
         *settingsFolder += s_entryLookupStyle;
         *settingsFolder += s_entryActivation;
+        *settingsFolder += s_entryFurigana;
         *settingsFolder += s_entryLookup;
         *settingsFolder += s_entryModeToggle;
         *settingsFolder += s_entrySwitchScreen;

@@ -281,11 +281,13 @@ CMD_ADD_ANKI_KANJI = 0x23 # Add currently viewed kanji to Anki deck
 CMD_SET_ANKI_CREDS = 0x24 # Client AnkiWeb credentials: [0x24, u_len_hi, u_len_lo, p_len_hi, p_len_lo] + (user||pass)
 CMD_SET_DEVICE_INFO = 0x25 # Client device identity: [0x25, len_hi, len_lo, 0, 0] + (id\nname\nmodel)
 CMD_CLICK_KANJI_WIN = 0x26 # Click/tap inside Kanji Details window: [0x26, popX_hi, popX_lo, tallY_hi, tallY_lo]
+CMD_REQUEST_FURIGANA = 0x27 # Request fast furigana overlay for Top and Bottom screens
 POPUP_BUNDLE_FLAG = 0x80
 POPUP_STATUS_FLAG = 0x40
 POPUP_SCREEN_BUNDLE_FLAG = 0x20
 POPUP_KANJI_FLAG = 0x10
 POPUP_ANKI_LOGIN_PROMPT_FLAG = 0x08
+POPUP_FURIGANA_FLAG = 0x04
 
 OCR_ENGINE_NAMES: Tuple[str, ...] = ("Manga", "Paddle", "Yomi", "NDL")
 
@@ -7409,6 +7411,109 @@ class JapaneseOCRDictionaryPipeline:
                 keep.append(cand)
         return keep
 
+    def compute_screen_furigana(
+        self, screen_img: Image.Image
+    ) -> List[Tuple[int, int, int, int, str]]:
+        """
+        Fast furigana pass over a 3DS screen: runs local line detection, filters ruby,
+        and tokenizes kanji-containing lines with Fugashi to emit `(x1, x2, y1, y2, kana)`
+        spans positioned over only the kanji characters of each morpheme.
+        """
+        lines = self.detect_screen_lines(screen_img, ocr_mode="local_cached")
+        lines = self._filter_furigana_region_lines(lines)
+        if not lines or self._tagger is None:
+            return []
+
+        def _is_kanji(ch: str) -> bool:
+            o = ord(ch)
+            return (0x4E00 <= o <= 0x9FFF) or (0x3400 <= o <= 0x4DBF) or o == 0x3005
+
+        def _to_hira(s: str) -> str:
+            out = []
+            for ch in s:
+                o = ord(ch)
+                if 0x30A1 <= o <= 0x30F6:
+                    out.append(chr(o - 0x60))
+                else:
+                    out.append(ch)
+            return "".join(out)
+
+        results: List[Tuple[int, int, int, int, str]] = []
+        for ln in lines:
+            text = (ln.text or ln.raw_text or "").strip()
+            if not text or not any(_is_kanji(c) for c in text):
+                continue
+            bx1, by1, bx2, by2 = ln.bbox
+            total_len = len(text)
+            if total_len <= 0:
+                continue
+
+            try:
+                nodes = self._tagger(text)
+            except Exception:
+                continue
+
+            char_pos = 0
+            for n in nodes:
+                surf = n.surface
+                if not surf:
+                    continue
+                idx = text.find(surf, char_pos)
+                if idx < 0:
+                    idx = char_pos
+                m_start = idx
+                m_end = idx + len(surf)
+                char_pos = m_end
+
+                kanji_indices = [i for i, ch in enumerate(surf) if _is_kanji(ch)]
+                if not kanji_indices:
+                    continue
+
+                kana = ""
+                if surf in self._custom_dict and self._custom_dict[surf]:
+                    kana = self._custom_dict[surf][0].get("reading", "") or ""
+                if not kana:
+                    kana = getattr(n.feature, "kana", "") or getattr(n.feature, "pron", "") or ""
+                if not kana or kana == "*":
+                    continue
+                kana = _to_hira(kana)
+
+                first_k = kanji_indices[0]
+                last_k = kanji_indices[-1]
+                # Strip matching leading/trailing okurigana so furigana sits only over kanji
+                k_start = 0
+                for i in range(first_k):
+                    if k_start < len(kana) and kana[k_start] == _to_hira(surf[i]):
+                        k_start += 1
+                    else:
+                        break
+                k_end = len(kana)
+                trail_len = len(surf) - 1 - last_k
+                for i in range(trail_len):
+                    if k_end - 1 > k_start and kana[k_end - 1] == _to_hira(surf[len(surf) - 1 - i]):
+                        k_end -= 1
+                    else:
+                        break
+                kanji_kana = kana[k_start:k_end]
+                if not kanji_kana:
+                    continue
+
+                abs_s = m_start + first_k
+                abs_e = m_start + last_k + 1
+                if not ln.is_vertical:
+                    bw = max(1, bx2 - bx1)
+                    sx1 = int(bx1 + (abs_s * bw) / total_len)
+                    sx2 = int(bx1 + (abs_e * bw) / total_len)
+                    sy1, sy2 = int(by1), int(by2)
+                else:
+                    bh = max(1, by2 - by1)
+                    sx1, sx2 = int(bx1), int(bx2)
+                    sy1 = int(by1 + (abs_s * bh) / total_len)
+                    sy2 = int(by1 + (abs_e * bh) / total_len)
+                results.append((sx1, max(sx1 + 1, sx2), sy1, max(sy1 + 1, sy2), kanji_kana))
+
+        return results
+
     def _build_region_results_from_lines(
         self,
         screen_img: Image.Image,
@@ -11120,6 +11225,37 @@ def handle_3ds_session(
                         client_supports_bundle,
                         client_supports_screen_bundle,
                     )
+                    continue
+                elif cmd_or_screen == CMD_REQUEST_FURIGANA:
+                    def _run_furigana_bg() -> None:
+                        try:
+                            for scr_id, scr_img in ((SCREEN_ID_TOP, top_img), (SCREEN_ID_BOTTOM, bot_img)):
+                                if session_closed.is_set():
+                                    return
+                                f_items = pipeline.compute_screen_furigana(scr_img)
+                                if session_closed.is_set():
+                                    return
+                                buf = bytearray(struct.pack(">H", min(len(f_items), 65535)))
+                                for fx1, fx2, fy1, fy2, fkana in f_items[:65535]:
+                                    kb = fkana.encode("utf-8")[:63]
+                                    buf.extend(struct.pack(">HHHHB",
+                                        max(0, min(65535, fx1)),
+                                        max(0, min(65535, fx2)),
+                                        max(0, min(65535, fy1)),
+                                        max(0, min(65535, fy2)),
+                                        len(kb),
+                                    ))
+                                    buf.extend(kb)
+                                payload = bytes(buf)
+                                hdr = struct.pack(POPUP_HEADER_FMT, scr_id | POPUP_FURIGANA_FLAG, len(payload))
+                                _safe_send_pair(hdr, payload)
+                                logger.info(
+                                    "Sent %d furigana spans (%d bytes) for Screen_ID=%d.",
+                                    len(f_items), len(payload), scr_id,
+                                )
+                        except Exception as exc:
+                            logger.warning("Furigana worker failed: %s", exc)
+                    threading.Thread(target=_run_furigana_bg, daemon=True).start()
                     continue
                 elif cmd_or_screen == CMD_SET_MODE:
                     is_trans = (x != 0 or y != 0 or click_data[1] != 0 or click_data[2] != 0)

@@ -11,7 +11,7 @@
 namespace OcrPayload
 {
     static const uint32_t kPayloadMagic      = 0x314C504F; // "OPL1"
-    static const uint32_t kPayloadAbiVersion = 3;
+    static const uint32_t kPayloadAbiVersion = 4;
     static const uint32_t kPayloadArenaSize  = 1024U * 1024U; // 1024 KiB (0x100000)
     static const char    *kPayloadSdPath     = "/luma/ocr_offline/ocr_payload.bin";
     static const char    *kPayloadSdBakPath  = "/luma/ocr_offline/ocr_payload.bin.bak";

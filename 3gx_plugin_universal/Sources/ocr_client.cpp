@@ -5,6 +5,7 @@
 #include "offline_ocr.hpp"
 #include "offline_dict.hpp"
 #include "offline_font.hpp"
+#include "furigana_font.hpp"
 #include "offline_anki.hpp"
 #include "sha256.h"
 #include "quirc.h"
@@ -1067,6 +1068,7 @@ namespace CTRPluginFramework
 
     OcrKeyBindings g_ocrKeys = {
         Key::R | Key::Start | Key::Select, // activation
+        Key::L | Key::Start | Key::Select, // furigana
         Key::A,                            // lookup
         Key::Select,                       // modeToggle
         Key::Y,                            // switchScreen
@@ -1125,6 +1127,7 @@ namespace CTRPluginFramework
                     }
                 };
                 parseVal("activation=", g_ocrKeys.activation);
+                parseVal("furigana=", g_ocrKeys.furigana);
                 parseVal("lookup=", g_ocrKeys.lookup);
                 parseVal("modeToggle=", g_ocrKeys.modeToggle);
                 parseVal("switchScreen=", g_ocrKeys.switchScreen);
@@ -1143,6 +1146,7 @@ namespace CTRPluginFramework
         char buf[512];
         snprintf(buf, sizeof(buf),
             "activation=0x%08lX\n"
+            "furigana=0x%08lX\n"
             "lookup=0x%08lX\n"
             "modeToggle=0x%08lX\n"
             "switchScreen=0x%08lX\n"
@@ -1153,6 +1157,7 @@ namespace CTRPluginFramework
             "prevOcr=0x%08lX\n"
             "nextOcr=0x%08lX\n",
             (unsigned long)g_ocrKeys.activation,
+            (unsigned long)g_ocrKeys.furigana,
             (unsigned long)g_ocrKeys.lookup,
             (unsigned long)g_ocrKeys.modeToggle,
             (unsigned long)g_ocrKeys.switchScreen,
@@ -1179,6 +1184,7 @@ namespace CTRPluginFramework
     void OCR_ResetKeyBindings(void)
     {
         g_ocrKeys.activation   = Key::R | Key::Start | Key::Select;
+        g_ocrKeys.furigana     = Key::L | Key::Start | Key::Select;
         g_ocrKeys.lookup       = Key::A;
         g_ocrKeys.modeToggle   = Key::Select;
         g_ocrKeys.switchScreen = Key::Y;
@@ -1237,7 +1243,8 @@ namespace CTRPluginFramework
     {
         std::string txt = "How to Use OCR\n\n";
         txt += "In Game:\n";
-        txt += "Press [" + OCR_KeyToString(g_ocrKeys.activation) + "] anytime during gameplay to capture text.\n\n";
+        txt += "Press [" + OCR_KeyToString(g_ocrKeys.activation) + "] anytime during gameplay to capture text.\n";
+        txt += "Press [" + OCR_KeyToString(g_ocrKeys.furigana) + "] to overlay furigana above kanji on both screens.\n\n";
         txt += "Controls in OCR Mode:\n";
         txt += "- Circle Pad: Move cursor\n";
         txt += "- Touch Screen: Jump cursor to touched position\n";
@@ -2710,6 +2717,94 @@ namespace CTRPluginFramework
         if (x < 0 || x >= screenW || y < 0 || y >= 240) return;
         const Screen &screen = (screenId == SCREEN_ID_TOP) ? OSD::GetTopScreen() : OSD::GetBottomScreen();
         screen.DrawPixel(x, y, GetCleanPixelColor(screenId, x, y, hasPopup, popupTargetScreen, hasKanji, kanjiTargetScreen));
+    }
+
+    struct FuriganaItem {
+        int x1;
+        int x2;
+        int y1;
+        int y2;
+        std::string kana;
+    };
+
+    static void DrawFuriganaOverlay(int screenId, const std::vector<FuriganaItem> &items)
+    {
+        if (items.empty()) return;
+        const Screen &screen = (screenId == SCREEN_ID_TOP) ? OSD::GetTopScreen() : OSD::GetBottomScreen();
+        const int scrW = (screenId == SCREEN_ID_TOP) ? TOP_WIDTH : BOT_WIDTH;
+        const int scrH = 240;
+
+        struct PlacedPill { int x1, y1, x2, y2; };
+        std::vector<PlacedPill> placed;
+        placed.reserve(items.size());
+
+        const Color bgCol(14, 20, 32);
+        const Color borderCol(50, 75, 110);
+
+        for (const FuriganaItem &it : items) {
+            if (it.kana.empty()) continue;
+            int textW = FuriganaFont::MeasureFuriganaWidth(it.kana);
+            if (textW <= 0) continue;
+            int pillW = textW + 4;
+            int pillH = 10;
+            int centerX = (it.x1 + it.x2) / 2;
+            int px = centerX - pillW / 2;
+            int py = it.y1 - pillH - 1;
+            if (py < 1) py = std::min(scrH - pillH - 1, it.y2 + 1);
+            px = std::max(1, std::min(px, scrW - pillW - 1));
+
+            // Simple horizontal nudge if overlapping an already-placed pill on the same row
+            for (const PlacedPill &pl : placed) {
+                if (py < pl.y2 && py + pillH > pl.y1 && px < pl.x2 + 1 && px + pillW + 1 > pl.x1) {
+                    int shifted = pl.x2 + 2;
+                    if (shifted + pillW <= scrW - 1) px = shifted;
+                }
+            }
+            placed.push_back({px, py, px + pillW, py + pillH});
+
+            screen.DrawRect(px, py, pillW, pillH, bgCol, true);
+            screen.DrawRect(px, py, pillW, pillH, borderCol, false);
+
+            int gx = px + 2;
+            int gyBase = py + 1;
+            size_t idx = 0;
+            while (idx < it.kana.size()) {
+                uint8_t c0 = (uint8_t)it.kana[idx];
+                uint32_t cp = 0;
+                if (c0 < 0x80) { cp = c0; idx += 1; }
+                else if ((c0 & 0xE0) == 0xC0 && idx + 1 < it.kana.size()) {
+                    cp = ((uint32_t)(c0 & 0x1F) << 6) | ((uint8_t)it.kana[idx + 1] & 0x3F);
+                    idx += 2;
+                } else if ((c0 & 0xF0) == 0xE0 && idx + 2 < it.kana.size()) {
+                    cp = ((uint32_t)(c0 & 0x0F) << 12) | (((uint8_t)it.kana[idx + 1] & 0x3F) << 6) | ((uint8_t)it.kana[idx + 2] & 0x3F);
+                    idx += 3;
+                } else if ((c0 & 0xF8) == 0xF0 && idx + 3 < it.kana.size()) {
+                    cp = ((uint32_t)(c0 & 0x07) << 18) | (((uint8_t)it.kana[idx + 1] & 0x3F) << 12) | (((uint8_t)it.kana[idx + 2] & 0x3F) << 6) | ((uint8_t)it.kana[idx + 3] & 0x3F);
+                    idx += 4;
+                } else { idx += 1; continue; }
+
+                const FuriganaFont::FuriganaGlyph *g = FuriganaFont::FindFuriganaGlyph(cp);
+                if (!g) { gx += 6; continue; }
+                const uint8_t *src = FuriganaFont::kFuriganaBitmapData + g->dataOff;
+                int p = 0;
+                for (int row = 0; row < (int)g->h; ++row) {
+                    int dy = gyBase + row + (8 - (int)g->h) / 2;
+                    if (dy < py + 1 || dy >= py + pillH - 1) { p += (int)g->w; continue; }
+                    for (int col = 0; col < (int)g->w; ++col) {
+                        int dx = gx + col;
+                        uint8_t packedByte = src[p >> 1];
+                        uint8_t a4 = (p & 1) ? (packedByte & 0x0F) : (packedByte >> 4);
+                        ++p;
+                        if (a4 == 0 || dx < px + 1 || dx >= px + pillW - 1) continue;
+                        uint8_t cr = (uint8_t)(bgCol.r + ((245 - bgCol.r) * a4) / 15);
+                        uint8_t cg = (uint8_t)(bgCol.g + ((242 - bgCol.g) * a4) / 15);
+                        uint8_t cb = (uint8_t)(bgCol.b + ((220 - bgCol.b) * a4) / 15);
+                        screen.DrawPixel(dx, dy, Color(cr, cg, cb));
+                    }
+                }
+                gx += (int)g->adv;
+            }
+        }
     }
 
     // Cursor Drawing & Restoration
@@ -5062,7 +5157,7 @@ namespace CTRPluginFramework
         bg->done.store(true, std::memory_order_release);
     }
 
-    void OCR_LaunchSession(void)
+    void OCR_LaunchSession(bool furiganaMode)
     {
         if (OCR_ShouldAbortForSleep()) {
             return;
@@ -5110,7 +5205,8 @@ namespace CTRPluginFramework
         Sleep(Milliseconds(20));
 
         // Wait until trigger buttons are released
-        while (Controller::IsKeysDown(g_ocrKeys.activation) && !OCR_ShouldAbortForSleep()) {
+        const u32 triggerKeys = furiganaMode ? g_ocrKeys.furigana : g_ocrKeys.activation;
+        while (triggerKeys != 0 && Controller::IsKeysDown(triggerKeys) && !OCR_ShouldAbortForSleep()) {
             Controller::Update();
             Sleep(Milliseconds(16));
         }
@@ -5380,6 +5476,10 @@ namespace CTRPluginFramework
         if (!s_userCancelled) {
             OCR_SendDeviceInfo(sock, &tx_stream);
         }
+        if (!s_userCancelled && furiganaMode) {
+            uint8_t furiPkt[5] = { CMD_REQUEST_FURIGANA, 0, 0, 0, 0 };
+            send_encrypted_frame(sock, &tx_stream, furiPkt, sizeof(furiPkt));
+        }
         s_userCancelEnabled = false;
         if (s_userCancelled) {
             CancelToGameplay();
@@ -5396,6 +5496,7 @@ namespace CTRPluginFramework
         // 5. Initialize Interactive Session State & Double-Buffering
         int curScreen = SCREEN_ID_TOP;
         int curX = 200, curY = 120;
+        bool cursorVisible = !furiganaMode;
         bool translateMode = false;
         bool hasPopup = false;
         int popupTargetScreen = SCREEN_ID_BOTTOM;
@@ -5408,6 +5509,10 @@ namespace CTRPluginFramework
         ScreenBundle screenBundles[2];
         CachedPopupState cachedPopup;
         std::vector<OfflineOcr::OcrLine> cachedOfflineLines[2];
+        std::vector<FuriganaItem> furiganaItems[2];
+        bool furiganaDirty[2][2] = {{false, false}, {false, false}};
+        bool furiganaBuilt[2] = {false, false};
+        bool furiganaRecv[2] = {false, false};
         std::vector<OfflineKanjiHotspot> offlineKanjiHotspots;
         OfflineDict::KanjiDetails activeOfflineKanji;
         bool popupDirty[2] = {false, false};
@@ -5417,7 +5522,7 @@ namespace CTRPluginFramework
 
         BufferState bufStates[2];
         int activeBuf = 0;
-        std::string bgToastText;
+        std::string bgToastText = (!offlineMode && furiganaMode) ? "Scanning for furigana..." : "";
         Color bgToastColor(0, 229, 255);
         bool bgDoneBannerStarted = false;
         u64 bgDoneTick = 0;
@@ -5462,8 +5567,18 @@ namespace CTRPluginFramework
                 if (!(hasPopup && popupTargetScreen == SCREEN_ID_BOTTOM) &&
                     !(hasKanjiWindow && kanjiTargetScreen == SCREEN_ID_BOTTOM)) {
                     RestoreRect(OSD::GetBottomScreen(), 0, 224, 320, 16, s_bot_rgb, BOT_WIDTH, 240);
+                    if (furiganaMode) furiganaDirty[activeBuf][SCREEN_ID_BOTTOM] = true;
                 }
                 bufStates[activeBuf].hasBgToast = false;
+            }
+            if (furiganaMode) {
+                for (int s = 0; s < 2; ++s) {
+                    bool covered = (hasPopup && popupTargetScreen == s) || (hasKanjiWindow && kanjiTargetScreen == s);
+                    if (furiganaDirty[activeBuf][s] && !covered) {
+                        DrawFuriganaOverlay(s, furiganaItems[s]);
+                        furiganaDirty[activeBuf][s] = false;
+                    }
+                }
             }
             if (hasPopup && bundleActive && (popupDirty[activeBuf] || cursorWasOnBundle || selWasOnBundle)) {
                 DrawActivePopup(popupTargetScreen, popupBundle);
@@ -5494,15 +5609,17 @@ namespace CTRPluginFramework
             }
 
             // 3. Draw cursor on THIS buffer
-            if (sdSnapMode) {
-                SaveCursorBg(curScreen, curX, curY, bufStates[activeBuf].cursorBg);
-                bufStates[activeBuf].hasCursorBg = true;
+            if (cursorVisible) {
+                if (sdSnapMode || furiganaMode) {
+                    SaveCursorBg(curScreen, curX, curY, bufStates[activeBuf].cursorBg);
+                    bufStates[activeBuf].hasCursorBg = true;
+                }
+                DrawCursor(curScreen, curX, curY, translateMode, selbox.active);
+                bufStates[activeBuf].hasCursor = true;
+                bufStates[activeBuf].curScreen = curScreen;
+                bufStates[activeBuf].curX = curX;
+                bufStates[activeBuf].curY = curY;
             }
-            DrawCursor(curScreen, curX, curY, translateMode, selbox.active);
-            bufStates[activeBuf].hasCursor = true;
-            bufStates[activeBuf].curScreen = curScreen;
-            bufStates[activeBuf].curX = curX;
-            bufStates[activeBuf].curY = curY;
 
             // 4. Swap buffers and advance buffer index
             OSD::SwapBuffers();
@@ -5536,6 +5653,10 @@ namespace CTRPluginFramework
                 activeOfflineKanji = OfflineDict::KanjiDetails();
                 offlineKanjiHotspots.clear();
                 OCR_FreeKanjiBuffer();
+                if (furiganaMode && kanjiTargetScreen >= 0 && kanjiTargetScreen < 2) {
+                    furiganaDirty[0][kanjiTargetScreen] = true;
+                    furiganaDirty[1][kanjiTargetScreen] = true;
+                }
                 for (int b = 0; b < 2; ++b) {
                     const Screen &scr = (kanjiTargetScreen == SCREEN_ID_TOP) ? OSD::GetTopScreen() : OSD::GetBottomScreen();
                     int scrW = (kanjiTargetScreen == SCREEN_ID_TOP) ? TOP_WIDTH : BOT_WIDTH;
@@ -5727,6 +5848,10 @@ namespace CTRPluginFramework
                 popupBundle.active = false;
                 cachedPopup.active = false;
                 OCR_FreePopupBuffer();
+                if (furiganaMode && popupTargetScreen >= 0 && popupTargetScreen < 2) {
+                    furiganaDirty[0][popupTargetScreen] = true;
+                    furiganaDirty[1][popupTargetScreen] = true;
+                }
                 for (int b = 0; b < 2; ++b) {
                     const Screen &scr = (popupTargetScreen == SCREEN_ID_TOP) ? OSD::GetTopScreen() : OSD::GetBottomScreen();
                     int scrW = (popupTargetScreen == SCREEN_ID_TOP) ? TOP_WIDTH : BOT_WIDTH;
@@ -5890,7 +6015,7 @@ namespace CTRPluginFramework
         bgOcr.fullScreenDone[1].store(false, std::memory_order_relaxed);
         ThreadEx *bgOcrThread = nullptr;
         bool bgOcrStarted = false;
-        if (offlineMode && OCR_IsNew3DS()) {
+        if (offlineMode && (OCR_IsNew3DS() || furiganaMode)) {
             bgOcr.model = &offlineModel;
             bgOcr.topRgb = s_top_rgb;
             bgOcr.botRgb = s_bot_rgb;
@@ -5904,7 +6029,7 @@ namespace CTRPluginFramework
             bgOcrThread = new ThreadEx(OfflineBgWorkerEntry, 32768, 0x35, 2);
             if (R_SUCCEEDED(bgOcrThread->Start(&bgOcr))) {
                 bgOcrStarted = true;
-                bgToastText = "Full OCR: Detecting text...";
+                bgToastText = furiganaMode ? "Scanning for furigana..." : "Full OCR: Detecting text...";
                 bgToastColor = Color(0, 229, 255);
                 SyncBothBuffers();
             } else {
@@ -5996,8 +6121,52 @@ namespace CTRPluginFramework
                     SyncBothBuffers();
                 }
             }
+            if (offlineMode && furiganaMode) {
+                bool anyBuilt = false;
+                for (int scr = 0; scr < 2; ++scr) {
+                    if (furiganaBuilt[scr] || !bgOcr.fullScreenDone[scr].load(std::memory_order_acquire)) continue;
+                    furiganaBuilt[scr] = true;
+                    std::vector<OfflineOcr::OcrLine> linesCopy;
+                    {
+                        Lock lock(bgOcr.cacheMutex);
+                        linesCopy = cachedOfflineLines[scr];
+                    }
+                    if (!linesCopy.empty() && offlineDict.IsOpen()) {
+                        std::vector<FuriganaItem> built;
+                        for (const auto &ln : linesCopy) {
+                            if (ln.text.empty()) continue;
+                            std::vector<OfflineDict::FuriganaSpan> spans;
+                            offlineDict.AnnotateLineFurigana(ln.text, spans);
+                            if (spans.empty()) continue;
+                            int lw = std::max(1, ln.cropX2 - ln.cropX1);
+                            int nChars = (int)ln.chars.size();
+                            for (const auto &sp : spans) {
+                                int sx1 = ln.cropX1;
+                                int sx2 = ln.cropX2;
+                                if (nChars > 0 && sp.charStart < nChars) {
+                                    int endIdx = std::min(nChars - 1, std::max(sp.charStart, sp.charEnd - 1));
+                                    sx1 = ln.cropX1 + (int)std::round(ln.chars[sp.charStart].xStartRatio * (float)lw);
+                                    sx2 = ln.cropX1 + (int)std::round(ln.chars[endIdx].xEndRatio * (float)lw);
+                                }
+                                if (sx2 <= sx1) sx2 = sx1 + 1;
+                                built.push_back({sx1, sx2, ln.cropY1, ln.cropY2, sp.reading});
+                            }
+                        }
+                        furiganaItems[scr] = std::move(built);
+                        furiganaDirty[0][scr] = true;
+                        furiganaDirty[1][scr] = true;
+                        anyBuilt = true;
+                    }
+                }
+                if (anyBuilt) SyncBothBuffers();
+            }
             Controller::Update();
             u32 kDown = Controller::GetKeysPressed();
+
+            if (furiganaMode && !hasPopup && !hasKanjiWindow &&
+                g_ocrKeys.furigana != 0 && Controller::IsKeysPressed(g_ocrKeys.furigana)) {
+                break;
+            }
 
             // Mid-session AnkiWeb credentials dialog (post-handshake live update)
             if (Controller::IsKeysPressed(Key::Start | Key::Select | Key::L)) {
@@ -6157,6 +6326,7 @@ namespace CTRPluginFramework
 
             // Clamp and wrap cursor between screens vertically if crossing boundary
             if (moved) {
+                cursorVisible = true;
                 if (!selbox.active) {
                     if (newScreen == SCREEN_ID_TOP && newY >= TOP_HEIGHT) {
                         newScreen = SCREEN_ID_BOTTOM;
@@ -6191,6 +6361,10 @@ namespace CTRPluginFramework
             bool touchKanjiTap = touchTap && hasKanjiWindow && kanjiTargetScreen == SCREEN_ID_BOTTOM && !selbox.active;
             bool touchLookupTap = touchTap && validTouch && !translateMode && !selbox.active;
             if (lookupTriggered || touchPopupTap || touchKanjiTap || touchLookupTap) {
+                if (!cursorVisible) {
+                    cursorVisible = true;
+                    PresentFrame();
+                }
                 bool isTouchAction = touchPopupTap || touchKanjiTap || touchLookupTap;
                 int actionScreen = isTouchAction ? SCREEN_ID_BOTTOM : curScreen;
                 int actionX = isTouchAction ? newX : curX;
@@ -7080,7 +7254,39 @@ namespace CTRPluginFramework
                         memcpy(&netImgSize, &hdr[1], 4);
                         uint32_t payloadSize = ntohl(netImgSize);
 
-                        if ((flagByte & POPUP_SCREEN_BUNDLE_FLAG) && payloadSize > 0 && payloadSize <= 2 * 1024 * 1024 &&
+                        if ((flagByte & POPUP_FURIGANA_FLAG) && payloadSize >= 2 && payloadSize <= 128 * 1024 &&
+                            (targetScreenId == SCREEN_ID_TOP || targetScreenId == SCREEN_ID_BOTTOM)) {
+                            std::vector<u8> fbuf(payloadSize);
+                            if (recv_encrypted_frame(sock, &rx_stream, fbuf.data(), payloadSize) < 0) {
+                                MarkDisconnected(false);
+                                continue;
+                            }
+                            uint16_t cnt = (uint16_t)((fbuf[0] << 8) | fbuf[1]);
+                            size_t off = 2;
+                            std::vector<FuriganaItem> parsed;
+                            parsed.reserve(cnt);
+                            for (uint16_t i = 0; i < cnt && off + 9 <= payloadSize; ++i) {
+                                int fx1 = (int)((fbuf[off] << 8) | fbuf[off + 1]);
+                                int fx2 = (int)((fbuf[off + 2] << 8) | fbuf[off + 3]);
+                                int fy1 = (int)((fbuf[off + 4] << 8) | fbuf[off + 5]);
+                                int fy2 = (int)((fbuf[off + 6] << 8) | fbuf[off + 7]);
+                                uint8_t klen = fbuf[off + 8];
+                                off += 9;
+                                if (off + klen > payloadSize) break;
+                                std::string fkana((const char *)fbuf.data() + off, klen);
+                                off += klen;
+                                parsed.push_back({fx1, fx2, fy1, fy2, std::move(fkana)});
+                            }
+                            furiganaItems[targetScreenId] = std::move(parsed);
+                            furiganaRecv[targetScreenId] = true;
+                            furiganaDirty[0][targetScreenId] = true;
+                            furiganaDirty[1][targetScreenId] = true;
+                            if (furiganaRecv[0] && furiganaRecv[1] && bgToastText == "Scanning for furigana...") {
+                                bgToastText.clear();
+                            }
+                            SyncBothBuffers();
+                            continue;
+                        } else if ((flagByte & POPUP_SCREEN_BUNDLE_FLAG) && payloadSize > 0 && payloadSize <= 2 * 1024 * 1024 &&
                             (targetScreenId == SCREEN_ID_TOP || targetScreenId == SCREEN_ID_BOTTOM)) {
                             SessionBuffer rawSb;
                             AutoFreeSessionBuffer rawGuard{rawSb};
@@ -7340,7 +7546,7 @@ namespace CTRPluginFramework
 
         // Unpause game after waiting for the dismiss button release so it doesn't leak into the game
         if (!abortedForSleep) {
-            WaitKeysReleased(g_ocrKeys.exitSession);
+            WaitKeysReleased(g_ocrKeys.exitSession | (furiganaMode ? g_ocrKeys.furigana : 0));
         }
         Process::Play();
         if (!abortedForSleep) {
@@ -7437,10 +7643,13 @@ namespace CTRPluginFramework
             HbBootLog(buf);
         }
 
-        // Configurable Hotkey Combo
+        // Configurable Hotkey Combos
         if (Controller::IsKeysPressed(g_ocrKeys.activation)) {
             HbBootLog("[ocr] launch");
-            OCR_LaunchSession();
+            OCR_LaunchSession(false);
+        } else if (g_ocrKeys.furigana != 0 && Controller::IsKeysPressed(g_ocrKeys.furigana)) {
+            HbBootLog("[ocr] launch_furigana");
+            OCR_LaunchSession(true);
         }
     }
 }
