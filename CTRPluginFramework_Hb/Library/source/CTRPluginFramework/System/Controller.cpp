@@ -17,6 +17,7 @@ extern "C" {
     static volatile u32 s_gameIrrstAddr = 0;
     static volatile u32 s_pendingIrrstAddr = 0;
     static volatile bool s_pluginOwnIrrst = false;
+    static volatile bool s_sessionOwnIrrst = false;
 
     static void EnsureHidLock(void)
     {
@@ -57,6 +58,7 @@ extern "C" {
             if (s_pluginOwnIrrst)
             {
                 s_pluginOwnIrrst = false;
+                s_sessionOwnIrrst = false;
                 irrstExit();
             }
             s_gameIrrstAddr = addr;
@@ -106,7 +108,8 @@ extern "C" {
         EnsureHidLock();
         LightLock_Lock(&s_hidMemLock);
         Result res = 0;
-        if (s_gameIrrstAddr == 0 && s_pendingIrrstAddr == 0 && !s_pluginOwnIrrst && irrstSharedMem == nullptr)
+        if (s_gameIrrstAddr == 0 && s_pendingIrrstAddr == 0 && !s_pluginOwnIrrst &&
+            (irrstSharedMem == nullptr || irrstSharedMem == s_dummyIrrstMem))
         {
             res = irrstInit();
             if (R_SUCCEEDED(res))
@@ -125,6 +128,7 @@ extern "C" {
         if (s_pluginOwnIrrst)
         {
             s_pluginOwnIrrst = false;
+            s_sessionOwnIrrst = false;
             irrstExit();
             exited = true;
         }
@@ -166,10 +170,13 @@ namespace CTRPluginFramework
         LightLock_Lock(&s_hidMemLock);
         bool n3ds = false;
         APT_CheckNew3DS(&n3ds);
-        if (n3ds && s_gameIrrstAddr == 0 && !s_pluginOwnIrrst)
+        if (n3ds && s_gameIrrstAddr == 0 && !s_pluginOwnIrrst && !s_sessionOwnIrrst)
         {
             if (R_SUCCEEDED(irrstInit()))
+            {
                 s_pluginOwnIrrst = true;
+                s_sessionOwnIrrst = true;
+            }
         }
         __dmb();
         LightLock_Unlock(&s_hidMemLock);
@@ -179,13 +186,17 @@ namespace CTRPluginFramework
     {
         EnsureHidLock();
         LightLock_Lock(&s_hidMemLock);
-        if (s_pluginOwnIrrst)
+        if (s_sessionOwnIrrst)
         {
-            s_pluginOwnIrrst = false;
-            irrstExit();
-            irrstSharedMem = (s_gameIrrstAddr != 0)
-                ? reinterpret_cast<vu32*>(s_gameIrrstAddr)
-                : s_dummyIrrstMem;
+            s_sessionOwnIrrst = false;
+            if (s_pluginOwnIrrst)
+            {
+                s_pluginOwnIrrst = false;
+                irrstExit();
+                irrstSharedMem = (s_gameIrrstAddr != 0)
+                    ? reinterpret_cast<vu32*>(s_gameIrrstAddr)
+                    : s_dummyIrrstMem;
+            }
         }
         __dmb();
         LightLock_Unlock(&s_hidMemLock);
@@ -327,6 +338,7 @@ namespace CTRPluginFramework
                     if (s_pluginOwnIrrst)
                     {
                         s_pluginOwnIrrst = false;
+                        s_sessionOwnIrrst = false;
                         irrstExit();
                     }
                     s_gameIrrstAddr = s_pendingIrrstAddr;
