@@ -5511,6 +5511,7 @@ namespace CTRPluginFramework
         std::vector<OfflineOcr::OcrLine> cachedOfflineLines[2];
         std::vector<FuriganaItem> furiganaItems[2];
         bool furiganaDirty[2][2] = {{false, false}, {false, false}};
+        bool furiganaNeedClean[2][2] = {{false, false}, {false, false}};
         bool furiganaBuilt[2] = {false, false};
         bool furiganaRecv[2] = {false, false};
         std::vector<OfflineKanjiHotspot> offlineKanjiHotspots;
@@ -5574,6 +5575,16 @@ namespace CTRPluginFramework
             if (furiganaMode) {
                 for (int s = 0; s < 2; ++s) {
                     bool covered = (hasPopup && popupTargetScreen == s) || (hasKanjiWindow && kanjiTargetScreen == s);
+                    if (!covered && furiganaNeedClean[activeBuf][s]) {
+                        const Screen &scr = (s == SCREEN_ID_TOP) ? OSD::GetTopScreen() : OSD::GetBottomScreen();
+                        int scrW = (s == SCREEN_ID_TOP) ? TOP_WIDTH : BOT_WIDTH;
+                        RestoreRect(scr, 0, 0, scrW, 240, getScreenRgb(s), scrW, 240);
+                        furiganaNeedClean[activeBuf][s] = false;
+                        furiganaDirty[activeBuf][s] = true;
+                        if (bufStates[activeBuf].hasCursor && bufStates[activeBuf].curScreen == s) {
+                            bufStates[activeBuf].hasCursor = false;
+                        }
+                    }
                     if (furiganaDirty[activeBuf][s] && !covered) {
                         DrawFuriganaOverlay(s, furiganaItems[s]);
                         furiganaDirty[activeBuf][s] = false;
@@ -7277,8 +7288,13 @@ namespace CTRPluginFramework
                                 off += klen;
                                 parsed.push_back({fx1, fx2, fy1, fy2, std::move(fkana)});
                             }
+                            bool hadPrev = furiganaRecv[targetScreenId] || !furiganaItems[targetScreenId].empty();
                             furiganaItems[targetScreenId] = std::move(parsed);
                             furiganaRecv[targetScreenId] = true;
+                            if (hadPrev) {
+                                furiganaNeedClean[0][targetScreenId] = true;
+                                furiganaNeedClean[1][targetScreenId] = true;
+                            }
                             furiganaDirty[0][targetScreenId] = true;
                             furiganaDirty[1][targetScreenId] = true;
                             if (furiganaRecv[0] && furiganaRecv[1] && bgToastText == "Scanning for furigana...") {

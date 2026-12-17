@@ -2214,6 +2214,7 @@ class JapaneseOCRDictionaryPipeline:
         self._ocr_exec_lock = threading.Lock()
         self._det_lock = threading.Lock()
         self._paddle_lock = threading.Lock()
+        self._yomi_lock = threading.Lock()
         self._screen_cache_lock = threading.Lock()
         self._screen_lines_cache: Dict[Tuple[str, str], List[DetectedLine]] = {}
         self._screen_cache_inflight: Dict[Tuple[str, str], threading.Event] = {}
@@ -3104,6 +3105,13 @@ class JapaneseOCRDictionaryPipeline:
         tight_for_ndl = crop_autocontrast.convert("RGB") if is_light_on_dark else rgb_crop
         return crop_padded_rgb, tight_for_ndl
 
+    def _run_yomi_rec_raw(self, crop_padded_rgb: Image.Image) -> str:
+        """Run thread-safe YomiToku PARSeq-Small recognition on a preprocessed RGB line crop."""
+        if self._yomi_ocr is None:
+            return ""
+        with self._yomi_lock:
+            return self._yomi_ocr.recognize(crop_padded_rgb)
+
     def _run_paddle_rec_raw(self, crop_padded_rgb: Image.Image) -> str:
         """Run thread-safe PaddleOCR recognition on a preprocessed RGB line crop."""
         if self._paddle_ocr is None:
@@ -3170,7 +3178,7 @@ class JapaneseOCRDictionaryPipeline:
         # 3. YomiToku PARSeq-Small
         if self._yomi_ocr is not None:
             try:
-                y_raw = self._yomi_ocr.recognize(crop_padded_rgb)
+                y_raw = self._run_yomi_rec_raw(crop_padded_rgb)
                 c_txt, r_txt, hl, ht = _clean_pair(y_raw)
                 engine_texts["Yomi"] = c_txt
                 engine_raw_texts["Yomi"] = r_txt
@@ -7501,61 +7509,12 @@ class JapaneseOCRDictionaryPipeline:
                 keep.append(cand)
         return keep
 
-    def compute_screen_furigana(
-        self, screen_img: Image.Image
+    def compute_furigana_from_lines(
+        self, lines: List[DetectedLine]
     ) -> List[Tuple[int, int, int, int, str]]:
-        """
-        Fast furigana pass over a 3DS screen: reuses cached lines if already ready,
-        otherwise runs DBNet + fast PaddleOCR-only recognition (bypassing slow
-        MangaOCR/YomiToku/NDLOCR and their exec lock), filters ruby, and tokenizes
-        kanji lines with Fugashi to emit `(x1, x2, y1, y2, kana)` spans.
-        """
-        if self._tagger is None:
-            return []
-
-        digest = hashlib.blake2b(screen_img.tobytes(), digest_size=16).hexdigest()
-        lines: Optional[List[DetectedLine]] = None
-        with self._screen_cache_lock:
-            if (digest, "gemini_cached") in self._screen_lines_cache:
-                lines = list(self._screen_lines_cache[(digest, "gemini_cached")])
-            elif (digest, "local_cached") in self._screen_lines_cache:
-                lines = list(self._screen_lines_cache[(digest, "local_cached")])
-
-        if lines is None:
-            if self._detector is not None and self._paddle_ocr is not None:
-                sub_boxes = self._get_or_detect_screen_sub_boxes(screen_img)
-                if not sub_boxes:
-                    return []
-                raw_lines: List[DetectedLine] = []
-                for sub_box in sub_boxes:
-                    prep = self._prepare_ocr_crop(screen_img, sub_box)
-                    if prep is None:
-                        continue
-                    crop_padded_rgb, _ = prep
-                    try:
-                        p_raw = self._run_paddle_rec_raw(crop_padded_rgb)
-                    except Exception:
-                        continue
-                    c_txt, r_txt, hl, ht = self._clean_ocr_text_pair(p_raw)
-                    if c_txt and not is_noise_chunk(r_txt or c_txt):
-                        sx1, sy1, sx2, sy2 = sub_box
-                        is_vert = (sy2 - sy1) > (sx2 - sx1) * 1.5
-                        raw_lines.append(
-                            DetectedLine(
-                                sub_box,
-                                c_txt,
-                                is_vert,
-                                hl,
-                                ht,
-                                raw_text=r_txt or c_txt,
-                            )
-                        )
-                lines = self._filter_overlapping_lines(raw_lines)
-            else:
-                lines = self.detect_screen_lines(screen_img, ocr_mode="local_cached")
-
+        """Tokenize already-detected lines with Fugashi and emit `(x1, x2, y1, y2, kana)` furigana spans."""
         lines = self._filter_furigana_region_lines(lines)
-        if not lines:
+        if not lines or self._tagger is None:
             return []
 
         def _is_kanji(ch: str) -> bool:
@@ -7647,6 +7606,63 @@ class JapaneseOCRDictionaryPipeline:
                 results.append((sx1, max(sx1 + 1, sx2), sy1, max(sy1 + 1, sy2), kanji_kana))
 
         return results
+
+    def compute_screen_furigana(
+        self, screen_img: Image.Image
+    ) -> List[Tuple[int, int, int, int, str]]:
+        """
+        Fast furigana pass over a 3DS screen: reuses cached consensus/AI lines if ready,
+        otherwise runs DBNet + fast YomiToku PARSeq-Small (or PaddleOCR fallback) under its
+        own lightweight lock, then tokenizes kanji lines with Fugashi.
+        """
+        if self._tagger is None:
+            return []
+
+        digest = hashlib.blake2b(screen_img.tobytes(), digest_size=16).hexdigest()
+        lines: Optional[List[DetectedLine]] = None
+        with self._screen_cache_lock:
+            if (digest, "gemini_cached") in self._screen_lines_cache:
+                lines = list(self._screen_lines_cache[(digest, "gemini_cached")])
+            elif (digest, "local_cached") in self._screen_lines_cache:
+                lines = list(self._screen_lines_cache[(digest, "local_cached")])
+
+        if lines is None:
+            if self._detector is not None and (self._yomi_ocr is not None or self._paddle_ocr is not None):
+                sub_boxes = self._get_or_detect_screen_sub_boxes(screen_img)
+                if not sub_boxes:
+                    return []
+                raw_lines: List[DetectedLine] = []
+                for sub_box in sub_boxes:
+                    prep = self._prepare_ocr_crop(screen_img, sub_box)
+                    if prep is None:
+                        continue
+                    crop_padded_rgb, _ = prep
+                    try:
+                        if self._yomi_ocr is not None:
+                            rec_raw = self._run_yomi_rec_raw(crop_padded_rgb)
+                        else:
+                            rec_raw = self._run_paddle_rec_raw(crop_padded_rgb)
+                    except Exception:
+                        continue
+                    c_txt, r_txt, hl, ht = self._clean_ocr_text_pair(rec_raw)
+                    if c_txt and not is_noise_chunk(r_txt or c_txt):
+                        sx1, sy1, sx2, sy2 = sub_box
+                        is_vert = (sy2 - sy1) > (sx2 - sx1) * 1.5
+                        raw_lines.append(
+                            DetectedLine(
+                                sub_box,
+                                c_txt,
+                                is_vert,
+                                hl,
+                                ht,
+                                raw_text=r_txt or c_txt,
+                            )
+                        )
+                lines = self._filter_overlapping_lines(raw_lines)
+            else:
+                lines = self.detect_screen_lines(screen_img, ocr_mode="local_cached")
+
+        return self.compute_furigana_from_lines(lines)
 
     def _build_region_results_from_lines(
         self,
@@ -10811,6 +10827,9 @@ def handle_3ds_session(
             tx_lock = threading.Lock()
             bundle_lock = threading.Lock()
             anki_state_lock = threading.Lock()
+            furigana_send_lock = threading.Lock()
+            furigana_requested = threading.Event()
+            last_furigana_sent: Dict[int, List[Tuple[int, int, int, int, str]]] = {}
             caps_ready_evt = threading.Event()
             session_closed = threading.Event()
             anki_req_seq: int = 0
@@ -10846,6 +10865,39 @@ def handle_3ds_session(
                     tx_stream.send_frame(conn, hdr)
                     tx_stream.send_frame(conn, payload)
                     return True
+
+            def _send_furigana_if_changed(
+                scr_id: int,
+                f_items: List[Tuple[int, int, int, int, str]],
+                force_first: bool = False,
+                tag: str = "",
+                elapsed_sec: Optional[float] = None,
+            ) -> None:
+                with furigana_send_lock:
+                    prev = last_furigana_sent.get(scr_id)
+                    if not force_first and prev is not None and prev == f_items:
+                        return
+                    last_furigana_sent[scr_id] = list(f_items)
+                buf = bytearray(struct.pack(">H", min(len(f_items), 65535)))
+                for fx1, fx2, fy1, fy2, fkana in f_items[:65535]:
+                    kb = fkana.encode("utf-8")[:63]
+                    buf.extend(struct.pack(">HHHHB",
+                        max(0, min(65535, fx1)),
+                        max(0, min(65535, fx2)),
+                        max(0, min(65535, fy1)),
+                        max(0, min(65535, fy2)),
+                        len(kb),
+                    ))
+                    buf.extend(kb)
+                payload = bytes(buf)
+                hdr = struct.pack(POPUP_HEADER_FMT, scr_id | POPUP_FURIGANA_FLAG, len(payload))
+                if _safe_send_pair(hdr, payload):
+                    t_part = f" [{tag}]" if tag else ""
+                    e_part = f" ({elapsed_sec:.2f}s)" if elapsed_sec is not None else ""
+                    logger.info(
+                        "Sent %d furigana spans (%d bytes) for Screen_ID=%d%s%s.",
+                        len(f_items), len(payload), scr_id, t_part, e_part,
+                    )
 
             def _get_or_build_paragraphs(
                 scr_id: int, scr_img: Image.Image, ocr_mode: Optional[str] = None
@@ -10947,6 +10999,9 @@ def handle_3ds_session(
                                         scr_id,
                                         suffix,
                                     )
+                            if furigana_requested.is_set() and not session_closed.is_set():
+                                up_items = pipeline.compute_furigana_from_lines(det_lines)
+                                _send_furigana_if_changed(scr_id, up_items, force_first=False, tag=tag or "upgrade")
 
                     if precache_mode == "hybrid_cached" and not session_closed.is_set():
                         logger.info(
@@ -11361,6 +11416,7 @@ def handle_3ds_session(
                     )
                     continue
                 elif cmd_or_screen == CMD_REQUEST_FURIGANA:
+                    furigana_requested.set()
                     def _run_furigana_bg() -> None:
                         try:
                             for scr_id, scr_img in ((SCREEN_ID_TOP, top_img), (SCREEN_ID_BOTTOM, bot_img)):
@@ -11370,23 +11426,8 @@ def handle_3ds_session(
                                 f_items = pipeline.compute_screen_furigana(scr_img)
                                 if session_closed.is_set():
                                     return
-                                buf = bytearray(struct.pack(">H", min(len(f_items), 65535)))
-                                for fx1, fx2, fy1, fy2, fkana in f_items[:65535]:
-                                    kb = fkana.encode("utf-8")[:63]
-                                    buf.extend(struct.pack(">HHHHB",
-                                        max(0, min(65535, fx1)),
-                                        max(0, min(65535, fx2)),
-                                        max(0, min(65535, fy1)),
-                                        max(0, min(65535, fy2)),
-                                        len(kb),
-                                    ))
-                                    buf.extend(kb)
-                                payload = bytes(buf)
-                                hdr = struct.pack(POPUP_HEADER_FMT, scr_id | POPUP_FURIGANA_FLAG, len(payload))
-                                _safe_send_pair(hdr, payload)
-                                logger.info(
-                                    "Sent %d furigana spans (%d bytes) for Screen_ID=%d (%.2fs).",
-                                    len(f_items), len(payload), scr_id, time.monotonic() - tf0,
+                                _send_furigana_if_changed(
+                                    scr_id, f_items, force_first=True, elapsed_sec=(time.monotonic() - tf0)
                                 )
                         except Exception as exc:
                             logger.warning("Furigana worker failed: %s", exc)
