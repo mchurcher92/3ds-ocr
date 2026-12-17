@@ -170,7 +170,8 @@ namespace CTRPluginFramework
         LightLock_Lock(&s_hidMemLock);
         bool n3ds = false;
         APT_CheckNew3DS(&n3ds);
-        if (n3ds && s_gameIrrstAddr == 0 && !s_pluginOwnIrrst && !s_sessionOwnIrrst)
+        if (n3ds && s_gameIrrstAddr == 0 && !s_pluginOwnIrrst && !s_sessionOwnIrrst &&
+            (irrstSharedMem == nullptr || irrstSharedMem == s_dummyIrrstMem))
         {
             if (R_SUCCEEDED(irrstInit()))
             {
@@ -193,9 +194,10 @@ namespace CTRPluginFramework
             {
                 s_pluginOwnIrrst = false;
                 irrstExit();
-                irrstSharedMem = (s_gameIrrstAddr != 0)
-                    ? reinterpret_cast<vu32*>(s_gameIrrstAddr)
-                    : s_dummyIrrstMem;
+                if (s_gameIrrstAddr != 0)
+                    irrstSharedMem = reinterpret_cast<vu32*>(s_gameIrrstAddr);
+                else if (irrstSharedMem == nullptr)
+                    irrstSharedMem = s_dummyIrrstMem;
             }
         }
         __dmb();
