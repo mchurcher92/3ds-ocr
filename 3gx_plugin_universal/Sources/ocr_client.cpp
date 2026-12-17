@@ -5466,6 +5466,10 @@ namespace CTRPluginFramework
         // Advertise client-side POPUP_BUNDLE (bit 0) + SCREEN_BUNDLE (bit 1) capability
         uint8_t capsPkt[5] = { CMD_SET_CLIENT_CAPS, 0, 3, 0, 1 };
         send_encrypted_frame(sock, &tx_stream, capsPkt, sizeof(capsPkt));
+        if (!s_userCancelled && furiganaMode) {
+            uint8_t furiPkt[5] = { CMD_REQUEST_FURIGANA, 0, 0, 0, 0 };
+            send_encrypted_frame(sock, &tx_stream, furiPkt, sizeof(furiPkt));
+        }
 
         // Send per-user AnkiWeb credentials if configured on SD card
         if (!s_userCancelled && !s_ankiUser.empty() && !s_ankiPass.empty()) {
@@ -5475,10 +5479,6 @@ namespace CTRPluginFramework
         // Send 3DS console identity so server records/updates this device
         if (!s_userCancelled) {
             OCR_SendDeviceInfo(sock, &tx_stream);
-        }
-        if (!s_userCancelled && furiganaMode) {
-            uint8_t furiPkt[5] = { CMD_REQUEST_FURIGANA, 0, 0, 0, 0 };
-            send_encrypted_frame(sock, &tx_stream, furiPkt, sizeof(furiPkt));
         }
         s_userCancelEnabled = false;
         if (s_userCancelled) {

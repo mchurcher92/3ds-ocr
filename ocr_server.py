@@ -2212,9 +2212,13 @@ class JapaneseOCRDictionaryPipeline:
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._ocr_exec_lock = threading.Lock()
+        self._det_lock = threading.Lock()
+        self._paddle_lock = threading.Lock()
         self._screen_cache_lock = threading.Lock()
         self._screen_lines_cache: Dict[Tuple[str, str], List[DetectedLine]] = {}
         self._screen_cache_inflight: Dict[Tuple[str, str], threading.Event] = {}
+        self._sub_boxes_cache: Dict[str, Optional[List[Tuple[int, int, int, int]]]] = {}
+        self._sub_boxes_inflight: Dict[str, threading.Event] = {}
         self._hybrid_any_ready: Dict[str, threading.Event] = {}
         self._gemini_cooldown_until: Dict[str, float] = {}
         self._detector = None
@@ -3022,27 +3026,19 @@ class JapaneseOCRDictionaryPipeline:
             return cleaned, (clean_r or cleaned), h_lead, h_trail
         return "", "", False, False
 
-    def _recognize_line_crop_all_engines(
+    def _prepare_ocr_crop(
         self,
         screen_img: Image.Image,
         bbox: Tuple[int, int, int, int],
-    ) -> Tuple[str, bool, bool, str, Dict[str, str], Dict[str, str]]:
-        """
-        Run a single line bounding box through all 4 Japanese OCR engines:
-          1. MangaOCR (`"Manga"`)
-          2. PaddleOCR Japanese v4 (`"Paddle"`)
-          3. YomiToku PARSeq-Small (`"Yomi"`)
-          4. NDLOCR-Lite PARSeq (`"NDL"`)
-        Returns `(primary_text, has_lead, has_trail, primary_raw, engine_texts, engine_raw_texts)`.
-        """
+    ) -> Optional[Tuple[Image.Image, Image.Image]]:
+        """Extract normalized padded RGB crop and tight NDL crop for a line bounding box."""
         w, h = screen_img.size
         x1 = max(0, min(w, int(bbox[0]) - 2))
         y1 = max(0, min(h, int(bbox[1]) - 2))
         x2 = max(0, min(w, int(bbox[2]) + 2))
         y2 = max(0, min(h, int(bbox[3]) + 2))
         if x2 <= x1 or y2 <= y1:
-            empty = {eng: "" for eng in OCR_ENGINE_NAMES}
-            return "", False, False, "", dict(empty), dict(empty), []
+            return None
         rgb_crop = screen_img.crop((x1, y1, x2, y2)).convert("RGB")
         rgb_arr = np.array(rgb_crop, dtype=np.float32)
         crop = rgb_crop.convert("L")
@@ -3063,8 +3059,6 @@ class JapaneseOCRDictionaryPipeline:
             p10 = float(np.percentile(core, 10))
             p90 = float(np.percentile(core, 90))
 
-            # Detect colored status badges / buttons (e.g. Pokémon paralysis badge 'まひ',
-            # poison 'どく', burn 'やけど', freeze 'こおり') with white/light text.
             r_c = rgb_arr[:, :, 0]
             g_c = rgb_arr[:, :, 1]
             b_c = rgb_arr[:, :, 2]
@@ -3108,6 +3102,39 @@ class JapaneseOCRDictionaryPipeline:
         crop_autocontrast = ImageOps.autocontrast(crop, cutoff=1)
         crop_padded_rgb = ImageOps.expand(crop_autocontrast, border=6, fill=255).convert("RGB")
         tight_for_ndl = crop_autocontrast.convert("RGB") if is_light_on_dark else rgb_crop
+        return crop_padded_rgb, tight_for_ndl
+
+    def _run_paddle_rec_raw(self, crop_padded_rgb: Image.Image) -> str:
+        """Run thread-safe PaddleOCR recognition on a preprocessed RGB line crop."""
+        if self._paddle_ocr is None:
+            return ""
+        bgr_pad = np.array(crop_padded_rgb)[:, :, ::-1]
+        with self._paddle_lock:
+            if getattr(self, "_paddle_ocr_v3", False):
+                p_out = self._paddle_ocr(bgr_pad)
+                p_txts = getattr(p_out, "txts", None)
+                return p_txts[0] if (p_txts and len(p_txts) > 0) else ""
+            p_res, _ = self._paddle_ocr([bgr_pad])
+            return p_res[0][0] if (p_res and p_res[0]) else ""
+
+    def _recognize_line_crop_all_engines(
+        self,
+        screen_img: Image.Image,
+        bbox: Tuple[int, int, int, int],
+    ) -> Tuple[str, bool, bool, str, Dict[str, str], Dict[str, str]]:
+        """
+        Run a single line bounding box through all 4 Japanese OCR engines:
+          1. MangaOCR (`"Manga"`)
+          2. PaddleOCR Japanese v4 (`"Paddle"`)
+          3. YomiToku PARSeq-Small (`"Yomi"`)
+          4. NDLOCR-Lite PARSeq (`"NDL"`)
+        Returns `(primary_text, has_lead, has_trail, primary_raw, engine_texts, engine_raw_texts)`.
+        """
+        prep = self._prepare_ocr_crop(screen_img, bbox)
+        if prep is None:
+            empty = {eng: "" for eng in OCR_ENGINE_NAMES}
+            return "", False, False, "", dict(empty), dict(empty), []
+        crop_padded_rgb, tight_for_ndl = prep
 
         _clean_pair = self._clean_ocr_text_pair
 
@@ -3131,14 +3158,7 @@ class JapaneseOCRDictionaryPipeline:
         # 2. PaddleOCR Japanese v4
         if self._paddle_ocr is not None:
             try:
-                bgr_pad = np.array(crop_padded_rgb)[:, :, ::-1]
-                if getattr(self, "_paddle_ocr_v3", False):
-                    p_out = self._paddle_ocr(bgr_pad)
-                    p_txts = getattr(p_out, "txts", None)
-                    p_raw = p_txts[0] if (p_txts and len(p_txts) > 0) else ""
-                else:
-                    p_res, _ = self._paddle_ocr([bgr_pad])
-                    p_raw = p_res[0][0] if (p_res and p_res[0]) else ""
+                p_raw = self._run_paddle_rec_raw(crop_padded_rgb)
                 c_txt, r_txt, hl, ht = _clean_pair(p_raw)
                 engine_texts["Paddle"] = c_txt
                 engine_raw_texts["Paddle"] = r_txt
@@ -3495,7 +3515,42 @@ class JapaneseOCRDictionaryPipeline:
             if sx2 - sx1 >= 6 and sy2 - sy1 >= 6:
                 sub_boxes.append((sx1, sy1, sx2, sy2))
 
-        return sub_boxes if sub_boxes else [bbox]
+        return sub_boxes
+
+    def _get_or_detect_screen_sub_boxes(
+        self, screen_img: Image.Image
+    ) -> Optional[List[Tuple[int, int, int, int]]]:
+        """Cached, deduplicated DBNet sub-box detection across screen bundles and furigana."""
+        digest = hashlib.blake2b(screen_img.tobytes(), digest_size=16).hexdigest()
+        inflight_evt: Optional[threading.Event] = None
+        is_owner = False
+        while True:
+            with self._screen_cache_lock:
+                if digest in self._sub_boxes_cache:
+                    cached = self._sub_boxes_cache[digest]
+                    return list(cached) if cached is not None else None
+                inflight_evt = self._sub_boxes_inflight.get(digest)
+                if inflight_evt is None:
+                    inflight_evt = threading.Event()
+                    self._sub_boxes_inflight[digest] = inflight_evt
+                    is_owner = True
+                    break
+            inflight_evt.wait(timeout=15.0)
+
+        try:
+            sub_boxes = self._detect_screen_sub_boxes(screen_img)
+            with self._screen_cache_lock:
+                if len(self._sub_boxes_cache) >= 16:
+                    oldest_key = next(iter(self._sub_boxes_cache))
+                    self._sub_boxes_cache.pop(oldest_key, None)
+                self._sub_boxes_cache[digest] = list(sub_boxes) if sub_boxes is not None else None
+            return list(sub_boxes) if sub_boxes is not None else None
+        finally:
+            if is_owner and inflight_evt is not None:
+                with self._screen_cache_lock:
+                    if self._sub_boxes_inflight.get(digest) is inflight_evt:
+                        self._sub_boxes_inflight.pop(digest, None)
+                inflight_evt.set() if sub_boxes else [bbox]
 
     @staticmethod
     def _get_configured_ocr_mode() -> str:
@@ -4221,10 +4276,9 @@ class JapaneseOCRDictionaryPipeline:
                 evt_obj.set()
 
         try:
-            with self._ocr_exec_lock:
-                per_screen_sub_boxes: Dict[str, Optional[List[Tuple[int, int, int, int]]]] = {
-                    d: self._detect_screen_sub_boxes(img) for d, img in uncached_gemini_specs
-                }
+            per_screen_sub_boxes: Dict[str, Optional[List[Tuple[int, int, int, int]]]] = {
+                d: self._get_or_detect_screen_sub_boxes(img) for d, img in uncached_gemini_specs
+            }
 
             crop_specs: List[Tuple[Image.Image, Tuple[int, int, int, int]]] = []
             slice_ranges: Dict[str, Tuple[int, int]] = {}
@@ -4417,14 +4471,15 @@ class JapaneseOCRDictionaryPipeline:
 
         w, h = screen_img.size
         img_np = np.array(screen_img)
-        det_out = self._detector(
-            img_np,
-            use_det=True,
-            use_cls=False,
-            use_rec=False,
-            box_thresh=0.2,
-            unclip_ratio=2.0,
-        )
+        with self._det_lock:
+            det_out = self._detector(
+                img_np,
+                use_det=True,
+                use_cls=False,
+                use_rec=False,
+                box_thresh=0.2,
+                unclip_ratio=2.0,
+            )
         if hasattr(det_out, "boxes"):
             boxes = det_out.boxes
         elif isinstance(det_out, tuple):
@@ -4454,6 +4509,41 @@ class JapaneseOCRDictionaryPipeline:
                 sub_boxes.append(sub_box)
 
         return sub_boxes
+
+    def _get_or_detect_screen_sub_boxes(
+        self, screen_img: Image.Image
+    ) -> Optional[List[Tuple[int, int, int, int]]]:
+        """Cached, deduplicated DBNet sub-box detection across screen bundles and furigana."""
+        digest = hashlib.blake2b(screen_img.tobytes(), digest_size=16).hexdigest()
+        inflight_evt: Optional[threading.Event] = None
+        is_owner = False
+        while True:
+            with self._screen_cache_lock:
+                if digest in self._sub_boxes_cache:
+                    cached = self._sub_boxes_cache[digest]
+                    return list(cached) if cached is not None else None
+                inflight_evt = self._sub_boxes_inflight.get(digest)
+                if inflight_evt is None:
+                    inflight_evt = threading.Event()
+                    self._sub_boxes_inflight[digest] = inflight_evt
+                    is_owner = True
+                    break
+            inflight_evt.wait(timeout=15.0)
+
+        try:
+            sub_boxes = self._detect_screen_sub_boxes(screen_img)
+            with self._screen_cache_lock:
+                if len(self._sub_boxes_cache) >= 16:
+                    oldest_key = next(iter(self._sub_boxes_cache))
+                    self._sub_boxes_cache.pop(oldest_key, None)
+                self._sub_boxes_cache[digest] = list(sub_boxes) if sub_boxes is not None else None
+            return list(sub_boxes) if sub_boxes is not None else None
+        finally:
+            if is_owner and inflight_evt is not None:
+                with self._screen_cache_lock:
+                    if self._sub_boxes_inflight.get(digest) is inflight_evt:
+                        self._sub_boxes_inflight.pop(digest, None)
+                inflight_evt.set()
 
     def _recognize_local_detected_line(
         self, screen_img: Image.Image, sub_box: Tuple[int, int, int, int]
@@ -4742,7 +4832,7 @@ class JapaneseOCRDictionaryPipeline:
         Run DBNet (`use_det=True, use_rec=False`) and recognize each detected sub-box
         via either Gemini Batch OCR (`"gemini_cached"`) or the 4 local engines (`"local_cached"`).
         """
-        sub_boxes = self._detect_screen_sub_boxes(screen_img)
+        sub_boxes = self._get_or_detect_screen_sub_boxes(screen_img)
         if sub_boxes is None:
             return self._detect_screen_lines_pytesseract_fallback(screen_img)
         if not sub_boxes:
@@ -7415,13 +7505,57 @@ class JapaneseOCRDictionaryPipeline:
         self, screen_img: Image.Image
     ) -> List[Tuple[int, int, int, int, str]]:
         """
-        Fast furigana pass over a 3DS screen: runs local line detection, filters ruby,
-        and tokenizes kanji-containing lines with Fugashi to emit `(x1, x2, y1, y2, kana)`
-        spans positioned over only the kanji characters of each morpheme.
+        Fast furigana pass over a 3DS screen: reuses cached lines if already ready,
+        otherwise runs DBNet + fast PaddleOCR-only recognition (bypassing slow
+        MangaOCR/YomiToku/NDLOCR and their exec lock), filters ruby, and tokenizes
+        kanji lines with Fugashi to emit `(x1, x2, y1, y2, kana)` spans.
         """
-        lines = self.detect_screen_lines(screen_img, ocr_mode="local_cached")
+        if self._tagger is None:
+            return []
+
+        digest = hashlib.blake2b(screen_img.tobytes(), digest_size=16).hexdigest()
+        lines: Optional[List[DetectedLine]] = None
+        with self._screen_cache_lock:
+            if (digest, "gemini_cached") in self._screen_lines_cache:
+                lines = list(self._screen_lines_cache[(digest, "gemini_cached")])
+            elif (digest, "local_cached") in self._screen_lines_cache:
+                lines = list(self._screen_lines_cache[(digest, "local_cached")])
+
+        if lines is None:
+            if self._detector is not None and self._paddle_ocr is not None:
+                sub_boxes = self._get_or_detect_screen_sub_boxes(screen_img)
+                if not sub_boxes:
+                    return []
+                raw_lines: List[DetectedLine] = []
+                for sub_box in sub_boxes:
+                    prep = self._prepare_ocr_crop(screen_img, sub_box)
+                    if prep is None:
+                        continue
+                    crop_padded_rgb, _ = prep
+                    try:
+                        p_raw = self._run_paddle_rec_raw(crop_padded_rgb)
+                    except Exception:
+                        continue
+                    c_txt, r_txt, hl, ht = self._clean_ocr_text_pair(p_raw)
+                    if c_txt and not is_noise_chunk(r_txt or c_txt):
+                        sx1, sy1, sx2, sy2 = sub_box
+                        is_vert = (sy2 - sy1) > (sx2 - sx1) * 1.5
+                        raw_lines.append(
+                            DetectedLine(
+                                sub_box,
+                                c_txt,
+                                is_vert,
+                                hl,
+                                ht,
+                                raw_text=r_txt or c_txt,
+                            )
+                        )
+                lines = self._filter_overlapping_lines(raw_lines)
+            else:
+                lines = self.detect_screen_lines(screen_img, ocr_mode="local_cached")
+
         lines = self._filter_furigana_region_lines(lines)
-        if not lines or self._tagger is None:
+        if not lines:
             return []
 
         def _is_kanji(ch: str) -> bool:
@@ -11232,6 +11366,7 @@ def handle_3ds_session(
                             for scr_id, scr_img in ((SCREEN_ID_TOP, top_img), (SCREEN_ID_BOTTOM, bot_img)):
                                 if session_closed.is_set():
                                     return
+                                tf0 = time.monotonic()
                                 f_items = pipeline.compute_screen_furigana(scr_img)
                                 if session_closed.is_set():
                                     return
@@ -11250,8 +11385,8 @@ def handle_3ds_session(
                                 hdr = struct.pack(POPUP_HEADER_FMT, scr_id | POPUP_FURIGANA_FLAG, len(payload))
                                 _safe_send_pair(hdr, payload)
                                 logger.info(
-                                    "Sent %d furigana spans (%d bytes) for Screen_ID=%d.",
-                                    len(f_items), len(payload), scr_id,
+                                    "Sent %d furigana spans (%d bytes) for Screen_ID=%d (%.2fs).",
+                                    len(f_items), len(payload), scr_id, time.monotonic() - tf0,
                                 )
                         except Exception as exc:
                             logger.warning("Furigana worker failed: %s", exc)
