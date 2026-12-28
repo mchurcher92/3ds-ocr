@@ -7559,6 +7559,7 @@ class JapaneseOCRDictionaryPipeline:
 
         kana_only_re = re.compile(r"^[\u3040-\u309F\u30A0-\u30FF\u30FC\u30FD\u30FE\u309D\u309E\s・…。、.,\-―～~]+$")
         kanji_re = re.compile(r"[\u4E00-\u9FFF\u3005]")
+        norm_strip_re = re.compile(r"[\s。、.,・…！？!?「」『』()（）]+")
 
         def _line_txt(ln: DetectedLine) -> str:
             t = (ln.text or ln.raw_text or "").strip()
@@ -7571,12 +7572,18 @@ class JapaneseOCRDictionaryPipeline:
                             return v.strip()
             return ""
 
+        def _norm_text(s: str) -> str:
+            return norm_strip_re.sub("", s)
+
         texts = [_line_txt(ln) for ln in lines]
+        norm_texts = [_norm_text(t) for t in texts]
         keep: List[DetectedLine] = []
         for idx, cand in enumerate(lines):
             ct = texts[idx]
+            ct_norm = norm_texts[idx]
             is_ruby = False
-            if ct and len(ct) <= 16 and kana_only_re.fullmatch(ct):
+            if ct and len(ct) <= 16:
+                is_kana_ruby = bool(kana_only_re.fullmatch(ct))
                 cx1, cy1, cx2, cy2 = cand.bbox
                 cw = max(1, cx2 - cx1)
                 ch = max(1, cy2 - cy1)
@@ -7586,7 +7593,21 @@ class JapaneseOCRDictionaryPipeline:
                     if j == idx or cand.is_vertical != host.is_vertical:
                         continue
                     ht = texts[j]
-                    if not ht or not kanji_re.search(ht):
+                    if not ht:
+                        continue
+                    ht_norm = norm_texts[j]
+                    is_dup_of_host = bool(
+                        ct_norm
+                        and ht_norm
+                        and (
+                            ct_norm == ht_norm
+                            or (len(ct_norm) >= 2 and ct_norm in ht_norm)
+                        )
+                    )
+                    if is_kana_ruby:
+                        if not kanji_re.search(ht):
+                            continue
+                    elif not is_dup_of_host:
                         continue
                     hx1, hy1, hx2, hy2 = host.bbox
                     hw = max(1, hx2 - hx1)
