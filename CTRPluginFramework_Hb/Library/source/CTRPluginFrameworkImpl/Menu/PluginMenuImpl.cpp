@@ -21,6 +21,38 @@ extern "C" {
 
 namespace CTRPluginFramework
 {
+    static void WaitKeyAndHidRingClear(u32 mask)
+    {
+        if (mask == 0)
+            return;
+
+        while ((Controller::GetKeysDown(true) & mask) != 0 && !SystemImpl::WantsToSleep())
+        {
+            Controller::Update();
+            Sleep(Milliseconds(16));
+        }
+
+        for (int f = 0; f < 40 && !SystemImpl::WantsToSleep(); ++f)
+        {
+            Controller::Update();
+            bool dirty = false;
+            if (hidSharedMem != nullptr)
+            {
+                if ((hidSharedMem[7] & mask) != 0)
+                    dirty = true;
+                for (int i = 0; i < 8 && !dirty; ++i)
+                {
+                    int j = 10 + i * 4;
+                    if (((hidSharedMem[j] | hidSharedMem[j + 1] | hidSharedMem[j + 2]) & mask) != 0)
+                        dirty = true;
+                }
+            }
+            if (!dirty)
+                break;
+            Sleep(Milliseconds(16));
+        }
+    }
+
     PluginMenuImpl  *PluginMenuImpl::_runningInstance = nullptr;
     Mutex           PluginMenuImpl::_trashBinMutex;
 
@@ -258,16 +290,7 @@ namespace CTRPluginFramework
                         if (OnClosing != nullptr)
                             OnClosing();
 
-                        while ((Controller::GetKeysDown(true) & Preferences::MenuHotkeys) != 0 && !SystemImpl::WantsToSleep())
-                        {
-                            Controller::Update();
-                            Sleep(Milliseconds(16));
-                        }
-                        for (int f = 0; f < 10 && !SystemImpl::WantsToSleep(); ++f)
-                        {
-                            Controller::Update();
-                            Sleep(Milliseconds(16));
-                        }
+                        WaitKeyAndHidRingClear(Preferences::MenuHotkeys);
                         ProcessImpl::Play(true);
                         _isOpen = false;
                         openManager.Clear();
@@ -395,16 +418,7 @@ namespace CTRPluginFramework
                         SoundEngine::PlayMenuSound(SoundEngine::Event::CANCEL);
                     if (shouldClose && !SystemImpl::WantsToSleep())
                     {
-                        while ((Controller::GetKeysDown(true) & Key::B) != 0 && !SystemImpl::WantsToSleep())
-                        {
-                            Controller::Update();
-                            Sleep(Milliseconds(16));
-                        }
-                        for (int f = 0; f < 10 && !SystemImpl::WantsToSleep(); ++f)
-                        {
-                            Controller::Update();
-                            Sleep(Milliseconds(16));
-                        }
+                        WaitKeyAndHidRingClear(Key::B);
                     }
                     ProcessImpl::Play(true);
                     HbBootLog("[menu] after Play");

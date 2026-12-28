@@ -3878,16 +3878,22 @@ namespace CTRPluginFramework
         int ttsCsndChn = -1;
         u8 *ttsLinearBuf = nullptr;
         u32 ttsLinearSize = 0;
+        int ttsBufKind = 0; // 0=none, 1=heap (memalign/free), 2=svc (MEMOP_ALLOC_LINEAR)
         auto StopAndClearTtsAudio = [&](void) {
             if (ttsCsndInited && ttsCsndChn >= 0) {
                 CSND_SetPlayStateR(ttsCsndChn, 0);
                 csndExecCmds(true);
             }
             if (ttsLinearBuf != nullptr) {
-                u32 dummy = 0;
-                svcControlMemoryUnsafe(&dummy, (u32)ttsLinearBuf, ttsLinearSize, MEMOP_FREE, (MemPerm)0);
+                if (ttsBufKind == 1) {
+                    free(ttsLinearBuf);
+                } else if (ttsBufKind == 2) {
+                    u32 dummy = 0;
+                    svcControlMemoryUnsafe(&dummy, (u32)ttsLinearBuf, ttsLinearSize, MEMOP_FREE, (MemPerm)0);
+                }
                 ttsLinearBuf = nullptr;
                 ttsLinearSize = 0;
+                ttsBufKind = 0;
             }
         };
         auto ShutdownTtsCsnd = [&](void) {
@@ -4963,25 +4969,44 @@ namespace CTRPluginFramework
                                     ttsCsndChn = picked;
                                 }
                                 StopAndClearTtsAudio();
-                                u32 aligned = (adpcmSize + 0xFFFu) & ~0xFFFu;
-                                u32 outAddr = 0;
-                                Result ar = svcControlMemoryUnsafe(&outAddr, 0, aligned,
-                                    (MemOp)(MEMOP_REGION_SYSTEM | MEMOP_ALLOC_LINEAR), (MemPerm)(MEMPERM_READ | MEMPERM_WRITE));
-                                if (R_FAILED(ar) || outAddr == 0) {
-                                    outAddr = 0;
-                                    ar = svcControlMemoryUnsafe(&outAddr, 0, aligned,
+                                u32 physAddr = 0;
+                                u8 *heapBuf = (u8 *)memalign(0x80, adpcmSize);
+                                if (heapBuf != nullptr) {
+                                    u32 basePa = svcConvertVAToPA(heapBuf, false);
+                                    bool contiguous = (basePa != 0);
+                                    for (u32 off = 0x1000; contiguous && off < adpcmSize; off += 0x1000) {
+                                        if (svcConvertVAToPA(heapBuf + off, false) != basePa + off) {
+                                            contiguous = false;
+                                        }
+                                    }
+                                    if (contiguous) {
+                                        ttsLinearBuf = heapBuf;
+                                        ttsLinearSize = adpcmSize;
+                                        ttsBufKind = 1;
+                                        physAddr = basePa;
+                                    } else {
+                                        free(heapBuf);
+                                    }
+                                }
+                                if (ttsLinearBuf == nullptr) {
+                                    u32 aligned = (adpcmSize + 0xFFFu) & ~0xFFFu;
+                                    u32 outAddr = 0;
+                                    Result ar = svcControlMemoryUnsafe(&outAddr, 0, aligned,
                                         (MemOp)(MEMOP_REGION_APP | MEMOP_ALLOC_LINEAR), (MemPerm)(MEMPERM_READ | MEMPERM_WRITE));
+                                    if (R_FAILED(ar) || outAddr == 0) {
+                                        char ebuf[40];
+                                        snprintf(ebuf, sizeof(ebuf), "Audio alloc err: 0x%08lX", (unsigned long)ar);
+                                        setTtsBanner(2, ebuf);
+                                        continue;
+                                    }
+                                    ttsLinearBuf = (u8 *)outAddr;
+                                    ttsLinearSize = aligned;
+                                    ttsBufKind = 2;
+                                    physAddr = svcConvertVAToPA(ttsLinearBuf, false);
                                 }
-                                if (R_FAILED(ar) || outAddr == 0) {
-                                    setTtsBanner(2, "Audio alloc err");
-                                    continue;
-                                }
-                                ttsLinearBuf = (u8 *)outAddr;
-                                ttsLinearSize = aligned;
                                 memcpy(ttsLinearBuf, rxBuf.data() + 0xC0, adpcmSize);
                                 svcFlushProcessDataCache(CUR_PROCESS_HANDLE, (u32)ttsLinearBuf, adpcmSize);
                                 CSND_FlushDataCache(ttsLinearBuf, adpcmSize);
-                                u32 physAddr = svcConvertVAToPA(ttsLinearBuf, false);
                                 if (physAddr == 0) {
                                     StopAndClearTtsAudio();
                                     setTtsBanner(2, "Audio PA err");
