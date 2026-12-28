@@ -14,6 +14,7 @@ Handles:
 from dataclasses import dataclass, field
 from contextlib import contextmanager
 import base64
+import concurrent.futures
 import hashlib
 import hmac
 import html
@@ -3806,6 +3807,48 @@ class JapaneseOCRDictionaryPipeline:
             return merged
         return {}
 
+    @staticmethod
+    def _detect_batch_ocr_row_shift(
+        local_ids: List[str],
+        parsed: Dict[str, str],
+        box_by_id: Dict[str, Tuple[int, int, int, int]],
+    ) -> Optional[str]:
+        """Return a diagnostic message if any parsed row exhibits impossible character density (row-ID shift)."""
+        half_punct = "、。「」『』（）・…ー！？"
+        for lid in local_ids:
+            text = parsed.get(lid)
+            box = box_by_id.get(lid)
+            if not isinstance(text, str) or box is None:
+                continue
+            compact = "".join(ch for ch in text if not ch.isspace())
+            if not compact:
+                continue
+            eff_chars = 0.0
+            for ch in compact:
+                if unicodedata.east_asian_width(ch) in ("W", "F") and ch not in half_punct:
+                    eff_chars += 1.0
+                else:
+                    eff_chars += 0.5
+            if eff_chars < 4.0:
+                continue
+            bx1, by1, bx2, by2 = box
+            bw = max(1, bx2 - bx1)
+            bh = max(1, by2 - by1)
+            if bh > bw * 1.5:
+                primary = bh
+                secondary = bw
+            else:
+                primary = bw
+                secondary = bh
+            px_per_char = primary / eff_chars
+            min_px_per_char = max(4.5, secondary * 0.42)
+            if px_per_char < min_px_per_char:
+                return (
+                    f"row_id={lid} box={bw}x{bh} text={text!r} "
+                    f"px_per_char={px_per_char:.2f} < min={min_px_per_char:.2f}"
+                )
+        return None
+
     def _batch_ocr_crops_with_gemini(
         self,
         crop_specs: List[Tuple[Image.Image, Tuple[int, int, int, int]]],
@@ -3816,22 +3859,23 @@ class JapaneseOCRDictionaryPipeline:
     ) -> Dict[int, str]:
         """
         Batch-transcribe detected text crop boxes (possibly spanning multiple screens)
-        in a single Gemini call using a native 1x stacked PNG strip sheet.
+        in Gemini calls using native 1x stacked PNG strip sheets with row-shift validation.
         Returns `{crop_index: raw_japanese_text}` for recognized entries.
         """
         if not crop_specs or not _load_gemini_api_keys():
             return {}
 
         rgb_cache: Dict[int, Image.Image] = {}
-        pad_x = 40
-        row_gap = 6
-        chunk_size = 24
-        prepared_chunks: List[Tuple[List[str], List[Dict[str, Any]]]] = []
+        pad_x = 46
+        row_gap = 10
+        chunk_size = 8
+        prepared_chunks: List[Tuple[List[str], Dict[str, Tuple[int, int, int, int]], List[Dict[str, Any]]]] = []
 
         for start_idx in range(0, len(crop_specs), chunk_size):
             chunk = crop_specs[start_idx : start_idx + chunk_size]
             crops: List[Image.Image] = []
             local_ids: List[str] = []
+            box_by_id: Dict[str, Tuple[int, int, int, int]] = {}
             for offset, (src_img, (bx1, by1, bx2, by2)) in enumerate(chunk):
                 img_key = id(src_img)
                 rgb_src = rgb_cache.get(img_key)
@@ -3845,8 +3889,10 @@ class JapaneseOCRDictionaryPipeline:
                 cy2 = max(0, min(h, by2 + 1))
                 if cx2 <= cx1 or cy2 <= cy1:
                     continue
+                lid = str(start_idx + offset)
                 crops.append(rgb_src.crop((cx1, cy1, cx2, cy2)))
-                local_ids.append(str(start_idx + offset))
+                local_ids.append(lid)
+                box_by_id[lid] = (bx1, by1, bx2, by2)
 
             if not crops:
                 continue
@@ -3856,10 +3902,15 @@ class JapaneseOCRDictionaryPipeline:
             canvas_h = sum(rh + row_gap for rh in row_heights) + row_gap
             sheet = Image.new("RGB", (canvas_w, canvas_h), (24, 24, 24))
             draw = ImageDraw.Draw(sheet)
+            draw.line((pad_x - 4, 0, pad_x - 4, canvas_h - 1), fill=(70, 70, 70))
             y_cur = row_gap
-            for lid, c, rh in zip(local_ids, crops, row_heights):
-                draw.rectangle((4, y_cur, 34, y_cur + 16), fill=(0, 120, 215))
-                draw.text((7, y_cur + 2), lid, fill=(255, 255, 255))
+            for row_idx, (lid, c, rh) in enumerate(zip(local_ids, crops, row_heights)):
+                if row_idx > 0:
+                    div_y = y_cur - row_gap // 2
+                    draw.line((0, div_y, canvas_w - 1, div_y), fill=(90, 90, 90))
+                badge_y = y_cur + (rh - 16) // 2
+                draw.rectangle((4, badge_y, 38, badge_y + 16), fill=(0, 120, 215))
+                draw.text((7, badge_y + 2), lid, fill=(255, 255, 255))
                 sheet.paste(c, (pad_x, y_cur + (rh - c.height) // 2))
                 y_cur += rh + row_gap
 
@@ -3869,6 +3920,7 @@ class JapaneseOCRDictionaryPipeline:
 
             prompt = (
                 "Transcribe the exact Japanese text shown in each numbered row image. "
+                "Match each row's exact blue ID number on the left to the text to its right; do not skip or shift row IDs. "
                 "Pay careful attention to dakuten/handakuten (゛/゜, e.g. が vs か, ば vs は, ぱ vs は) and small kana (っ, ゃ, ゅ, ょ). "
                 "Preserve punctuation exactly as shown. Do not translate. "
                 "If a row contains only non-text graphics or no readable text, return an empty string.\n"
@@ -3879,7 +3931,7 @@ class JapaneseOCRDictionaryPipeline:
                 {"text": prompt},
                 {"inline_data": {"mime_type": "image/png", "data": b64}},
             ]
-            prepared_chunks.append((local_ids, parts))
+            prepared_chunks.append((local_ids, box_by_id, parts))
 
         if not prepared_chunks:
             return {}
@@ -3917,14 +3969,13 @@ class JapaneseOCRDictionaryPipeline:
             round_auth_errors = 0
             round_rate_limited = 0
 
-            for chunk_idx in pending_chunks:
+            def _run_chunk(chunk_idx: int) -> Tuple[int, Dict[str, int], Optional[str]]:
                 if cancel_event is not None and cancel_event.is_set():
-                    next_pending.append(chunk_idx)
-                    continue
-                local_ids, parts = prepared_chunks[chunk_idx]
+                    return chunk_idx, {}, None
+                _local_ids, _box_by_id, _parts = prepared_chunks[chunk_idx]
                 call_meta: Dict[str, int] = {}
                 raw_json = self._call_gemini_generate_content(
-                    parts=parts,
+                    parts=_parts,
                     generation_config={
                         "temperature": 0.0,
                         "maxOutputTokens": 1024,
@@ -3939,6 +3990,18 @@ class JapaneseOCRDictionaryPipeline:
                     cancel_event=cancel_event,
                     meta_out=call_meta,
                 )
+                return chunk_idx, call_meta, raw_json
+
+            if len(pending_chunks) > 1:
+                max_workers = min(3, len(pending_chunks))
+                with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+                    futures = [executor.submit(_run_chunk, ci) for ci in pending_chunks]
+                    chunk_outcomes = [fut.result() for fut in futures]
+            else:
+                chunk_outcomes = [_run_chunk(ci) for ci in pending_chunks]
+
+            for chunk_idx, call_meta, raw_json in chunk_outcomes:
+                local_ids, box_by_id, _parts = prepared_chunks[chunk_idx]
                 round_attempts += call_meta.get("attempts", 0)
                 round_auth_errors += call_meta.get("auth_errors", 0)
                 round_rate_limited += call_meta.get("rate_limited", 0)
@@ -3948,13 +4011,22 @@ class JapaneseOCRDictionaryPipeline:
                     try:
                         parsed = self._parse_batch_ocr_json_response(raw_json)
                         if parsed:
-                            matched_any = False
-                            for lid in local_ids:
-                                if lid in parsed and isinstance(parsed[lid], str):
-                                    results[int(lid)] = parsed[lid]
-                                    matched_any = True
-                            if matched_any:
+                            shift_reason = self._detect_batch_ocr_row_shift(local_ids, parsed, box_by_id)
+                            if shift_reason is not None:
+                                logger.warning(
+                                    "Gemini batch OCR row-shift detected in chunk %s (%s); discarding chunk so local OCR handles these lines.",
+                                    local_ids,
+                                    shift_reason,
+                                )
                                 parsed_ok = True
+                            else:
+                                matched_any = False
+                                for lid in local_ids:
+                                    if lid in parsed and isinstance(parsed[lid], str):
+                                        results[int(lid)] = parsed[lid]
+                                        matched_any = True
+                                if matched_any:
+                                    parsed_ok = True
                     except Exception as exc:
                         logger.warning("Gemini batch OCR JSON parse failed (%s).", exc)
                 if not parsed_ok:
