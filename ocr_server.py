@@ -7337,6 +7337,7 @@ class JapaneseOCRDictionaryPipeline:
             by2 = min(h, mid_y + 12)
 
         all_screen_lines = self.detect_screen_lines(screen_img)
+        all_screen_lines = self._filter_furigana_region_lines(all_screen_lines)
         matched_lines: List[DetectedLine] = []
         for ln in all_screen_lines:
             lx1, ly1, lx2, ly2 = ln.bbox
