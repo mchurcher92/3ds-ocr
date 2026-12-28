@@ -46,7 +46,7 @@ from collections import deque
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 import numpy as np
 import torch
-from PIL import Image, ImageDraw, ImageFont, ImageOps
+from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageOps
 import psk_store
 from japanese_word_meta import JapaneseWordMetaAnalyzer
 from tts_audio import HybridTTSService
@@ -6924,21 +6924,51 @@ class JapaneseOCRDictionaryPipeline:
         except ValueError:
             return None
 
+    @staticmethod
+    def _encode_pitch_char(ch: str, style: str) -> str:
+        """Map a kana char (U+3040..U+30FF) to a PUA pitch-overline/drop codepoint."""
+        cp = ord(ch)
+        if 0x3040 <= cp <= 0x30FF:
+            if style == "high":
+                return chr(0xE100 + (cp - 0x3040))
+            if style == "drop":
+                return chr(0xE200 + (cp - 0x3040))
+        return ch
+
     @classmethod
     def _format_kana_pitch(cls, kana: str, accent: int) -> str:
-        """Annotate a kana string with compact half-width pitch markers (↗ rise, ↘ downstep)."""
+        """Annotate a kana string with PUA-encoded pitch overlines and downstep drop hooks."""
         if not kana:
             return ""
         morae = cls._split_japanese_morae(kana)
         n = len(morae)
         if n == 0:
             return kana
-        if accent <= 0:
-            return (morae[0] + "↗" + "".join(morae[1:])) if n >= 2 else kana
-        if accent == 1:
-            return morae[0] + "↘" + "".join(morae[1:])
-        drop = min(accent, n)
-        return morae[0] + "↗" + "".join(morae[1:drop]) + "↘" + "".join(morae[drop:])
+        out: List[str] = []
+        drop = min(accent, n) if accent > 0 else 0
+        for i, mora in enumerate(morae):
+            mora_num = i + 1
+            if accent <= 0:
+                style = "high" if mora_num >= 2 else "low"
+            elif accent == 1:
+                style = "drop" if mora_num == 1 else "low"
+            else:
+                if mora_num == 1:
+                    style = "low"
+                elif mora_num < drop:
+                    style = "high"
+                elif mora_num == drop:
+                    style = "drop"
+                else:
+                    style = "low"
+            if style == "drop" and len(mora) > 1:
+                for ch in mora[:-1]:
+                    out.append(cls._encode_pitch_char(ch, "high"))
+                out.append(cls._encode_pitch_char(mora[-1], "drop"))
+            else:
+                for ch in mora:
+                    out.append(cls._encode_pitch_char(ch, style))
+        return "".join(out)
 
     def get_word_pitch_accent(self, headword: str, reading: str) -> str:
         """Return pitch-accented hiragana reading with numeric kernel tag (e.g. 'ちょ↗うじょ↘う [3]'), or ''."""
@@ -7002,6 +7032,7 @@ class JapaneseOCRDictionaryPipeline:
         clean_text = re.sub(r'(?<=\d),(?=\d{3}(?:\D|$))', '', text)
         open_brackets = set("「『（([【")
         out_parts: List[str] = []
+        prev_ended_high = False
         try:
             nodes = self._tagger(clean_text)
             for n in nodes:
@@ -7009,6 +7040,7 @@ class JapaneseOCRDictionaryPipeline:
                 norm_surf = unicodedata.normalize("NFKC", surf).strip()
                 pos1 = str(getattr(n.feature, "pos1", "") or "")
                 is_attached = pos1 in ("助詞", "助動詞", "補助記号", "記号")
+                is_particle = pos1 in ("助詞", "助動詞")
                 is_ws = not norm_surf
 
                 if with_pitch and not is_attached and not is_ws and out_parts:
@@ -7018,11 +7050,13 @@ class JapaneseOCRDictionaryPipeline:
 
                 if norm_surf.isdigit():
                     out_parts.append(self._japanese_number_to_hiragana(norm_surf))
+                    prev_ended_high = False
                     continue
                 if surf in self._custom_dict:
                     c_reading = self._custom_dict[surf][0].get("reading", "")
                     if c_reading:
                         out_parts.append(_kata_to_hira(c_reading))
+                        prev_ended_high = False
                         continue
                 kana = getattr(n.feature, "kana", "") or getattr(n.feature, "pron", "") or ""
                 if not kana:
@@ -7031,12 +7065,21 @@ class JapaneseOCRDictionaryPipeline:
                         out_parts.append(_kata_to_hira(converted))
                     else:
                         out_parts.append(_kata_to_hira(surf))
+                    prev_ended_high = False
                 else:
                     hira_tok = _kata_to_hira(kana)
-                    if with_pitch and not is_attached:
-                        atype = self._parse_unidic_atype(getattr(n.feature, "aType", None))
-                        if atype is not None:
-                            hira_tok = self._format_kana_pitch(hira_tok, atype)
+                    if with_pitch:
+                        if not is_attached:
+                            atype = self._parse_unidic_atype(getattr(n.feature, "aType", None))
+                            if atype is not None:
+                                hira_tok = self._format_kana_pitch(hira_tok, atype)
+                                prev_ended_high = (atype == 0)
+                            else:
+                                prev_ended_high = False
+                        elif is_particle and prev_ended_high:
+                            hira_tok = "".join(self._encode_pitch_char(ch, "high") for ch in hira_tok)
+                        elif not is_particle:
+                            prev_ended_high = False
                     out_parts.append(hira_tok)
             return "".join(out_parts)
         except Exception as exc:
@@ -8280,6 +8323,80 @@ def _wrap_pos_lines(
     return lines or [text]
 
 
+PITCH_KANA_START = 0x3040
+PITCH_KANA_END = 0x30FF
+PITCH_HIGH_PUA_BASE = 0xE100
+PITCH_DROP_PUA_BASE = 0xE200
+
+
+def _decode_pitch_pua_cp(cp: int) -> Tuple[int, str]:
+    """Decode a PUA pitch codepoint into `(base_codepoint, 'low'|'high'|'drop')`."""
+    span = PITCH_KANA_END - PITCH_KANA_START
+    if PITCH_HIGH_PUA_BASE <= cp <= PITCH_HIGH_PUA_BASE + span:
+        return PITCH_KANA_START + (cp - PITCH_HIGH_PUA_BASE), "high"
+    if PITCH_DROP_PUA_BASE <= cp <= PITCH_DROP_PUA_BASE + span:
+        return PITCH_KANA_START + (cp - PITCH_DROP_PUA_BASE), "drop"
+    return cp, "low"
+
+
+def _measure_pitch_text(font: Any, text: str) -> float:
+    """Measure pixel width of text that may contain PUA pitch-accent kana."""
+    total = 0.0
+    for ch in text:
+        base_cp, style = _decode_pitch_pua_cp(ord(ch))
+        try:
+            adv = float(font.getlength(chr(base_cp)))
+        except Exception:
+            adv = 12.0 if base_cp > 0x7E else 7.0
+        if style == "drop":
+            adv += 2.0
+        total += adv
+    return total
+
+
+def _draw_pitch_text(
+    draw: ImageDraw.ImageDraw,
+    xy: Tuple[int, int],
+    text: str,
+    fill: Tuple[int, int, int],
+    font: Any,
+    font_px: int,
+) -> None:
+    """Draw text onto a PIL canvas, rendering PUA pitch-accent overlines and drop hooks."""
+    has_pua = any(_decode_pitch_pua_cp(ord(ch))[1] != "low" for ch in text)
+    if not has_pua:
+        draw.text(xy, text, fill=fill, font=font)
+        return
+    pen_x, pen_y = int(xy[0]), int(xy[1])
+    line_thick = 2 if font_px >= 18 else 1
+    top_pad = 2
+    drop_h = max(5, int(round(font_px * 0.42)))
+    for ch in text:
+        base_cp, style = _decode_pitch_pua_cp(ord(ch))
+        base_ch = chr(base_cp)
+        try:
+            adv = int(round(font.getlength(base_ch)))
+        except Exception:
+            adv = 12 if base_cp > 0x7E else 7
+        draw.text((pen_x, pen_y), base_ch, fill=fill, font=font)
+        if style in ("high", "drop"):
+            adv_out = adv + (2 if style == "drop" else 0)
+            y_top = pen_y - top_pad
+            draw.rectangle(
+                [pen_x, y_top, pen_x + max(1, adv_out) - 1, y_top + line_thick - 1],
+                fill=fill,
+            )
+            if style == "drop":
+                x_r = pen_x + max(1, adv_out) - line_thick
+                draw.rectangle(
+                    [x_r, y_top, pen_x + max(1, adv_out) - 1, y_top + drop_h],
+                    fill=fill,
+                )
+            pen_x += adv_out
+        else:
+            pen_x += adv
+
+
 def compute_popup_scroll_limits(result: DictionaryResult) -> Tuple[int, int]:
     """Return `(max_gloss_scroll_y, max_pos_scroll_x)` for `result`."""
     all_lines = _wrap_result_glosses(result)
@@ -8289,7 +8406,7 @@ def compute_popup_scroll_limits(result: DictionaryResult) -> Tuple[int, int]:
     has_reading = bool(reading_disp and reading_disp != result.headword)
     full_title = f"{result.headword} 【{reading_disp}】" if has_reading else result.headword
     try:
-        title_w = font_title.getlength(full_title)
+        title_w = _measure_pitch_text(font_title, full_title)
     except Exception:
         title_w = len(full_title) * 16
     title_lines_count = 1 if title_w <= 295 else (2 if has_reading else 2)
@@ -8435,7 +8552,7 @@ def render_dictionary_popup(
     has_reading = bool(reading_disp and reading_disp != result.headword)
     full_title = f"{result.headword} 【{reading_disp}】" if has_reading else result.headword
     title_lines: List[str] = []
-    if font_title.getlength(full_title) <= 295:
+    if _measure_pitch_text(font_title, full_title) <= 295:
         title_lines = [full_title]
     elif has_reading:
         _wrap_title_seg(result.headword, 295, 3, title_lines)
@@ -8446,7 +8563,7 @@ def render_dictionary_popup(
         title_lines = [result.headword]
 
     for ti, t_ln in enumerate(title_lines):
-        draw.text((12, 36 + ti * 22), t_ln, fill=(255, 230, 115), font=font_title)
+        _draw_pitch_text(draw, (12, 36 + ti * 22), t_ln, fill=(255, 230, 115), font=font_title, font_px=20)
 
     extra_y = max(0, len(title_lines) - 1) * 22
     pos_y = 64 + extra_y
@@ -8490,7 +8607,7 @@ def render_dictionary_popup(
             line_col = (255, 225, 135)
         else:
             line_col = (235, 240, 248)
-        draw.text((12, y_cursor), line, fill=line_col, font=font_body)
+        _draw_pitch_text(draw, (12, y_cursor), line, fill=line_col, font=font_body, font_px=13)
         y_cursor += 17
 
     # Draw vertical scrollbar on the right edge if definitions exceed visible lines
@@ -8887,31 +9004,65 @@ def build_popup_glyphs(char_pairs: set) -> bytes:
         1: load_cjk_ttf_font(13),
         2: load_cjk_ttf_font(20),
     }
+    font_px_map = {0: 12, 1: 13, 2: 20}
     sorted_pairs = sorted(char_pairs)
     out = bytearray(struct.pack("<H", len(sorted_pairs)))
     for fid, cp in sorted_pairs:
         f = fonts.get(fid, fonts[1])
-        ch = chr(cp)
+        base_cp, pitch_style = _decode_pitch_pua_cp(cp)
+        ch = chr(base_cp)
         try:
             adv = max(0, min(255, int(round(f.getlength(ch)))))
         except Exception:
-            adv = 12 if cp > 0x7E else 7
-        if ch.isspace():
+            adv = 12 if base_cp > 0x7E else 7
+        if pitch_style == "low" and ch.isspace():
             out.extend(struct.pack("<IBBBbbB", cp, fid, 0, 0, 0, 0, adv))
             continue
-        try:
-            mask = f.getmask(ch, mode="L")
-            mw, mh = mask.size
-            bbox = f.getbbox(ch) or (0, 0, mw, mh)
-            ox = max(-128, min(127, int(bbox[0])))
-            oy = max(-128, min(127, int(bbox[1])))
-            mw_c = max(0, min(255, int(mw)))
-            mh_c = max(0, min(255, int(mh)))
-            raw = bytes(mask)
-            if len(raw) != mw_c * mh_c:
-                mw_c, mh_c, raw = 0, 0, b""
-        except Exception:
-            mw_c, mh_c, ox, oy, raw = 0, 0, 0, 0, b""
+        if pitch_style in ("high", "drop"):
+            try:
+                mask = f.getmask(ch, mode="L")
+                mw, mh = mask.size
+                bbox = f.getbbox(ch) or (0, 0, mw, mh)
+                bx0 = max(0, int(bbox[0]))
+                by0 = max(0, int(bbox[1]))
+                font_px = font_px_map.get(fid, 13)
+                line_thick = 2 if fid == 2 else 1
+                top_pad = 2
+                drop_h = max(5, int(round(font_px * 0.42)))
+                adv_out = min(255, adv + (2 if pitch_style == "drop" else 0))
+                canvas_w = max(1, min(255, max(adv_out, bx0 + mw)))
+                canvas_h = max(1, min(255, max(top_pad + by0 + mh, drop_h + 1)))
+                canvas = Image.new("L", (canvas_w, canvas_h), 0)
+                cdraw = ImageDraw.Draw(canvas)
+                cdraw.rectangle([0, 0, max(0, adv_out - 1), line_thick - 1], fill=255)
+                if pitch_style == "drop":
+                    x_r = max(0, adv_out - line_thick)
+                    cdraw.rectangle([x_r, 0, max(0, adv_out - 1), drop_h], fill=255)
+                if mw > 0 and mh > 0:
+                    glyph_img = Image.frombytes("L", (mw, mh), bytes(mask))
+                    glyph_layer = Image.new("L", (canvas_w, canvas_h), 0)
+                    glyph_layer.paste(glyph_img, (bx0, top_pad + by0))
+                    canvas = ImageChops.lighter(canvas, glyph_layer)
+                mw_c, mh_c = canvas_w, canvas_h
+                ox, oy = 0, -top_pad
+                raw = canvas.tobytes()
+                adv = adv_out
+            except Exception:
+                mw_c, mh_c, ox, oy, raw = 0, 0, 0, 0, b""
+        else:
+            try:
+                mask = f.getmask(ch, mode="L")
+                mw, mh = mask.size
+                bbox = f.getbbox(ch) or (0, 0, mw, mh)
+                ox = max(-128, min(127, int(bbox[0])))
+                oy = max(-128, min(127, int(bbox[1])))
+                mw_c = max(0, min(255, int(mw)))
+                mh_c = max(0, min(255, int(mh)))
+                raw = bytes(mask)
+                if len(raw) != mw_c * mh_c:
+                    mw_c, mh_c, raw = 0, 0, b""
+            except Exception:
+                mw_c, mh_c, ox, oy, raw = 0, 0, 0, 0, b""
 
         packed = bytearray((len(raw) + 1) // 2)
         for idx in range(0, len(raw), 2):
@@ -8964,7 +9115,8 @@ def _collect_entry_glyphs(glyph_set: set, r: DictionaryResult) -> Tuple[str, Lis
     _collect_glyph_text(glyph_set, 0, r.matched_surface)
     _collect_glyph_text(glyph_set, 0, r.context_text)
     _collect_glyph_text(glyph_set, 2, r.headword)
-    _collect_glyph_text(glyph_set, 2, r.reading)
+    reading_disp = getattr(r, "pitch_accent", "") or r.reading
+    _collect_glyph_text(glyph_set, 2, reading_disp)
     _collect_glyph_text(glyph_set, 1, r.pos or "Word")
     for ln in wrapped:
         _collect_glyph_text(glyph_set, 1, ln)
@@ -9018,7 +9170,7 @@ def build_popup_bundle(
             out.extend(_pack_str_u16(r.matched_surface))
             out.extend(_pack_str_u16(r.context_text))
             out.extend(_pack_str_u16(r.headword))
-            out.extend(_pack_str_u16(r.reading))
+            out.extend(_pack_str_u16(getattr(r, "pitch_accent", "") or r.reading))
             out.extend(_pack_str_u16(r.pos or "Word"))
             out.extend(struct.pack("<BB", 1 if r.found else 0, 1 if r.ocr_disagreement else 0))
             out.extend(_pack_str_u8(badge))
@@ -9113,11 +9265,12 @@ def build_screen_bundle(
                 ctx_idx = context_map[ctx_txt]
                 badge, wrapped = _collect_entry_glyphs(glyph_set, r)
                 rank_jlpt = getattr(r, "rank_jlpt", "")
+                reading_disp = getattr(r, "pitch_accent", "") or r.reading
                 ekey = (
                     r.matched_surface,
                     ctx_idx,
                     r.headword,
-                    r.reading,
+                    reading_disp,
                     r.pos or "Word",
                     1 if r.found else 0,
                     1 if r.ocr_disagreement else 0,
@@ -9148,7 +9301,7 @@ def build_screen_bundle(
         out.extend(_pack_str_u16(r.matched_surface))
         out.extend(struct.pack("<H", ctx_idx))
         out.extend(_pack_str_u16(r.headword))
-        out.extend(_pack_str_u16(r.reading))
+        out.extend(_pack_str_u16(getattr(r, "pitch_accent", "") or r.reading))
         out.extend(_pack_str_u16(r.pos or "Word"))
         out.extend(struct.pack("<BB", 1 if r.found else 0, 1 if r.ocr_disagreement else 0))
         out.extend(_pack_str_u8(badge))
