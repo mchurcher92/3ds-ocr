@@ -35,7 +35,7 @@ DEFAULT_TTS_GEMINI_MODELS: Tuple[str, ...] = (
     "gemini-3.8-flash-tts",
     "gemini-2.5-flash-preview-tts",
 )
-TTS_CACHE_VERSION = "v2"
+TTS_CACHE_VERSION = "v3"
 
 # Standard IMA-ADPCM tables (verified against CTRPluginFramework_Hb/Sounds/snd/*.bcwav)
 _IMA_STEP_TABLE: Tuple[int, ...] = (
@@ -192,11 +192,58 @@ def resample_pcm16(pcm16: np.ndarray, src_rate: int, dst_rate: int = DEFAULT_TTS
         return np.clip(np.rint(y), -32768, 32767).astype(np.int16)
 
 
+def normalize_pcm16_loudness(
+    pcm16: np.ndarray,
+    target_rms_db: float = -14.5,
+    max_peak_db: float = -1.0,
+    max_gain_db: float = 18.0,
+) -> np.ndarray:
+    """Normalize mono int16 speech loudness (active RMS) with a smooth soft-knee peak limiter."""
+    arr = np.asarray(pcm16, dtype=np.int16).reshape(-1)
+    if arr.size == 0:
+        return arr
+
+    x = arr.astype(np.float32) / 32768.0
+    x = x - float(np.mean(x))
+    peak = float(np.max(np.abs(x)))
+    if peak < 1e-4:
+        return arr
+
+    active = x[np.abs(x) >= max(0.005, peak * 0.05)]
+    if active.size > 0:
+        rms = float(np.sqrt(np.mean(active * active)))
+    else:
+        rms = float(np.sqrt(np.mean(x * x)))
+
+    target_rms = 10.0 ** (float(target_rms_db) / 20.0)
+    max_peak = 10.0 ** (float(max_peak_db) / 20.0)
+    max_gain = 10.0 ** (float(max_gain_db) / 20.0)
+
+    gain = min(target_rms / max(rms, 1e-6), max_gain)
+    # Allow up to ~4 dB of soft-limiting for quiet clips with sharp plosives
+    gain = min(gain, (max_peak / peak) * 1.6)
+
+    y = x * gain
+    if float(np.max(np.abs(y))) > max_peak:
+        knee = 0.75 * max_peak
+        headroom = max_peak - knee
+        abs_y = np.abs(y)
+        mask = abs_y > knee
+        if np.any(mask):
+            mag = np.empty_like(abs_y)
+            mag[~mask] = abs_y[~mask]
+            mag[mask] = knee + headroom * np.tanh((abs_y[mask] - knee) / headroom)
+            y = np.sign(y) * mag
+
+    return np.clip(np.rint(y * 32767.0), -32768, 32767).astype(np.int16)
+
+
 def encode_pcm16_to_bcwav(
     pcm16: np.ndarray,
     src_rate: int,
     dst_rate: int = DEFAULT_TTS_SAMPLE_RATE,
     max_bytes: int = DEFAULT_TTS_MAX_BYTES,
+    normalize: bool = True,
 ) -> bytes:
     """Resample mono int16 PCM and pack as a 3DS CSND-compatible IMA-ADPCM BCWAV container.
 
@@ -231,6 +278,9 @@ def encode_pcm16_to_bcwav(
     samples = resample_pcm16(arr_in, src_rate, eff_dst_rate)
     if samples.size == 0:
         raise ValueError("Cannot encode empty PCM buffer to BCWAV")
+
+    if normalize:
+        samples = normalize_pcm16_loudness(samples)
 
     # Only trim if the clip still exceeds max_bytes at the lowest fallback rate; fade out to avoid clicks.
     if samples.size > max_samples + 1:
