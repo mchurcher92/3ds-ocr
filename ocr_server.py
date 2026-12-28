@@ -5131,6 +5131,11 @@ class JapaneseOCRDictionaryPipeline:
                 and pos2 == "非自立可能"
                 and raw_lemma in {"過ぎる", "すぎる"}
             )
+            is_copula_conjectural = (
+                pos1 == "助動詞"
+                and raw_lemma in {"だ", "です"}
+                and (cForm.startswith("意志推量形") or surf in {"だろ", "だろう", "でしょ", "でしょう"})
+            )
             is_aux_continuation = (
                 prev is not None
                 and (
@@ -5139,6 +5144,7 @@ class JapaneseOCRDictionaryPipeline:
                 )
                 and pos1 in AUX_POS1
                 and not (prev.pos1 == "名詞" and lemma in {"だ", "です"})
+                and not (is_copula_conjectural and prev.pos1 in {"動詞", "形容詞"})
             )
 
             if prev is not None and (
@@ -5247,7 +5253,7 @@ class JapaneseOCRDictionaryPipeline:
                         if cForm.startswith("仮定形") or surf == "なら":
                             _append_step(prev.conjugation_steps, "conditional (-nara)")
                         elif cForm.startswith("意志推量形") or surf == "だろう":
-                            _append_step(prev.conjugation_steps, "volitional")
+                            _append_step(prev.conjugation_steps, "conjectural")
                         elif cForm.startswith("連体形") or surf == "な":
                             _append_step(prev.conjugation_steps, "attributive (な before の/ん)")
                     elif lemma in {"う", "よう"}:
@@ -5261,7 +5267,7 @@ class JapaneseOCRDictionaryPipeline:
 
                     if cForm.startswith("命令形"):
                         _append_step(prev.conjugation_steps, "imperative")
-                    elif cForm.startswith("意志推量形"):
+                    elif cForm.startswith("意志推量形") and raw_lemma not in {"だ", "です"}:
                         _append_step(prev.conjugation_steps, "volitional")
             else:
                 init_steps: List[str] = []
@@ -5299,7 +5305,7 @@ class JapaneseOCRDictionaryPipeline:
                             lemma = "だろう"
                             raw_lemma = "だろう"
                             kana = "ダロウ"
-                            init_steps.append("volitional")
+                            init_steps.append("conjectural")
                         elif cForm.startswith("仮定形") or surf == "なら":
                             lemma = "なら"
                             raw_lemma = "なら"
@@ -5311,7 +5317,7 @@ class JapaneseOCRDictionaryPipeline:
                         lemma = "でしょう"
                         raw_lemma = "でしょう"
                         kana = "デショウ"
-                        init_steps.extend(["polite", "volitional"])
+                        init_steps.extend(["polite", "conjectural"])
                 spans.append(
                     MorphemeSpan(
                         start_idx=idx,
