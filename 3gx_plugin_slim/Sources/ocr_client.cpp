@@ -800,7 +800,8 @@ namespace CTRPluginFramework
         Key::R,                            // nextEntry
         Key::B,                            // exitSession
         Key::ZL,                           // prevOcr
-        Key::ZR                            // nextOcr
+        Key::ZR,                           // nextOcr
+        Key::Y                             // playTts
     };
 
     static u32 ParseKeyHex(const std::string &str, u32 defaultVal)
@@ -860,6 +861,7 @@ namespace CTRPluginFramework
                 parseVal("exitSession=", g_ocrKeys.exitSession);
                 parseVal("prevOcr=", g_ocrKeys.prevOcr);
                 parseVal("nextOcr=", g_ocrKeys.nextOcr);
+                parseVal("playTts=", g_ocrKeys.playTts);
             }
         }
     }
@@ -878,7 +880,8 @@ namespace CTRPluginFramework
             "nextEntry=0x%08lX\n"
             "exitSession=0x%08lX\n"
             "prevOcr=0x%08lX\n"
-            "nextOcr=0x%08lX\n",
+            "nextOcr=0x%08lX\n"
+            "playTts=0x%08lX\n",
             (unsigned long)g_ocrKeys.activation,
             (unsigned long)g_ocrKeys.slimMenu,
             (unsigned long)g_ocrKeys.lookup,
@@ -889,7 +892,8 @@ namespace CTRPluginFramework
             (unsigned long)g_ocrKeys.nextEntry,
             (unsigned long)g_ocrKeys.exitSession,
             (unsigned long)g_ocrKeys.prevOcr,
-            (unsigned long)g_ocrKeys.nextOcr);
+            (unsigned long)g_ocrKeys.nextOcr,
+            (unsigned long)g_ocrKeys.playTts);
 
         File file;
         if (File::Open(file, OCR_KEYS_SD_PATH, File::WRITE | File::CREATE | File::TRUNCATE) == File::SUCCESS) {
@@ -917,6 +921,7 @@ namespace CTRPluginFramework
         g_ocrKeys.exitSession  = Key::B;
         g_ocrKeys.prevOcr      = Key::ZL;
         g_ocrKeys.nextOcr      = Key::ZR;
+        g_ocrKeys.playTts      = Key::Y;
         OCR_SaveKeyBindings();
     }
 
@@ -972,8 +977,9 @@ namespace CTRPluginFramework
         txt += "- Touch Screen: Jump cursor to touched position\n";
         txt += "- [" + OCR_KeyToString(g_ocrKeys.lookup) + "]: Single word lookup / Region point\n";
         txt += "- [" + OCR_KeyToString(g_ocrKeys.modeToggle) + "]: Toggle Mode (Single Word / Region Box)\n";
-        txt += "- [" + OCR_KeyToString(g_ocrKeys.switchScreen) + "]: Switch Screen (or Play TTS Audio when popup is open)\n";
+        txt += "- [" + OCR_KeyToString(g_ocrKeys.switchScreen) + "]: Switch Screen (Top <-> Bottom)\n";
         txt += "- [" + OCR_KeyToString(g_ocrKeys.addAnki) + "]: Add current entry to Anki\n";
+        txt += "- [" + OCR_KeyToString(g_ocrKeys.playTts) + "]: Play TTS Audio (when popup is open)\n";
         txt += "- [" + OCR_KeyToString(g_ocrKeys.prevEntry) + " / " + OCR_KeyToString(g_ocrKeys.nextEntry) + "]: Cycle dictionary entries\n";
         txt += "- [" + OCR_KeyToString(g_ocrKeys.prevOcr) + " / " + OCR_KeyToString(g_ocrKeys.nextOcr) + "]: Cycle differing OCR outputs\n";
         txt += "- [D-Pad]: Scroll definition & grammar notes\n";
@@ -4194,6 +4200,27 @@ namespace CTRPluginFramework
             }
             Controller::Update();
             u32 kDown = Controller::GetKeysPressed();
+            u32 kHeld = Controller::GetKeysDown(false) | kDown;
+
+            auto isRawBindTriggered = [&](u32 bind) -> bool {
+                return bind != 0 && ((kHeld & bind) == bind) && ((kDown & bind) != 0);
+            };
+            u32 triggeredMultiMask = 0;
+            const u32 allSessionBinds[] = {
+                g_ocrKeys.exitSession, g_ocrKeys.modeToggle, g_ocrKeys.switchScreen,
+                g_ocrKeys.addAnki, g_ocrKeys.playTts, g_ocrKeys.lookup,
+                g_ocrKeys.prevEntry, g_ocrKeys.nextEntry, g_ocrKeys.prevOcr, g_ocrKeys.nextOcr
+            };
+            for (u32 b : allSessionBinds) {
+                if ((b & (b - 1)) != 0 && isRawBindTriggered(b)) {
+                    triggeredMultiMask |= b;
+                }
+            }
+            auto isBindTriggered = [&](u32 bind) -> bool {
+                if (!isRawBindTriggered(bind)) return false;
+                if ((bind & (bind - 1)) == 0 && (triggeredMultiMask & bind) != 0) return false;
+                return true;
+            };
 
             // Mid-session AnkiWeb credentials dialog (post-handshake live update)
             if (g_ocrKeys.slimMenu != 0 && Controller::IsKeysPressed(g_ocrKeys.slimMenu)) {
@@ -4218,7 +4245,7 @@ namespace CTRPluginFramework
             }
 
             // Exit / Dismiss Key: Dismiss popup or exit session
-            if (kDown & g_ocrKeys.exitSession) {
+            if (isBindTriggered(g_ocrKeys.exitSession)) {
                 if (hasKanjiWindow) {
                     DismissKanjiWindow();
                     continue;
@@ -4248,7 +4275,7 @@ namespace CTRPluginFramework
             }
 
             // Mode Toggle Key: Toggle between Single-Word Lookup and Region Translation
-            if (kDown & g_ocrKeys.modeToggle) {
+            if (isBindTriggered(g_ocrKeys.modeToggle)) {
                 translateMode = !translateMode;
                 if (selbox.active) {
                     selbox.active = false;
@@ -4293,35 +4320,39 @@ namespace CTRPluginFramework
                 moved = true;
             }
 
-            // Screen Switch Key: Switch screen directly, or trigger on-demand TTS when a popup is open
-            if (kDown & g_ocrKeys.switchScreen) {
-                if (hasPopup && !hasKanjiWindow) {
-                    uint8_t ttsPkt[5] = { CMD_REQUEST_TTS, 0, 0, 0, 0 };
-                    if (cachedPopup.active) {
-                        uint16_t netSpot = htons((uint16_t)cachedPopup.spotIdx);
-                        ttsPkt[0] = (cachedPopup.sourceScreenId == SCREEN_ID_TOP) ? CMD_REQUEST_TTS_TOP : CMD_REQUEST_TTS_BOT;
-                        memcpy(&ttsPkt[1], &netSpot, 2);
-                        ttsPkt[3] = (uint8_t)std::min<size_t>(255, cachedPopup.curVariantIdx);
-                        ttsPkt[4] = (uint8_t)std::min<size_t>(255, cachedPopup.curEntryIdx);
-                        cachedPopup.statusLevel = 0;
-                        cachedPopup.statusBanner = "Loading audio...";
-                        RedrawBundlePopup();
-                    } else if (popupBundle.active && !popupBundle.variants.empty()) {
-                        uint16_t netV = htons((uint16_t)popupBundle.curVariantIdx);
-                        uint16_t netE = htons((uint16_t)popupBundle.curEntryIdx);
-                        ttsPkt[0] = CMD_REQUEST_TTS;
-                        memcpy(&ttsPkt[1], &netV, 2);
-                        memcpy(&ttsPkt[3], &netE, 2);
-                        popupBundle.statusLevel = 0;
-                        popupBundle.statusBanner = "Loading audio...";
-                        RedrawBundlePopup();
-                    } else if (translateMode) {
-                        uint16_t sentinel = htons(0xFFFF);
-                        memcpy(&ttsPkt[1], &sentinel, 2);
-                        memcpy(&ttsPkt[3], &sentinel, 2);
-                    }
-                    SendSessionPacket(ttsPkt, sizeof(ttsPkt), true);
-                } else if (!selbox.active) {
+            // Play TTS Audio Key: Request on-demand TTS when a popup is open
+            if (hasPopup && !hasKanjiWindow && isBindTriggered(g_ocrKeys.playTts)) {
+                uint8_t ttsPkt[5] = { CMD_REQUEST_TTS, 0, 0, 0, 0 };
+                if (cachedPopup.active) {
+                    uint16_t netSpot = htons((uint16_t)cachedPopup.spotIdx);
+                    ttsPkt[0] = (cachedPopup.sourceScreenId == SCREEN_ID_TOP) ? CMD_REQUEST_TTS_TOP : CMD_REQUEST_TTS_BOT;
+                    memcpy(&ttsPkt[1], &netSpot, 2);
+                    ttsPkt[3] = (uint8_t)std::min<size_t>(255, cachedPopup.curVariantIdx);
+                    ttsPkt[4] = (uint8_t)std::min<size_t>(255, cachedPopup.curEntryIdx);
+                    cachedPopup.statusLevel = 0;
+                    cachedPopup.statusBanner = "Loading audio...";
+                    RedrawBundlePopup();
+                } else if (popupBundle.active && !popupBundle.variants.empty()) {
+                    uint16_t netV = htons((uint16_t)popupBundle.curVariantIdx);
+                    uint16_t netE = htons((uint16_t)popupBundle.curEntryIdx);
+                    ttsPkt[0] = CMD_REQUEST_TTS;
+                    memcpy(&ttsPkt[1], &netV, 2);
+                    memcpy(&ttsPkt[3], &netE, 2);
+                    popupBundle.statusLevel = 0;
+                    popupBundle.statusBanner = "Loading audio...";
+                    RedrawBundlePopup();
+                } else if (translateMode) {
+                    uint16_t sentinel = htons(0xFFFF);
+                    memcpy(&ttsPkt[1], &sentinel, 2);
+                    memcpy(&ttsPkt[3], &sentinel, 2);
+                }
+                SendSessionPacket(ttsPkt, sizeof(ttsPkt), true);
+                continue;
+            }
+
+            // Screen Switch Key: Switch screen directly
+            if (isBindTriggered(g_ocrKeys.switchScreen)) {
+                if (!selbox.active) {
                     newScreen = (curScreen == SCREEN_ID_TOP) ? SCREEN_ID_BOTTOM : SCREEN_ID_TOP;
                     newX = (curScreen == SCREEN_ID_TOP) ? (curX * BOT_WIDTH / TOP_WIDTH) : (curX * TOP_WIDTH / BOT_WIDTH);
                     moved = true;
@@ -4373,7 +4404,7 @@ namespace CTRPluginFramework
             }
 
             // Lookup / Select Point Key or Touch Screen Tap: Execute action
-            bool lookupTriggered = (kDown & g_ocrKeys.lookup) != 0;
+            bool lookupTriggered = isBindTriggered(g_ocrKeys.lookup);
             bool touchPopupTap = touchTap && hasPopup && popupTargetScreen == SCREEN_ID_BOTTOM && !selbox.active;
             bool touchKanjiTap = touchTap && hasKanjiWindow && kanjiTargetScreen == SCREEN_ID_BOTTOM && !selbox.active;
             bool touchLookupTap = touchTap && validTouch && !translateMode && !selbox.active;
@@ -4513,7 +4544,7 @@ namespace CTRPluginFramework
                     }
                 }
             } else if (hasPopup) {
-                if ((kDown & g_ocrKeys.addAnki) && hasKanjiWindow) {
+                if (isBindTriggered(g_ocrKeys.addAnki) && hasKanjiWindow) {
                     uint8_t kanjiAnkiPkt[5] = { CMD_ADD_ANKI_KANJI, 0, 0, 0, 0 };
                     SendSessionPacket(kanjiAnkiPkt, sizeof(kanjiAnkiPkt), true);
                     continue;
@@ -4551,7 +4582,7 @@ namespace CTRPluginFramework
                                           const PopupEntry &curEntry, size_t &vIdx, size_t &eIdx,
                                           int &gScroll, int &pScroll, std::string &sBanner, uint8_t &sLevel,
                                           bool &sendAnki, bool &needRedraw) {
-                    if (kDown & g_ocrKeys.prevEntry) {
+                    if (isBindTriggered(g_ocrKeys.prevEntry)) {
                         if (numEntries > 0) {
                             eIdx = (eIdx + numEntries - 1) % numEntries;
                             gScroll = 0;
@@ -4559,7 +4590,7 @@ namespace CTRPluginFramework
                             sBanner.clear();
                             needRedraw = true;
                         }
-                    } else if (kDown & g_ocrKeys.nextEntry) {
+                    } else if (isBindTriggered(g_ocrKeys.nextEntry)) {
                         if (numEntries > 0) {
                             eIdx = (eIdx + 1) % numEntries;
                             gScroll = 0;
@@ -4567,7 +4598,7 @@ namespace CTRPluginFramework
                             sBanner.clear();
                             needRedraw = true;
                         }
-                    } else if ((kDown & g_ocrKeys.prevOcr) || (kDown & g_ocrKeys.nextOcr)) {
+                    } else if (isBindTriggered(g_ocrKeys.prevOcr) || isBindTriggered(g_ocrKeys.nextOcr)) {
                         if (numVars <= 1) {
                             sLevel = 0;
                             sBanner = (curEngLbl == "Gemini")
@@ -4575,7 +4606,7 @@ namespace CTRPluginFramework
                                 : ("All 4 OCR engines agree (" + curEngLbl + ")");
                             needRedraw = true;
                         } else {
-                            if (kDown & g_ocrKeys.prevOcr) vIdx = (vIdx + numVars - 1) % numVars;
+                            if (isBindTriggered(g_ocrKeys.prevOcr)) vIdx = (vIdx + numVars - 1) % numVars;
                             else vIdx = (vIdx + 1) % numVars;
                             eIdx = 0;
                             gScroll = 0;
@@ -4586,12 +4617,12 @@ namespace CTRPluginFramework
                                 nextOcrTxt.substr(0, 20);
                             needRedraw = true;
                         }
-                    } else if (kDown & g_ocrKeys.addAnki) {
+                    } else if (isBindTriggered(g_ocrKeys.addAnki)) {
                         sendAnki = true;
                     } else {
                         u32 dpadMask = Key::DPadUp | Key::DPadDown | Key::DPadLeft | Key::DPadRight;
-                        u32 held = Controller::GetKeysDown(false) & dpadMask;
-                        u32 trig = kDown & dpadMask;
+                        u32 held = (Controller::GetKeysDown(false) & dpadMask) & ~triggeredMultiMask;
+                        u32 trig = (kDown & dpadMask) & ~triggeredMultiMask;
                         if (held == 0) {
                             dpadHoldTicks = 0;
                         } else {
@@ -4629,7 +4660,7 @@ namespace CTRPluginFramework
                             uint16_t poolIdx = sv.entryIndices[cachedPopup.curEntryIdx];
                             if (poolIdx < sb.entries.size()) {
                                 const PopupEntry &ce = sb.entries[poolIdx];
-                                size_t nextV = (kDown & g_ocrKeys.prevOcr)
+                                size_t nextV = isBindTriggered(g_ocrKeys.prevOcr)
                                     ? ((cachedPopup.curVariantIdx + sp.variants.size() - 1) % sp.variants.size())
                                     : ((cachedPopup.curVariantIdx + 1) % sp.variants.size());
                                 bool needRedraw = false, sendAnki = false;
@@ -4656,7 +4687,7 @@ namespace CTRPluginFramework
                 } else if (popupBundle.active && !popupBundle.variants.empty()) {
                     PopupVariant &curVar = popupBundle.variants[popupBundle.curVariantIdx];
                     PopupEntry &curEntry = curVar.entries[popupBundle.curEntryIdx];
-                    size_t nextV = (kDown & g_ocrKeys.prevOcr)
+                    size_t nextV = isBindTriggered(g_ocrKeys.prevOcr)
                         ? ((popupBundle.curVariantIdx + popupBundle.variants.size() - 1) % popupBundle.variants.size())
                         : ((popupBundle.curVariantIdx + 1) % popupBundle.variants.size());
                     bool needRedraw = false, sendAnki = false;
@@ -4680,15 +4711,15 @@ namespace CTRPluginFramework
                 } else {
                     // Legacy server-rendered popup navigation
                     uint8_t navCmd = 0;
-                    if (kDown & g_ocrKeys.prevEntry)   navCmd = CMD_PREV_ENTRY;
-                    else if (kDown & g_ocrKeys.nextEntry) navCmd = CMD_NEXT_ENTRY;
-                    else if (kDown & g_ocrKeys.prevOcr)   navCmd = CMD_PREV_OCR;
-                    else if (kDown & g_ocrKeys.nextOcr)   navCmd = CMD_NEXT_OCR;
+                    if (isBindTriggered(g_ocrKeys.prevEntry))   navCmd = CMD_PREV_ENTRY;
+                    else if (isBindTriggered(g_ocrKeys.nextEntry)) navCmd = CMD_NEXT_ENTRY;
+                    else if (isBindTriggered(g_ocrKeys.prevOcr))   navCmd = CMD_PREV_OCR;
+                    else if (isBindTriggered(g_ocrKeys.nextOcr))   navCmd = CMD_NEXT_OCR;
                     else if (kDown & Key::DPadUp)      navCmd = CMD_SCROLL_UP;
                     else if (kDown & Key::DPadDown)    navCmd = CMD_SCROLL_DOWN;
                     else if (kDown & Key::DPadLeft)    navCmd = CMD_POS_LEFT;
                     else if (kDown & Key::DPadRight)   navCmd = CMD_POS_RIGHT;
-                    else if (kDown & g_ocrKeys.addAnki) navCmd = CMD_ADD_ANKI;
+                    else if (isBindTriggered(g_ocrKeys.addAnki)) navCmd = CMD_ADD_ANKI;
 
                     if (navCmd != 0) {
                         uint8_t cmdPacket[5] = { navCmd, 0, 0, 0, 0 };
@@ -5067,13 +5098,14 @@ namespace CTRPluginFramework
             u32 *target;
             ItemKind kind;
         };
-        MenuItem items[14] = {
+        MenuItem items[15] = {
             { "Activation",        &g_ocrKeys.activation,   ITEM_KEY },
             { "Slim Menu",         &g_ocrKeys.slimMenu,     ITEM_KEY },
             { "Lookup / Point",    &g_ocrKeys.lookup,       ITEM_KEY },
             { "Mode Toggle",       &g_ocrKeys.modeToggle,   ITEM_KEY },
             { "Switch Screen",     &g_ocrKeys.switchScreen, ITEM_KEY },
             { "Add to Anki",       &g_ocrKeys.addAnki,      ITEM_KEY },
+            { "Play TTS Audio",    &g_ocrKeys.playTts,      ITEM_KEY },
             { "Prev Entry",        &g_ocrKeys.prevEntry,    ITEM_KEY },
             { "Next Entry",        &g_ocrKeys.nextEntry,    ITEM_KEY },
             { "Prev OCR",          &g_ocrKeys.prevOcr,      ITEM_KEY },
@@ -5098,6 +5130,27 @@ namespace CTRPluginFramework
         while (!OCR_ShouldAbortForSleep()) {
             Controller::Update();
             u32 kDown = Controller::GetKeysPressed();
+            u32 kHeld = Controller::GetKeysDown(false) | kDown;
+
+            auto isRawBindTriggered = [&](u32 bind) -> bool {
+                return bind != 0 && ((kHeld & bind) == bind) && ((kDown & bind) != 0);
+            };
+            u32 triggeredMultiMask = 0;
+            const u32 allSessionBinds[] = {
+                g_ocrKeys.exitSession, g_ocrKeys.modeToggle, g_ocrKeys.switchScreen,
+                g_ocrKeys.addAnki, g_ocrKeys.playTts, g_ocrKeys.lookup,
+                g_ocrKeys.prevEntry, g_ocrKeys.nextEntry, g_ocrKeys.prevOcr, g_ocrKeys.nextOcr
+            };
+            for (u32 b : allSessionBinds) {
+                if ((b & (b - 1)) != 0 && isRawBindTriggered(b)) {
+                    triggeredMultiMask |= b;
+                }
+            }
+            auto isBindTriggered = [&](u32 bind) -> bool {
+                if (!isRawBindTriggered(bind)) return false;
+                if ((bind & (bind - 1)) == 0 && (triggeredMultiMask & bind) != 0) return false;
+                return true;
+            };
             u32 held = Controller::GetKeysDown(false) & validMask;
 
             if (capturing) {
@@ -5122,10 +5175,10 @@ namespace CTRPluginFramework
                 if (kDown & Key::B) {
                     break;
                 } else if (kDown & Key::DPadUp) {
-                    sel = (sel + 13) % 14;
+                    sel = (sel + 14) % 15;
                     needRedraw = 2;
                 } else if (kDown & Key::DPadDown) {
-                    sel = (sel + 1) % 14;
+                    sel = (sel + 1) % 15;
                     needRedraw = 2;
                 } else if (kDown & Key::A) {
                     if (items[sel].kind == ITEM_RESET) {
@@ -5196,8 +5249,8 @@ namespace CTRPluginFramework
                 bot.DrawRect(0, 0, BOT_WIDTH, 22, Color(34, 42, 64), true);
                 bot.Draw("OCR Settings & Anki Login", 8, 5, Color(255, 230, 115), Color(34, 42, 64));
 
-                for (int i = 0; i < 14; ++i) {
-                    int y = 22 + i * 14;
+                for (int i = 0; i < 15; ++i) {
+                    int y = 22 + i * 13;
                     bool isSel = (i == sel);
                     Color rowBg = isSel ? Color(48, 62, 96) : Color(20, 24, 34);
                     if (isSel) {

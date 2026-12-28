@@ -92,6 +92,7 @@ namespace CTRPluginFramework
         u32 exitSession;  // Default: Key::B
         u32 prevOcr;      // Default: Key::ZL
         u32 nextOcr;      // Default: Key::ZR
+        u32 playTts;      // Default: Key::Y
     };
 
     extern OcrKeyBindings g_ocrKeys;

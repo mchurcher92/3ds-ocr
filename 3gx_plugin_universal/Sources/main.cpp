@@ -43,6 +43,7 @@ namespace CTRPluginFramework
     static MenuEntry *s_entryModeToggle = nullptr;
     static MenuEntry *s_entrySwitchScreen = nullptr;
     static MenuEntry *s_entryAddAnki = nullptr;
+    static MenuEntry *s_entryPlayTts = nullptr;
     static MenuEntry *s_entryPrevEntry = nullptr;
     static MenuEntry *s_entryNextEntry = nullptr;
     static MenuEntry *s_entryPrevOcr = nullptr;
@@ -106,6 +107,8 @@ namespace CTRPluginFramework
             s_entrySwitchScreen->Name() = "Screen Switch: [" + s_api->KeyToString(keys->switchScreen) + "]";
         if (s_entryAddAnki)
             s_entryAddAnki->Name() = "Add to Anki: [" + s_api->KeyToString(keys->addAnki) + "]";
+        if (s_entryPlayTts)
+            s_entryPlayTts->Name() = "Play TTS Audio: [" + s_api->KeyToString(keys->playTts) + "]";
         if (s_entryPrevEntry)
             s_entryPrevEntry->Name() = "Previous Match: [" + s_api->KeyToString(keys->prevEntry) + "]";
         if (s_entryNextEntry)
@@ -487,6 +490,7 @@ namespace CTRPluginFramework
     static void MenuEntry_SetModeToggle(MenuEntry *entry)   { if (s_api) EditHotkey(s_api->GetKeyBindings()->modeToggle, "Mode Toggle Key", "Mode toggle key updated!"); else EnsurePayloadReady(); }
     static void MenuEntry_SetSwitchScreen(MenuEntry *entry) { if (s_api) EditHotkey(s_api->GetKeyBindings()->switchScreen, "Screen Switch Key", "Screen switch key updated!"); else EnsurePayloadReady(); }
     static void MenuEntry_SetAddAnki(MenuEntry *entry)      { if (s_api) EditHotkey(s_api->GetKeyBindings()->addAnki, "Add to Anki Key", "Anki key updated!"); else EnsurePayloadReady(); }
+    static void MenuEntry_SetPlayTts(MenuEntry *entry)      { if (s_api) EditHotkey(s_api->GetKeyBindings()->playTts, "Play TTS Audio Key", "Play TTS Audio key updated!"); else EnsurePayloadReady(); }
     static void MenuEntry_SetPrevEntry(MenuEntry *entry)    { if (s_api) EditHotkey(s_api->GetKeyBindings()->prevEntry, "Previous Match Key", "Previous match key updated!"); else EnsurePayloadReady(); }
     static void MenuEntry_SetNextEntry(MenuEntry *entry)    { if (s_api) EditHotkey(s_api->GetKeyBindings()->nextEntry, "Next Match Key", "Next match key updated!"); else EnsurePayloadReady(); }
     static void MenuEntry_SetPrevOcr(MenuEntry *entry)      { if (s_api) EditHotkey(s_api->GetKeyBindings()->prevOcr, "Previous OCR Key", "Previous OCR key updated!"); else EnsurePayloadReady(); }
@@ -555,6 +559,8 @@ namespace CTRPluginFramework
             "Press [A] to change the button that switches the cursor between Top and Bottom screens.");
         s_entryAddAnki = new MenuEntry("Add to Anki", nullptr, MenuEntry_SetAddAnki,
             "Press [A] to change the button that exports the active dictionary entry to Anki.");
+        s_entryPlayTts = new MenuEntry("Play TTS Audio", nullptr, MenuEntry_SetPlayTts,
+            "Press [A] to change the button/combo that plays on-demand TTS audio when a popup is open (Online mode).");
         s_entryPrevEntry = new MenuEntry("Previous Match", nullptr, MenuEntry_SetPrevEntry,
             "Press [A] to change the button that navigates to the previous dictionary entry.");
         s_entryNextEntry = new MenuEntry("Next Match", nullptr, MenuEntry_SetNextEntry,
@@ -575,6 +581,7 @@ namespace CTRPluginFramework
         *settingsFolder += s_entryModeToggle;
         *settingsFolder += s_entrySwitchScreen;
         *settingsFolder += s_entryAddAnki;
+        *settingsFolder += s_entryPlayTts;
         *settingsFolder += s_entryPrevEntry;
         *settingsFolder += s_entryNextEntry;
         *settingsFolder += s_entryPrevOcr;
