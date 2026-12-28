@@ -2622,21 +2622,87 @@ namespace
         RES_UP_TO_DATE = 2
     };
 
+    static bool ComputeFileSha256Hex(const char *path, std::string &outHex)
+    {
+        outHex.clear();
+        File f;
+        if (File::Open(f, path, File::READ) != File::SUCCESS) {
+            return false;
+        }
+        uint64_t total = f.GetSize();
+        mbedtls_sha256_context ctx;
+        mbedtls_sha256_init(&ctx);
+        mbedtls_sha256_starts_ret(&ctx, 0);
+        std::vector<uint8_t> buf(32768);
+        uint64_t done = 0;
+        bool ok = true;
+        while (done < total) {
+            if (OCR_ShouldAbortUpdater()) {
+                ok = false;
+                break;
+            }
+            u32 chunk = (u32)std::min<uint64_t>(buf.size(), total - done);
+            if (f.Read(buf.data(), chunk) != File::SUCCESS) {
+                ok = false;
+                break;
+            }
+            mbedtls_sha256_update_ret(&ctx, buf.data(), chunk);
+            done += chunk;
+        }
+        f.Close();
+        if (!ok) {
+            mbedtls_sha256_free(&ctx);
+            return false;
+        }
+        uint8_t digest[SHA256_DIGEST_SIZE];
+        mbedtls_sha256_finish_ret(&ctx, digest);
+        mbedtls_sha256_free(&ctx);
+        static const char kHex[] = "0123456789abcdef";
+        outHex.reserve(SHA256_DIGEST_SIZE * 2);
+        for (size_t i = 0; i < SHA256_DIGEST_SIZE; ++i) {
+            outHex.push_back(kHex[(digest[i] >> 4) & 0xF]);
+            outHex.push_back(kHex[digest[i] & 0xF]);
+        }
+        return true;
+    }
+
     static ResourceStatus CheckResourceStatus(const ReleaseAsset &asset, const std::string &relTag,
-                                            const std::map<std::string, std::string> &state)
+                                            std::map<std::string, std::string> &state,
+                                            const std::map<std::string, std::string> &releaseHashes,
+                                            bool manifestFound,
+                                            bool &stateDirty)
     {
         std::string localPath = std::string(kOfflineDir) + "/" + asset.name;
         uint64_t localSize = 0;
         if (!FileExists(localPath.c_str(), &localSize)) {
             return RES_NEW;
         }
+        if (asset.size > 0 && localSize != asset.size) {
+            return RES_UPDATE;
+        }
+        if (manifestFound) {
+            std::map<std::string, std::string>::const_iterator hit = releaseHashes.find(ToLowerAscii(asset.name));
+            if (hit != releaseHashes.end()) {
+                std::string shaKey = "asset." + asset.name + ".sha256";
+                std::string cachedHex = state[shaKey];
+                if (cachedHex.empty()) {
+                    DrawStatusScreen("Checking Resources", "Verifying " + asset.name + "...", "", -1, true);
+                    std::string localHex;
+                    if (ComputeFileSha256Hex(localPath.c_str(), localHex)) {
+                        cachedHex = localHex;
+                        state[shaKey] = localHex;
+                        stateDirty = true;
+                    }
+                }
+                if (!cachedHex.empty()) {
+                    return (cachedHex == hit->second) ? RES_UP_TO_DATE : RES_UPDATE;
+                }
+            }
+        }
         std::map<std::string, std::string>::const_iterator itSize = state.find("asset." + asset.name + ".size");
         std::map<std::string, std::string>::const_iterator itUpd = state.find("asset." + asset.name + ".updated_at");
         std::map<std::string, std::string>::const_iterator itTag = state.find("asset." + asset.name + ".tag");
 
-        if (asset.size > 0 && localSize != asset.size) {
-            return RES_UPDATE;
-        }
         if (itUpd != state.end() && !asset.updatedAt.empty() && itUpd->second != asset.updatedAt) {
             return RES_UPDATE;
         }
@@ -2646,7 +2712,6 @@ namespace
             }
         }
         if (itSize == state.end() && itTag == state.end()) {
-            // File exists on SD from manual copy; only mark Update if size differs
             return (asset.size > 0 && localSize != asset.size) ? RES_UPDATE : RES_UP_TO_DATE;
         }
         return RES_UP_TO_DATE;
@@ -2667,15 +2732,36 @@ namespace
             // Still offer if the release includes hosted dictionary/resource assets
         }
 
+        std::map<std::string, std::string> releaseHashes;
+        bool manifestFound = false;
+        if (preFetchedHashes) {
+            releaseHashes = *preFetchedHashes;
+            manifestFound = preFetchedManifestFound;
+        } else {
+            std::string sumErr;
+            if (!FetchReleaseChecksums(rel, releaseHashes, manifestFound, sumErr)) {
+                MessageBox("Verification Failed", sumErr, DialogType::DialogOk)();
+                return false;
+            }
+        }
+
         std::vector<ResourceStatus> statuses(resources.size(), RES_UP_TO_DATE);
         int outdatedCount = 0;
         uint64_t outdatedBytes = 0;
+        bool stateDirty = false;
         for (size_t i = 0; i < resources.size(); ++i) {
-            statuses[i] = CheckResourceStatus(*resources[i], rel.tagName, state);
+            statuses[i] = CheckResourceStatus(*resources[i], rel.tagName, state,
+                                              releaseHashes, manifestFound, stateDirty);
             if (statuses[i] != RES_UP_TO_DATE) {
                 ++outdatedCount;
                 outdatedBytes += resources[i]->size;
             }
+        }
+        if (stateDirty) {
+            SaveUpdateState(state);
+        }
+        if (preFetchedHashes != nullptr && outdatedCount == 0) {
+            return true;
         }
 
         std::vector<std::string> opts;
@@ -2746,18 +2832,6 @@ namespace
         EnsureDirExists(kOfflineDir);
 
         int okCount = 0;
-        std::map<std::string, std::string> releaseHashes;
-        bool manifestFound = false;
-        if (preFetchedHashes) {
-            releaseHashes = *preFetchedHashes;
-            manifestFound = preFetchedManifestFound;
-        } else {
-            std::string sumErr;
-            if (!FetchReleaseChecksums(rel, releaseHashes, manifestFound, sumErr)) {
-                MessageBox("Verification Failed", sumErr, DialogType::DialogOk)();
-                return false;
-            }
-        }
 
         for (size_t k = 0; k < toDownload.size(); ++k) {
             const ReleaseAsset *a = resources[toDownload[k]];
@@ -2783,6 +2857,7 @@ namespace
             state["asset." + a->name + ".tag"] = rel.tagName;
             state["asset." + a->name + ".updated_at"] = a->updatedAt;
             state["asset." + a->name + ".size"] = std::to_string(a->size);
+            state["asset." + a->name + ".sha256"] = actualHex;
             SaveUpdateState(state);
             ++okCount;
             anyUpdated = true;

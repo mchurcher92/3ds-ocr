@@ -258,6 +258,16 @@ namespace CTRPluginFramework
                         if (OnClosing != nullptr)
                             OnClosing();
 
+                        while ((Controller::GetKeysDown(true) & Preferences::MenuHotkeys) != 0 && !SystemImpl::WantsToSleep())
+                        {
+                            Controller::Update();
+                            Sleep(Milliseconds(16));
+                        }
+                        for (int f = 0; f < 10 && !SystemImpl::WantsToSleep(); ++f)
+                        {
+                            Controller::Update();
+                            Sleep(Milliseconds(16));
+                        }
                         ProcessImpl::Play(true);
                         _isOpen = false;
                         openManager.Clear();
@@ -385,7 +395,12 @@ namespace CTRPluginFramework
                         SoundEngine::PlayMenuSound(SoundEngine::Event::CANCEL);
                     if (shouldClose && !SystemImpl::WantsToSleep())
                     {
-                        while (Controller::IsKeyDown(Key::B) && !SystemImpl::WantsToSleep())
+                        while ((Controller::GetKeysDown(true) & Key::B) != 0 && !SystemImpl::WantsToSleep())
+                        {
+                            Controller::Update();
+                            Sleep(Milliseconds(16));
+                        }
+                        for (int f = 0; f < 10 && !SystemImpl::WantsToSleep(); ++f)
                         {
                             Controller::Update();
                             Sleep(Milliseconds(16));
