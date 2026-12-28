@@ -11572,13 +11572,18 @@ def handle_3ds_session(
                             if not (0 <= e_sel < len(res_list)):
                                 continue
                             t_res = res_list[e_sel]
-                            if t_res.pos and t_res.pos.startswith("[Region"):
+                            if (
+                                t_res.headword == "Selection Translation"
+                                or (t_res.pos and (t_res.pos.startswith("[Region") or t_res.pos.startswith("JP:")))
+                            ):
                                 tts_mode = "sentence"
                                 tts_term = (
-                                    (ocr_variants[v_sel].ocr_text if 0 <= v_sel < len(ocr_variants) else "")
-                                    or t_res.context_text
+                                    t_res.context_text
+                                    or (ocr_variants[v_sel].ocr_text if 0 <= v_sel < len(ocr_variants) else "")
+                                    or t_res.matched_surface
                                     or last_translated_jp_text
                                 ).strip()
+                                tts_reading = ""
                             else:
                                 tts_term = (t_res.headword or t_res.matched_surface or "").strip()
                                 tts_reading = (t_res.reading or "").strip()

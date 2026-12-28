@@ -27,8 +27,8 @@ import numpy as np
 
 logger = logging.getLogger("ocr_server.tts")
 
-DEFAULT_TTS_SAMPLE_RATE = 16000
-DEFAULT_TTS_MAX_BYTES = 128 * 1024  # 128 KiB (~15.8s at 16 kHz mono IMA-ADPCM)
+DEFAULT_TTS_SAMPLE_RATE = 24000
+DEFAULT_TTS_MAX_BYTES = 128 * 1024  # 128 KiB (~10.6s at 24 kHz mono IMA-ADPCM)
 DEFAULT_TTS_GEMINI_VOICE = "Kore"
 DEFAULT_TTS_GEMINI_MODELS: Tuple[str, ...] = (
     "gemini-3.8-flash-lite-tts",
@@ -440,8 +440,9 @@ class HybridTTSService:
         except OSError:
             pass
 
-    def _cache_path(self, mode: str, term: str, reading: str, voice: str) -> str:
-        raw = f"{mode}|{term}|{reading}|{voice}|{self.sample_rate}|{TTS_CACHE_VERSION}"
+    def _cache_path(self, mode: str, term: str, reading: str, voice: str, sample_rate: Optional[int] = None) -> str:
+        sr = int(sample_rate) if sample_rate is not None else self.sample_rate
+        raw = f"{mode}|{term}|{reading}|{voice}|{sr}|{TTS_CACHE_VERSION}"
         digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
         return os.path.join(self.cache_dir, f"{digest}.bcwav")
 
@@ -517,6 +518,7 @@ class HybridTTSService:
         cf_url: str,
         cf_api_key: str,
         cf_sources: str = "all",
+        target_rate: Optional[int] = None,
     ) -> Optional[bytes]:
         """Query Cloudflare worker /audio/list (D1/R2 human recordings only) and fetch first match."""
         list_url = normalize_cf_list_url(cf_url)
@@ -568,8 +570,9 @@ class HybridTTSService:
             if not audio_bytes:
                 continue
             try:
-                pcm, sr = decode_audio_bytes_to_pcm16(audio_bytes, target_rate=self.sample_rate)
-                return encode_pcm16_to_bcwav(pcm, sr, dst_rate=self.sample_rate, max_bytes=self.max_bytes)
+                eff_rate = int(target_rate) if target_rate is not None else self.sample_rate
+                pcm, sr = decode_audio_bytes_to_pcm16(audio_bytes, target_rate=eff_rate)
+                return encode_pcm16_to_bcwav(pcm, sr, dst_rate=eff_rate, max_bytes=self.max_bytes)
             except Exception as exc:
                 logger.warning("Failed to transcode Cloudflare audio %s: %s", _sanitize_url_for_log(item_url), exc)
                 continue
@@ -602,6 +605,7 @@ class HybridTTSService:
         text: str,
         cfg: Dict[str, Any],
         voice: str,
+        target_rate: Optional[int] = None,
     ) -> Tuple[Optional[bytes], str]:
         api_keys = [k for k in (self._gemini_keys_loader() or []) if k]
         if not api_keys:
@@ -655,8 +659,9 @@ class HybridTTSService:
                     continue
 
                 raw_audio = base64.b64decode(audio_b64)
-                pcm, sr = decode_audio_bytes_to_pcm16(raw_audio, mime_type=mime_type, target_rate=self.sample_rate)
-                bcwav = encode_pcm16_to_bcwav(pcm, sr, dst_rate=self.sample_rate, max_bytes=self.max_bytes)
+                eff_rate = int(target_rate) if target_rate is not None else self.sample_rate
+                pcm, sr = decode_audio_bytes_to_pcm16(raw_audio, mime_type=mime_type, target_rate=eff_rate)
+                bcwav = encode_pcm16_to_bcwav(pcm, sr, dst_rate=eff_rate, max_bytes=self.max_bytes)
                 with self._lock:
                     self._cooldown_until.pop((key_idx, model_name), None)
                 return bcwav, "Gemini TTS"
@@ -707,7 +712,12 @@ class HybridTTSService:
             return None, "No text to speak"
 
         voice = str(cfg.get("tts_gemini_voice") or DEFAULT_TTS_GEMINI_VOICE).strip() or DEFAULT_TTS_GEMINI_VOICE
-        cache_path = self._cache_path(clean_mode, clean_term, clean_reading, voice)
+        try:
+            eff_rate = int(cfg.get("tts_sample_rate", self.sample_rate))
+        except (TypeError, ValueError):
+            eff_rate = self.sample_rate
+        eff_rate = max(8000, min(32000, eff_rate))
+        cache_path = self._cache_path(clean_mode, clean_term, clean_reading, voice, sample_rate=eff_rate)
         cached = self._read_cache(cache_path)
         if cached is not None:
             return cached, "Cache"
@@ -718,13 +728,20 @@ class HybridTTSService:
             cf_api_key = str(cfg.get("tts_cf_api_key") or os.environ.get("TTS_CF_API_KEY", "")).strip()
             cf_sources = str(cfg.get("tts_cf_sources") or "all").strip() or "all"
             if cf_url:
-                cf_bcwav = self._try_cloudflare_word_audio(clean_term or clean_reading, clean_reading, cf_url, cf_api_key, cf_sources)
+                cf_bcwav = self._try_cloudflare_word_audio(
+                    clean_term or clean_reading,
+                    clean_reading,
+                    cf_url,
+                    cf_api_key,
+                    cf_sources,
+                    target_rate=eff_rate,
+                )
                 if cf_bcwav is not None:
                     self._write_cache(cache_path, cf_bcwav)
                     return cf_bcwav, "Cloudflare DB"
 
         # Fallback (or sentence mode): Gemini TTS
-        gem_bcwav, gem_label = self._try_gemini_tts(speak_text, cfg, voice)
+        gem_bcwav, gem_label = self._try_gemini_tts(speak_text, cfg, voice, target_rate=eff_rate)
         if gem_bcwav is not None:
             self._write_cache(cache_path, gem_bcwav)
             return gem_bcwav, gem_label
