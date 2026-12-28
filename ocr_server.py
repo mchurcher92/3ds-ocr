@@ -486,6 +486,7 @@ class DictionaryResult:
     ocr_engines: List[str] = field(default_factory=list)
     ocr_summary_line: str = ""
     rank_jlpt: str = ""
+    pitch_accent: str = ""
     _wrapped_lines: Optional[List[str]] = field(default=None, repr=False, compare=False)
     _conj_step_count: int = field(default=0, repr=False, compare=False)
 
@@ -6524,6 +6525,8 @@ class JapaneseOCRDictionaryPipeline:
             for r in results:
                 if not getattr(r, "rank_jlpt", ""):
                     r.rank_jlpt = self._word_meta_mgr.get_rank_and_jlpt(r.headword or r.matched_surface, r.reading)
+                if not getattr(r, "pitch_accent", "") and r.found and r.headword != "Selection Translation":
+                    r.pitch_accent = self.get_word_pitch_accent(r.headword or r.matched_surface, r.reading)
             if results:
                 return results
 
@@ -6893,11 +6896,92 @@ class JapaneseOCRDictionaryPipeline:
             chunk_idx += 1
         return "".join(reversed(parts))
 
-    def to_hiragana_pronunciation(self, text: str) -> str:
+    @staticmethod
+    def _split_japanese_morae(kana: str) -> List[str]:
+        """Split a kana string into Japanese morae, combining small palatal/vowel kana with the preceding kana."""
+        small_combine = set("ゃゅょぁぃぅぇぉゎャュョァィゥェォヮ")
+        morae: List[str] = []
+        for ch in kana:
+            if ch in small_combine and morae:
+                morae[-1] += ch
+            else:
+                morae.append(ch)
+        return morae
+
+    @staticmethod
+    def _parse_unidic_atype(raw_atype: Any) -> Optional[int]:
+        """Parse UniDic aType pitch accent string (e.g. '1', '3,0' -> 3; '*' -> None)."""
+        if raw_atype is None:
+            return None
+        s = str(raw_atype).strip()
+        if not s or s == "*":
+            return None
+        first = s.split(",", 1)[0].strip()
+        if not first or first == "*":
+            return None
+        try:
+            return int(first)
+        except ValueError:
+            return None
+
+    @classmethod
+    def _format_kana_pitch(cls, kana: str, accent: int) -> str:
+        """Annotate a kana string with compact half-width pitch markers (↗ rise, ↘ downstep)."""
+        if not kana:
+            return ""
+        morae = cls._split_japanese_morae(kana)
+        n = len(morae)
+        if n == 0:
+            return kana
+        if accent <= 0:
+            return (morae[0] + "↗" + "".join(morae[1:])) if n >= 2 else kana
+        if accent == 1:
+            return morae[0] + "↘" + "".join(morae[1:])
+        drop = min(accent, n)
+        return morae[0] + "↗" + "".join(morae[1:drop]) + "↘" + "".join(morae[drop:])
+
+    def get_word_pitch_accent(self, headword: str, reading: str) -> str:
+        """Return pitch-accented hiragana reading with numeric kernel tag (e.g. 'ちょ↗うじょ↘う [3]'), or ''."""
+        if not self._tagger:
+            return ""
+
+        def _kata_to_hira(s: str) -> str:
+            return "".join(
+                chr(ord(c) - 0x60) if 0x30A1 <= ord(c) <= 0x30F6 else c
+                for c in s
+            )
+
+        target_hira = _kata_to_hira((reading or "").strip())
+        for query, check_reading in ((headword, True), (reading, False)):
+            q = (query or "").strip()
+            if not q:
+                continue
+            try:
+                nodes = self._tagger(q)
+            except Exception:
+                continue
+            if len(nodes) != 1:
+                continue
+            node = nodes[0]
+            atype = self._parse_unidic_atype(getattr(node.feature, "aType", None))
+            if atype is None:
+                continue
+            kana = getattr(node.feature, "kana", "") or getattr(node.feature, "pron", "") or ""
+            node_hira = _kata_to_hira(kana) if kana else _kata_to_hira(q)
+            if check_reading and target_hira and node_hira != target_hira:
+                continue
+            disp_hira = target_hira or node_hira
+            if not disp_hira:
+                continue
+            return f"{self._format_kana_pitch(disp_hira, atype)} [{atype}]"
+        return ""
+
+    def to_hiragana_pronunciation(self, text: str, with_pitch: bool = False) -> str:
         """
         Convert Japanese text (kanji, katakana, numbers) into pure hiragana pronunciation,
         preserving punctuation, symbols, and inter-word whitespace.
         Uses Fugashi (UniDic) kana readings with custom dictionary overrides and number pronunciation.
+        When `with_pitch=True`, annotates content words with UniDic pitch markers (↗/↘) and phrase spacing.
         """
         if not text:
             return ""
@@ -6916,12 +7000,22 @@ class JapaneseOCRDictionaryPipeline:
             return _kata_to_hira(text)
 
         clean_text = re.sub(r'(?<=\d),(?=\d{3}(?:\D|$))', '', text)
+        open_brackets = set("「『（([【")
         out_parts: List[str] = []
         try:
             nodes = self._tagger(clean_text)
             for n in nodes:
                 surf = n.surface
                 norm_surf = unicodedata.normalize("NFKC", surf).strip()
+                pos1 = str(getattr(n.feature, "pos1", "") or "")
+                is_attached = pos1 in ("助詞", "助動詞", "補助記号", "記号")
+                is_ws = not norm_surf
+
+                if with_pitch and not is_attached and not is_ws and out_parts:
+                    prev_tail = out_parts[-1][-1] if out_parts[-1] else ""
+                    if prev_tail and not prev_tail.isspace() and prev_tail not in open_brackets:
+                        out_parts.append(" ")
+
                 if norm_surf.isdigit():
                     out_parts.append(self._japanese_number_to_hiragana(norm_surf))
                     continue
@@ -6938,7 +7032,12 @@ class JapaneseOCRDictionaryPipeline:
                     else:
                         out_parts.append(_kata_to_hira(surf))
                 else:
-                    out_parts.append(_kata_to_hira(kana))
+                    hira_tok = _kata_to_hira(kana)
+                    if with_pitch and not is_attached:
+                        atype = self._parse_unidic_atype(getattr(n.feature, "aType", None))
+                        if atype is not None:
+                            hira_tok = self._format_kana_pitch(hira_tok, atype)
+                    out_parts.append(hira_tok)
             return "".join(out_parts)
         except Exception as exc:
             logger.warning("Pronunciation generation failed for '%s': %s", text, exc)
@@ -7853,7 +7952,7 @@ class JapaneseOCRDictionaryPipeline:
 
         gloss_display.append("── Pronunciation ──")
         for jp_ln in jp_lines:
-            hira_ln = self.to_hiragana_pronunciation(jp_ln)
+            hira_ln = self.to_hiragana_pronunciation(jp_ln, with_pitch=True)
             if hira_ln:
                 gloss_display.append(hira_ln)
 
@@ -8186,8 +8285,9 @@ def compute_popup_scroll_limits(result: DictionaryResult) -> Tuple[int, int]:
     all_lines = _wrap_result_glosses(result)
     font_title = load_cjk_ttf_font(20)
     font_reading = load_cjk_ttf_font(13)
-    has_reading = bool(result.reading and result.reading != result.headword)
-    full_title = f"{result.headword} 【{result.reading}】" if has_reading else result.headword
+    reading_disp = getattr(result, "pitch_accent", "") or result.reading
+    has_reading = bool(reading_disp and reading_disp != result.headword)
+    full_title = f"{result.headword} 【{reading_disp}】" if has_reading else result.headword
     try:
         title_w = font_title.getlength(full_title)
     except Exception:
@@ -8331,14 +8431,15 @@ def render_dictionary_popup(
         if cur and len(out_lines) < max_lines:
             out_lines.append(cur)
 
-    has_reading = bool(result.reading and result.reading != result.headword)
-    full_title = f"{result.headword} 【{result.reading}】" if has_reading else result.headword
+    reading_disp = getattr(result, "pitch_accent", "") or result.reading
+    has_reading = bool(reading_disp and reading_disp != result.headword)
+    full_title = f"{result.headword} 【{reading_disp}】" if has_reading else result.headword
     title_lines: List[str] = []
     if font_title.getlength(full_title) <= 295:
         title_lines = [full_title]
     elif has_reading:
         _wrap_title_seg(result.headword, 295, 3, title_lines)
-        _wrap_title_seg(f"【{result.reading}】", 295, 3, title_lines)
+        _wrap_title_seg(f"【{reading_disp}】", 295, 3, title_lines)
     else:
         _wrap_title_seg(result.headword, 295, 3, title_lines)
     if not title_lines:
