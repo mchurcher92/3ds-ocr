@@ -3009,15 +3009,21 @@ class JapaneseOCRDictionaryPipeline:
         text, _, _ = self._recognize_line_crop_with_meta(screen_img, bbox)
         return text
 
-    def _clean_ocr_text_pair(self, raw_str: str) -> Tuple[str, str, bool, bool]:
+    def _clean_ocr_text_pair(
+        self, raw_str: str, preserve_digits: bool = False
+    ) -> Tuple[str, str, bool, bool]:
         """Normalize raw OCR text into `(cleaned_text, raw_with_punct, has_leading_punct, has_trailing_punct)`."""
         punct_chars = r"\.…‥・。、．，！？!?\-―～~「」『』（）()\[\]【】［］｛｝｜|¦＜＞<>,;"
-        counters = r"[\d番号円年月日時分秒つ個人匹本体台頭羽ばんごうえんにん]"
+        counters = (
+            r"[\d番号円年月日時分秒つ個人匹本体台頭羽ばんごうえんにん"
+            r"歳才回度階章話巻枚冊杯軒件名位勝敗点割倍通組足着泊週ヶカ世代段級等種色曲戦目万億千百十%％]"
+        )
         norm = unicodedata.normalize("NFKC", raw_str or "")
-        norm = re.sub(r"^\d{2,6}$", "...", norm)
-        norm = re.sub(rf"^\d{{2,6}}(?!{counters})(?=[\u3040-\u30ff\u4e00-\u9fff])", "...", norm)
-        norm = re.sub(rf"(?<=[\u3040-\u30ff\u4e00-\u9fff])\d{{2,6}}(?!{counters})(?=[\u3040-\u30ff\u4e00-\u9fff])", "...", norm)
-        norm = re.sub(r"(?<=[\u3040-\u30ff\u4e00-\u9fff])\d{2,6}$", "...", norm)
+        if not preserve_digits:
+            norm = re.sub(r"^\d{2,6}$", "...", norm)
+            norm = re.sub(rf"^\d{{2,6}}(?!{counters})(?=[\u3040-\u30ff\u4e00-\u9fff])", "...", norm)
+            norm = re.sub(rf"(?<=[\u3040-\u30ff\u4e00-\u9fff])\d{{2,6}}(?!{counters})(?=[\u3040-\u30ff\u4e00-\u9fff])", "...", norm)
+            norm = re.sub(r"(?<=[\u3040-\u30ff\u4e00-\u9fff])\d{2,6}$", "...", norm)
         raw_nw = self._correct_katakana_voicing(re.sub(r"\s+", "", norm))
         clean_r = re.sub(r"^[「『（(\[<]+", "", raw_nw)
         clean_r = re.sub(r"[」』）)\]>]+$", "", clean_r).strip()
@@ -4679,6 +4685,31 @@ class JapaneseOCRDictionaryPipeline:
                     if is_sub:
                         break
 
+            # 4. Same-row overlapping 1-char tail/punctuation-fragment check (e.g. clipped 'る' + '……。' misread as 'ら')
+            if not is_sub and not l.is_vertical and len(l.text) == 1 and lw <= 48:
+                if l.has_trailing_punct or l.has_leading_punct or len(l.raw_text) >= 3:
+                    for a in lines:
+                        if a is l or a.is_vertical or len(a.text) < 2:
+                            continue
+                        ax1, ay1, ax2, ay2 = a.bbox
+                        ah = ay2 - ay1
+                        if lh > ah * 0.90:
+                            continue
+                        v_ov = min(ly2, ay2) - max(ly1, ay1)
+                        if v_ov < 0.70 * min(lh, ah):
+                            continue
+                        h_ov = min(lx2, ax2) - max(lx1, ax1)
+                        if h_ov >= 6:
+                            logger.debug(
+                                "Filtered out overlapping edge fragment '%s' (%s) against '%s' (%s)",
+                                l.raw_text or l.text,
+                                l.bbox,
+                                a.raw_text or a.text,
+                                a.bbox,
+                            )
+                            is_sub = True
+                            break
+
             if not is_sub:
                 filtered_lines.append(l)
 
@@ -4702,7 +4733,7 @@ class JapaneseOCRDictionaryPipeline:
                 g_raw = gemini_map[idx]
                 if not g_raw or not g_raw.strip():
                     continue
-                c_txt, r_txt, hl, ht = self._clean_ocr_text_pair(g_raw)
+                c_txt, r_txt, hl, ht = self._clean_ocr_text_pair(g_raw, preserve_digits=True)
                 if c_txt and not is_noise_chunk(r_txt or c_txt):
                     eng_texts = {eng: c_txt for eng in OCR_ENGINE_NAMES}
                     eng_raw_texts = {eng: (r_txt or c_txt) for eng in OCR_ENGINE_NAMES}

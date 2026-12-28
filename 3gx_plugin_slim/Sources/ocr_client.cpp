@@ -4920,7 +4920,7 @@ namespace CTRPluginFramework
                                     RedrawBundlePopup();
                                 }
                             };
-                            if (payloadSize >= 0xC4 && payloadSize <= 128 * 1024) {
+                            if (payloadSize >= 0xC4 && payloadSize <= 256 * 1024) {
                                 std::vector<u8> rxBuf(payloadSize);
                                 if (recv_encrypted_frame(sock, &rx_stream, rxBuf.data(), payloadSize) < 0) {
                                     MarkDisconnected(false);

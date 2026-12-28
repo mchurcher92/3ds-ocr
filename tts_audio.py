@@ -28,14 +28,14 @@ import numpy as np
 logger = logging.getLogger("ocr_server.tts")
 
 DEFAULT_TTS_SAMPLE_RATE = 24000
-DEFAULT_TTS_MAX_BYTES = 128 * 1024  # 128 KiB (~10.6s at 24 kHz mono IMA-ADPCM)
+DEFAULT_TTS_MAX_BYTES = 256 * 1024  # 256 KiB (~21.8s at 24 kHz, ~32.7s at 16 kHz, ~43.6s at 12 kHz)
 DEFAULT_TTS_GEMINI_VOICE = "Kore"
 DEFAULT_TTS_GEMINI_MODELS: Tuple[str, ...] = (
     "gemini-3.8-flash-lite-tts",
     "gemini-3.8-flash-tts",
     "gemini-2.5-flash-preview-tts",
 )
-TTS_CACHE_VERSION = "v1"
+TTS_CACHE_VERSION = "v2"
 
 # Standard IMA-ADPCM tables (verified against CTRPluginFramework_Hb/Sounds/snd/*.bcwav)
 _IMA_STEP_TABLE: Tuple[int, ...] = (
@@ -207,16 +207,40 @@ def encode_pcm16_to_bcwav(
       - 0xC0..end : 4-bit IMA-ADPCM data (padded to multiple of 8 samples / 4 bytes,
                     and optional trailing padding to 32-byte file alignment)
     """
-    samples = resample_pcm16(pcm16, src_rate, dst_rate)
+    # Pick the highest sample rate where the entire clip fits within max_bytes.
+    # Each byte of ADPCM holds 2 samples; reserve 32 bytes for alignment padding.
+    max_adpcm_bytes = max(4, ((max_bytes - BCWAV_PREFIX_SIZE) // 32) * 32)
+    max_samples = max_adpcm_bytes * 2  # +1 sample stored in context.data
+    arr_in = np.asarray(pcm16, dtype=np.int16).reshape(-1)
+    if arr_in.size == 0 or src_rate <= 0:
+        raise ValueError("Cannot encode empty PCM buffer to BCWAV")
+
+    duration_sec = float(arr_in.size) / float(src_rate)
+    rate_candidates = [int(dst_rate)]
+    for fallback_rate in (16000, 12000):
+        if fallback_rate < int(dst_rate) and fallback_rate not in rate_candidates:
+            rate_candidates.append(fallback_rate)
+
+    eff_dst_rate = rate_candidates[-1]
+    for cand_rate in rate_candidates:
+        est_samples = int(math.ceil(duration_sec * float(cand_rate)))
+        if est_samples <= max_samples + 1:
+            eff_dst_rate = cand_rate
+            break
+
+    samples = resample_pcm16(arr_in, src_rate, eff_dst_rate)
     if samples.size == 0:
         raise ValueError("Cannot encode empty PCM buffer to BCWAV")
 
-    # Trim PCM so the final BCWAV file stays strictly within max_bytes.
-    # Each byte of ADPCM holds 2 samples; reserve 32 bytes for possible alignment padding.
-    max_adpcm_bytes = max(4, ((max_bytes - BCWAV_PREFIX_SIZE) // 32) * 32)
-    max_samples = max_adpcm_bytes * 2  # +1 sample stored in context.data
+    # Only trim if the clip still exceeds max_bytes at the lowest fallback rate; fade out to avoid clicks.
     if samples.size > max_samples + 1:
-        samples = samples[: max_samples + 1]
+        samples = samples[: max_samples + 1].copy()
+        fade_len = min(samples.size, int(eff_dst_rate * 0.1))
+        if fade_len > 1:
+            fade = np.linspace(1.0, 0.0, num=fade_len, dtype=np.float32)
+            samples[-fade_len:] = np.clip(
+                np.rint(samples[-fade_len:].astype(np.float32) * fade), -32768, 32767
+            ).astype(np.int16)
 
     adpcm_data, init_sample, init_step_index = encode_ima_adpcm(samples)
     sample_count = len(adpcm_data) * 2  # exact nibble count, multiple of 8
@@ -250,7 +274,7 @@ def encode_pcm16_to_bcwav(
         3,              # encoding: 3 = IMA-ADPCM (supported by 3DS CSND)
         0,              # is_looped: 0 = false
         0,              # padding
-        int(dst_rate),  # sample rate (Hz)
+        int(eff_dst_rate),  # sample rate (Hz)
         0,              # loop start frame
         sample_count,   # loop end / total frames
         0,              # original loop start / padding
