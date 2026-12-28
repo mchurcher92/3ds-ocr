@@ -55,6 +55,9 @@ namespace CTRPluginFramework
     #define CMD_SET_ANKI_CREDS      0x24
     #define CMD_SET_DEVICE_INFO     0x25
     #define CMD_CLICK_KANJI_WIN     0x26
+    #define CMD_REQUEST_TTS         0x28
+    #define CMD_REQUEST_TTS_TOP     0x29
+    #define CMD_REQUEST_TTS_BOT     0x2A
 
     // Server Response Flags (OR'd onto target_screen_id in 5-byte popup header)
     #define POPUP_BUNDLE_FLAG        0x80
@@ -62,6 +65,7 @@ namespace CTRPluginFramework
     #define POPUP_SCREEN_BUNDLE_FLAG 0x20
     #define POPUP_KANJI_FLAG         0x10
     #define POPUP_ANKI_LOGIN_PROMPT_FLAG 0x08
+    #define POPUP_AUDIO_FLAG         0x02
 
     // Keybindings Structure
     struct OcrKeyBindings {

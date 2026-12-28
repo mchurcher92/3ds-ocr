@@ -10,6 +10,9 @@ anki_config.json
 # Local Anki database and sync storage
 anki_sync/
 
+# Runtime TTS audio cache
+tts_cache/
+
 # Logs and local screenshots/dumps
 *.log
 *.dmp

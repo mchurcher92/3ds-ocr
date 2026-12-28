@@ -25,6 +25,7 @@
 #include <stdlib.h>
 #include <errno.h>
 #include <stdarg.h>
+#include <memory>
 
 extern "C" {
     void CTRPF_SessionIrrstBegin(void);
@@ -1250,7 +1251,7 @@ namespace CTRPluginFramework
         txt += "- Touch Screen: Jump cursor to touched position\n";
         txt += "- [" + OCR_KeyToString(g_ocrKeys.lookup) + "]: Single word lookup / Region point\n";
         txt += "- [" + OCR_KeyToString(g_ocrKeys.modeToggle) + "]: Toggle Mode (Single Word / Region Box)\n";
-        txt += "- [" + OCR_KeyToString(g_ocrKeys.switchScreen) + "]: Switch Screen (Top <-> Bottom)\n";
+        txt += "- [" + OCR_KeyToString(g_ocrKeys.switchScreen) + "]: Switch Screen (or Play TTS Audio when popup is open, Online)\n";
         txt += "- [" + OCR_KeyToString(g_ocrKeys.addAnki) + "]: Add current entry to Anki\n";
         txt += "- [" + OCR_KeyToString(g_ocrKeys.prevEntry) + " / " + OCR_KeyToString(g_ocrKeys.nextEntry) + "]: Cycle dictionary entries\n";
         txt += "- [" + OCR_KeyToString(g_ocrKeys.prevOcr) + " / " + OCR_KeyToString(g_ocrKeys.nextOcr) + "]: Cycle differing OCR outputs\n";
@@ -5514,6 +5515,18 @@ namespace CTRPluginFramework
         bool furiganaNeedClean[2][2] = {{false, false}, {false, false}};
         bool furiganaBuilt[2] = {false, false};
         bool furiganaRecv[2] = {false, false};
+        std::vector<u8> ttsAudioBuf;
+        std::unique_ptr<Sound> ttsSound;
+        auto StopAndClearTtsAudio = [&](void) {
+            if (ttsSound) {
+                ttsSound->Stop();
+                ttsSound.reset();
+            }
+            if (!ttsAudioBuf.empty()) {
+                ttsAudioBuf.clear();
+                ttsAudioBuf.shrink_to_fit();
+            }
+        };
         std::vector<OfflineKanjiHotspot> offlineKanjiHotspots;
         OfflineDict::KanjiDetails activeOfflineKanji;
         bool popupDirty[2] = {false, false};
@@ -5853,6 +5866,7 @@ namespace CTRPluginFramework
         };
 
         auto DismissPopupWindow = [&](void) {
+            StopAndClearTtsAudio();
             DismissKanjiWindow();
             if (hasPopup) {
                 hasPopup = false;
@@ -6312,9 +6326,35 @@ namespace CTRPluginFramework
                 cstickFracY = 0.0f;
             }
 
-            // Screen Switch Key: Switch screen directly
+            // Screen Switch Key: Switch screen directly, or trigger on-demand TTS when a popup is open (Online mode)
             if (kDown & g_ocrKeys.switchScreen) {
-                if (!selbox.active) {
+                if (hasPopup && !hasKanjiWindow && !offlineMode) {
+                    uint8_t ttsPkt[5] = { CMD_REQUEST_TTS, 0, 0, 0, 0 };
+                    if (popupBundle.active && popupBundle.fromScreenBundle) {
+                        uint16_t netSpot = htons((uint16_t)popupBundle.cachedSpotIdx);
+                        ttsPkt[0] = (popupBundle.sourceScreenId == SCREEN_ID_TOP) ? CMD_REQUEST_TTS_TOP : CMD_REQUEST_TTS_BOT;
+                        memcpy(&ttsPkt[1], &netSpot, 2);
+                        ttsPkt[3] = (uint8_t)std::min<size_t>(255, popupBundle.curVariantIdx);
+                        ttsPkt[4] = (uint8_t)std::min<size_t>(255, popupBundle.curEntryIdx);
+                        popupBundle.statusLevel = 0;
+                        popupBundle.statusBanner = "Loading audio...";
+                        RedrawBundlePopup();
+                    } else if (popupBundle.active && !popupBundle.variants.empty()) {
+                        uint16_t netV = htons((uint16_t)popupBundle.curVariantIdx);
+                        uint16_t netE = htons((uint16_t)popupBundle.curEntryIdx);
+                        ttsPkt[0] = CMD_REQUEST_TTS;
+                        memcpy(&ttsPkt[1], &netV, 2);
+                        memcpy(&ttsPkt[3], &netE, 2);
+                        popupBundle.statusLevel = 0;
+                        popupBundle.statusBanner = "Loading audio...";
+                        RedrawBundlePopup();
+                    } else if (translateMode) {
+                        uint16_t sentinel = htons(0xFFFF);
+                        memcpy(&ttsPkt[1], &sentinel, 2);
+                        memcpy(&ttsPkt[3], &sentinel, 2);
+                    }
+                    SendSessionPacket(ttsPkt, sizeof(ttsPkt), true);
+                } else if (!selbox.active) {
                     newScreen = (curScreen == SCREEN_ID_TOP) ? SCREEN_ID_BOTTOM : SCREEN_ID_TOP;
                     newX = (curScreen == SCREEN_ID_TOP) ? (curX * BOT_WIDTH / TOP_WIDTH) : (curX * TOP_WIDTH / BOT_WIDTH);
                     moved = true;
@@ -7265,7 +7305,58 @@ namespace CTRPluginFramework
                         memcpy(&netImgSize, &hdr[1], 4);
                         uint32_t payloadSize = ntohl(netImgSize);
 
-                        if ((flagByte & POPUP_FURIGANA_FLAG) && payloadSize >= 2 && payloadSize <= 128 * 1024 &&
+                        if ((flagByte & POPUP_AUDIO_FLAG)) {
+                            if (payloadSize >= 64 && payloadSize <= 128 * 1024) {
+                                StopAndClearTtsAudio();
+                                ttsAudioBuf.resize(payloadSize);
+                                if (recv_encrypted_frame(sock, &rx_stream, ttsAudioBuf.data(), payloadSize) < 0) {
+                                    StopAndClearTtsAudio();
+                                    MarkDisconnected(false);
+                                    continue;
+                                }
+                                ttsSound.reset(new Sound(ttsAudioBuf.data(), 1));
+                                Sound::CWAVStatus lstat = ttsSound->GetLoadStatus();
+                                if (lstat == Sound::CWAVStatus::SUCCESS) {
+                                    ttsSound->SetVolume(1.0f);
+                                    Sound::CWAVStatus pstat = ttsSound->Play();
+                                    if (pstat == Sound::CWAVStatus::SUCCESS) {
+                                        if (popupBundle.active && popupBundle.statusBanner == "Loading audio...") {
+                                            popupBundle.statusLevel = 0;
+                                            popupBundle.statusBanner.clear();
+                                            RedrawBundlePopup();
+                                        }
+                                    } else {
+                                        DirectSoundModifiers mods;
+                                        bool okDirect = ttsSound->PlayDirectly(0, 0, 12, 0, mods);
+                                        if (popupBundle.active) {
+                                            if (okDirect) {
+                                                popupBundle.statusLevel = 0;
+                                                popupBundle.statusBanner.clear();
+                                            } else {
+                                                popupBundle.statusLevel = 2;
+                                                popupBundle.statusBanner = "Audio play err: " + std::to_string((int)pstat);
+                                            }
+                                            RedrawBundlePopup();
+                                        }
+                                    }
+                                } else {
+                                    StopAndClearTtsAudio();
+                                    if (popupBundle.active) {
+                                        popupBundle.statusLevel = 2;
+                                        popupBundle.statusBanner = "Audio load err: " + std::to_string((int)lstat);
+                                        RedrawBundlePopup();
+                                    }
+                                }
+                            } else {
+                                if (!DrainEncryptedPayload(sock, &rx_stream, payloadSize)) MarkDisconnected(false);
+                                else if (popupBundle.active) {
+                                    popupBundle.statusLevel = 2;
+                                    popupBundle.statusBanner = "Audio too large";
+                                    RedrawBundlePopup();
+                                }
+                            }
+                            continue;
+                        } else if ((flagByte & POPUP_FURIGANA_FLAG) && payloadSize >= 2 && payloadSize <= 128 * 1024 &&
                             (targetScreenId == SCREEN_ID_TOP || targetScreenId == SCREEN_ID_BOTTOM)) {
                             std::vector<u8> fbuf(payloadSize);
                             if (recv_encrypted_frame(sock, &rx_stream, fbuf.data(), payloadSize) < 0) {
@@ -7534,6 +7625,7 @@ namespace CTRPluginFramework
         }
 
         // 7. Cleanup & Restore Original Game Screens (both buffers to prevent tearing)
+        StopAndClearTtsAudio();
         StopBgOcr();
         const bool abortedForSleep = OCR_ShouldAbortForSleep();
         if (!abortedForSleep) {

@@ -48,6 +48,7 @@ import torch
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 import psk_store
 from japanese_word_meta import JapaneseWordMetaAnalyzer
+from tts_audio import HybridTTSService
 
 # Server & Protocol Configuration
 HOST = os.environ.get("OCR_HOST", "0.0.0.0").strip() or "0.0.0.0"
@@ -204,6 +205,7 @@ def _harden_sensitive_paths() -> None:
                 "gemini_api_key",
                 "gemini_fallback_api_key",
                 "gemini_fallback_api_keys",
+                "tts_cf_api_key",
             )
         ):
             psk_store.apply_restricted_permissions(ANKI_CONFIG_PATH)
@@ -282,12 +284,16 @@ CMD_SET_ANKI_CREDS = 0x24 # Client AnkiWeb credentials: [0x24, u_len_hi, u_len_l
 CMD_SET_DEVICE_INFO = 0x25 # Client device identity: [0x25, len_hi, len_lo, 0, 0] + (id\nname\nmodel)
 CMD_CLICK_KANJI_WIN = 0x26 # Click/tap inside Kanji Details window: [0x26, popX_hi, popX_lo, tallY_hi, tallY_lo]
 CMD_REQUEST_FURIGANA = 0x27 # Request fast furigana overlay for Top and Bottom screens
+CMD_REQUEST_TTS = 0x28     # Request on-demand TTS BCWAV for active popup (x=0xFFFF,y=0xFFFF for sentence translation)
+CMD_REQUEST_TTS_TOP = 0x29 # Request on-demand TTS BCWAV for cached Top screen spot: x=spot_id, y=(v_idx<<8)|e_idx
+CMD_REQUEST_TTS_BOT = 0x2A # Request on-demand TTS BCWAV for cached Bottom screen spot: x=spot_id, y=(v_idx<<8)|e_idx
 POPUP_BUNDLE_FLAG = 0x80
 POPUP_STATUS_FLAG = 0x40
 POPUP_SCREEN_BUNDLE_FLAG = 0x20
 POPUP_KANJI_FLAG = 0x10
 POPUP_ANKI_LOGIN_PROMPT_FLAG = 0x08
 POPUP_FURIGANA_FLAG = 0x04
+POPUP_AUDIO_FLAG = 0x02
 
 OCR_ENGINE_NAMES: Tuple[str, ...] = ("Manga", "Paddle", "Yomi", "NDL")
 
@@ -10830,6 +10836,15 @@ def handle_3ds_session(
             furigana_send_lock = threading.Lock()
             furigana_requested = threading.Event()
             last_furigana_sent: Dict[int, List[Tuple[int, int, int, int, str]]] = {}
+            tts_lock = threading.Lock()
+            tts_req_seq: int = 0
+            tts_service = HybridTTSService(
+                cache_dir=os.path.join(APP_DIR, "tts_cache"),
+                config_loader=_load_anki_config,
+                gemini_keys_loader=_load_gemini_api_keys,
+                post_gemini_json=pipeline._post_gemini_json,
+            )
+            last_translated_jp_text: str = ""
             caps_ready_evt = threading.Event()
             session_closed = threading.Event()
             anki_req_seq: int = 0
@@ -11313,6 +11328,12 @@ def handle_3ds_session(
                     last_y = by1
 
                     result = active_results[entry_idx]
+                    last_translated_jp_text = (
+                        (ocr_variants[0].ocr_text if ocr_variants and ocr_variants[0].ocr_text else "")
+                        or result.context_text
+                        or result.matched_surface
+                        or ""
+                    ).strip()
                     click_info = {
                         "screen_id": screen_id,
                         "screen_name": "top" if screen_id == SCREEN_ID_TOP else "bot",
@@ -11508,6 +11529,120 @@ def handle_3ds_session(
                         gloss_scroll_y,
                         pos_scroll_x,
                     )
+                elif cmd_or_screen in (CMD_REQUEST_TTS, CMD_REQUEST_TTS_TOP, CMD_REQUEST_TTS_BOT):
+                    tts_mode = "word"
+                    tts_term = ""
+                    tts_reading = ""
+                    tts_target_scr = last_target_screen_id
+                    if cmd_or_screen in (CMD_REQUEST_TTS_TOP, CMD_REQUEST_TTS_BOT):
+                        src_scr = SCREEN_ID_TOP if cmd_or_screen == CMD_REQUEST_TTS_TOP else SCREEN_ID_BOTTOM
+                        tts_target_scr = SCREEN_ID_BOTTOM if src_scr == SCREEN_ID_TOP else SCREEN_ID_TOP
+                        v_i = (y >> 8) & 0xFF
+                        e_i = y & 0xFF
+                        with bundle_lock:
+                            spots_vars = screen_bundle_spots.get(src_scr)
+                        if not spots_vars or not (0 <= x < len(spots_vars)):
+                            continue
+                        spot_vars = spots_vars[x]
+                        if not spot_vars or not (0 <= v_i < len(spot_vars)):
+                            continue
+                        var_res = spot_vars[v_i].results
+                        if not var_res or not (0 <= e_i < len(var_res)):
+                            continue
+                        t_res = var_res[e_i]
+                        tts_term = (t_res.headword or t_res.matched_surface or "").strip()
+                        tts_reading = (t_res.reading or "").strip()
+                    elif x == 0xFFFF and y == 0xFFFF:
+                        tts_mode = "sentence"
+                        if ocr_variants and 0 <= ocr_variant_idx < len(ocr_variants) and ocr_variants[ocr_variant_idx].ocr_text:
+                            tts_term = ocr_variants[ocr_variant_idx].ocr_text.strip()
+                        else:
+                            tts_term = last_translated_jp_text
+                    else:
+                        if not ocr_variants or not active_results:
+                            if last_translated_jp_text:
+                                tts_mode = "sentence"
+                                tts_term = last_translated_jp_text
+                            else:
+                                continue
+                        else:
+                            v_sel = x if (client_supports_bundle and 0 <= x < len(ocr_variants)) else ocr_variant_idx
+                            res_list = ocr_variants[v_sel].results if 0 <= v_sel < len(ocr_variants) else active_results
+                            e_sel = y if (client_supports_bundle and 0 <= y < len(res_list)) else entry_idx
+                            if not (0 <= e_sel < len(res_list)):
+                                continue
+                            t_res = res_list[e_sel]
+                            if t_res.pos and t_res.pos.startswith("[Region"):
+                                tts_mode = "sentence"
+                                tts_term = (
+                                    (ocr_variants[v_sel].ocr_text if 0 <= v_sel < len(ocr_variants) else "")
+                                    or t_res.context_text
+                                    or last_translated_jp_text
+                                ).strip()
+                            else:
+                                tts_term = (t_res.headword or t_res.matched_surface or "").strip()
+                                tts_reading = (t_res.reading or "").strip()
+
+                    if not tts_term and not tts_reading:
+                        _send_status_update("No text for TTS", target_scr_override=tts_target_scr)
+                        continue
+
+                    with tts_lock:
+                        tts_req_seq += 1
+                        my_tts_seq = tts_req_seq
+
+                    def _run_tts_bg(
+                        seq: int = my_tts_seq,
+                        t_term: str = tts_term,
+                        t_read: str = tts_reading,
+                        t_mode: str = tts_mode,
+                        t_scr: int = tts_target_scr,
+                    ) -> None:
+                        try:
+                            t0 = time.monotonic()
+                            bcwav_bytes, src_label = tts_service.synthesize_bcwav(
+                                t_term, t_read, mode=t_mode
+                            )
+                            if session_closed.is_set():
+                                return
+                            with tts_lock:
+                                if seq != tts_req_seq:
+                                    return
+                            if bcwav_bytes:
+                                hdr = struct.pack(
+                                    POPUP_HEADER_FMT,
+                                    t_scr | POPUP_AUDIO_FLAG,
+                                    len(bcwav_bytes),
+                                )
+                                if _safe_send_pair(hdr, bcwav_bytes):
+                                    logger.info(
+                                        "Sent TTS BCWAV (%d bytes, mode=%s, src=%s, %.2fs) for '%s'",
+                                        len(bcwav_bytes),
+                                        t_mode,
+                                        src_label,
+                                        time.monotonic() - t0,
+                                        _sanitize_log_str(t_term[:40]),
+                                    )
+                            else:
+                                logger.warning(
+                                    "TTS failed (mode=%s) for '%s': %s",
+                                    t_mode,
+                                    _sanitize_log_str(t_term[:40]),
+                                    _sanitize_log_str(src_label),
+                                )
+                                _send_status_update(src_label[:48], target_scr_override=t_scr)
+                        except OSError:
+                            pass
+                        except Exception as exc:
+                            logger.warning("TTS worker error: %s", exc)
+                            try:
+                                if not session_closed.is_set():
+                                    _send_status_update("TTS error", target_scr_override=t_scr)
+                            except OSError:
+                                pass
+
+                    threading.Thread(target=_run_tts_bg, daemon=True).start()
+                    continue
                 elif cmd_or_screen in (CMD_ADD_ANKI, CMD_ADD_ANKI_TOP, CMD_ADD_ANKI_BOT):
                     now_ts = time.monotonic()
                     if now_ts - last_anki_add_time < 0.5:

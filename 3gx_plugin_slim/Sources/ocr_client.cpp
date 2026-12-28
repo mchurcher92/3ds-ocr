@@ -23,6 +23,7 @@
 #include <vector>
 #include <unordered_map>
 #include <atomic>
+#include <memory>
 #include <zlib.h>
 #include <CTRPluginFrameworkImpl/System/SystemImpl.hpp>
 
@@ -971,7 +972,7 @@ namespace CTRPluginFramework
         txt += "- Touch Screen: Jump cursor to touched position\n";
         txt += "- [" + OCR_KeyToString(g_ocrKeys.lookup) + "]: Single word lookup / Region point\n";
         txt += "- [" + OCR_KeyToString(g_ocrKeys.modeToggle) + "]: Toggle Mode (Single Word / Region Box)\n";
-        txt += "- [" + OCR_KeyToString(g_ocrKeys.switchScreen) + "]: Switch Screen (Top <-> Bottom)\n";
+        txt += "- [" + OCR_KeyToString(g_ocrKeys.switchScreen) + "]: Switch Screen (or Play TTS Audio when popup is open)\n";
         txt += "- [" + OCR_KeyToString(g_ocrKeys.addAnki) + "]: Add current entry to Anki\n";
         txt += "- [" + OCR_KeyToString(g_ocrKeys.prevEntry) + " / " + OCR_KeyToString(g_ocrKeys.nextEntry) + "]: Cycle dictionary entries\n";
         txt += "- [" + OCR_KeyToString(g_ocrKeys.prevOcr) + " / " + OCR_KeyToString(g_ocrKeys.nextOcr) + "]: Cycle differing OCR outputs\n";
@@ -3866,6 +3867,18 @@ namespace CTRPluginFramework
         bool popupDirty[2] = {false, false};
         int dpadHoldTicks = 0;
         SelBoxState selbox;
+        std::vector<u8> ttsAudioBuf;
+        std::unique_ptr<Sound> ttsSound;
+        auto StopAndClearTtsAudio = [&](void) {
+            if (ttsSound) {
+                ttsSound->Stop();
+                ttsSound.reset();
+            }
+            if (!ttsAudioBuf.empty()) {
+                ttsAudioBuf.clear();
+                ttsAudioBuf.shrink_to_fit();
+            }
+        };
 
         BufferState bufStates[2];
         int activeBuf = 0;
@@ -4114,6 +4127,7 @@ namespace CTRPluginFramework
         };
 
         auto DismissPopupWindow = [&](void) {
+            StopAndClearTtsAudio();
             DismissKanjiWindow();
             if (hasPopup) {
                 hasPopup = false;
@@ -4279,9 +4293,35 @@ namespace CTRPluginFramework
                 moved = true;
             }
 
-            // Screen Switch Key: Switch screen directly
+            // Screen Switch Key: Switch screen directly, or trigger on-demand TTS when a popup is open
             if (kDown & g_ocrKeys.switchScreen) {
-                if (!selbox.active) {
+                if (hasPopup && !hasKanjiWindow) {
+                    uint8_t ttsPkt[5] = { CMD_REQUEST_TTS, 0, 0, 0, 0 };
+                    if (cachedPopup.active) {
+                        uint16_t netSpot = htons((uint16_t)cachedPopup.spotIdx);
+                        ttsPkt[0] = (cachedPopup.sourceScreenId == SCREEN_ID_TOP) ? CMD_REQUEST_TTS_TOP : CMD_REQUEST_TTS_BOT;
+                        memcpy(&ttsPkt[1], &netSpot, 2);
+                        ttsPkt[3] = (uint8_t)std::min<size_t>(255, cachedPopup.curVariantIdx);
+                        ttsPkt[4] = (uint8_t)std::min<size_t>(255, cachedPopup.curEntryIdx);
+                        cachedPopup.statusLevel = 0;
+                        cachedPopup.statusBanner = "Loading audio...";
+                        RedrawBundlePopup();
+                    } else if (popupBundle.active && !popupBundle.variants.empty()) {
+                        uint16_t netV = htons((uint16_t)popupBundle.curVariantIdx);
+                        uint16_t netE = htons((uint16_t)popupBundle.curEntryIdx);
+                        ttsPkt[0] = CMD_REQUEST_TTS;
+                        memcpy(&ttsPkt[1], &netV, 2);
+                        memcpy(&ttsPkt[3], &netE, 2);
+                        popupBundle.statusLevel = 0;
+                        popupBundle.statusBanner = "Loading audio...";
+                        RedrawBundlePopup();
+                    } else if (translateMode) {
+                        uint16_t sentinel = htons(0xFFFF);
+                        memcpy(&ttsPkt[1], &sentinel, 2);
+                        memcpy(&ttsPkt[3], &sentinel, 2);
+                    }
+                    SendSessionPacket(ttsPkt, sizeof(ttsPkt), true);
+                } else if (!selbox.active) {
                     newScreen = (curScreen == SCREEN_ID_TOP) ? SCREEN_ID_BOTTOM : SCREEN_ID_TOP;
                     newX = (curScreen == SCREEN_ID_TOP) ? (curX * BOT_WIDTH / TOP_WIDTH) : (curX * TOP_WIDTH / BOT_WIDTH);
                     moved = true;
@@ -4818,6 +4858,67 @@ namespace CTRPluginFramework
                                     PresentFrame();
                                 }
                             }
+                        } else if ((flagByte & POPUP_AUDIO_FLAG)) {
+                            if (payloadSize >= 64 && payloadSize <= 128 * 1024) {
+                                StopAndClearTtsAudio();
+                                ttsAudioBuf.resize(payloadSize);
+                                if (recv_encrypted_frame(sock, &rx_stream, ttsAudioBuf.data(), payloadSize) < 0) {
+                                    StopAndClearTtsAudio();
+                                    MarkDisconnected(false);
+                                    continue;
+                                }
+                                ttsSound.reset(new Sound(ttsAudioBuf.data(), 1));
+                                Sound::CWAVStatus lstat = ttsSound->GetLoadStatus();
+                                if (lstat == Sound::CWAVStatus::SUCCESS) {
+                                    ttsSound->SetVolume(1.0f);
+                                    Sound::CWAVStatus pstat = ttsSound->Play();
+                                    if (pstat == Sound::CWAVStatus::SUCCESS) {
+                                        if (cachedPopup.active && cachedPopup.statusBanner == "Loading audio...") {
+                                            cachedPopup.statusLevel = 0;
+                                            cachedPopup.statusBanner.clear();
+                                            RedrawBundlePopup();
+                                        } else if (popupBundle.active && popupBundle.statusBanner == "Loading audio...") {
+                                            popupBundle.statusLevel = 0;
+                                            popupBundle.statusBanner.clear();
+                                            RedrawBundlePopup();
+                                        }
+                                    } else {
+                                        DirectSoundModifiers mods;
+                                        bool okDirect = ttsSound->PlayDirectly(0, 0, 12, 0, mods);
+                                        if (cachedPopup.active) {
+                                            if (okDirect) { cachedPopup.statusLevel = 0; cachedPopup.statusBanner.clear(); }
+                                            else { cachedPopup.statusLevel = 2; cachedPopup.statusBanner = "Audio play err: " + std::to_string((int)pstat); }
+                                            RedrawBundlePopup();
+                                        } else if (popupBundle.active) {
+                                            if (okDirect) { popupBundle.statusLevel = 0; popupBundle.statusBanner.clear(); }
+                                            else { popupBundle.statusLevel = 2; popupBundle.statusBanner = "Audio play err: " + std::to_string((int)pstat); }
+                                            RedrawBundlePopup();
+                                        }
+                                    }
+                                } else {
+                                    StopAndClearTtsAudio();
+                                    if (cachedPopup.active) {
+                                        cachedPopup.statusLevel = 2;
+                                        cachedPopup.statusBanner = "Audio load err: " + std::to_string((int)lstat);
+                                        RedrawBundlePopup();
+                                    } else if (popupBundle.active) {
+                                        popupBundle.statusLevel = 2;
+                                        popupBundle.statusBanner = "Audio load err: " + std::to_string((int)lstat);
+                                        RedrawBundlePopup();
+                                    }
+                                }
+                            } else {
+                                if (!DrainEncryptedPayload(sock, &rx_stream, payloadSize)) MarkDisconnected(false);
+                                else if (cachedPopup.active) {
+                                    cachedPopup.statusLevel = 2;
+                                    cachedPopup.statusBanner = "Audio too large";
+                                    RedrawBundlePopup();
+                                } else if (popupBundle.active) {
+                                    popupBundle.statusLevel = 2;
+                                    popupBundle.statusBanner = "Audio too large";
+                                    RedrawBundlePopup();
+                                }
+                            }
                         } else if ((flagByte & POPUP_KANJI_FLAG) && payloadSize == KANJI_TALL_PAYLOAD_SIZE &&
                                    (targetScreenId == SCREEN_ID_TOP || targetScreenId == SCREEN_ID_BOTTOM)) {
                             if (!s_kanjiTallBuffer.Alloc(0x07360000, KANJI_TALL_565_SIZE)) {
@@ -4907,6 +5008,7 @@ namespace CTRPluginFramework
             }
         }
 
+        StopAndClearTtsAudio();
         s_activeSessionSock = -1;
         s_activeSessionTx = nullptr;
 

@@ -5,5 +5,11 @@
   "deck_prefix": "",
   "screenshot_mode": "both",
   "player_name": "",
-  "player_english_name": ""
+  "player_english_name": "",
+  "tts_enabled": true,
+  "tts_cf_url": "",
+  "tts_cf_api_key": "",
+  "tts_cf_sources": "all",
+  "tts_gemini_voice": "Kore",
+  "tts_gemini_model": "gemini-3.8-flash-lite-tts"
 }

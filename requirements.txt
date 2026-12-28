@@ -13,5 +13,6 @@ jamdict>=0.1a11.post2
 # jamdict-data>=1.5
 pytesseract>=0.3.10
 qrcode>=7.0
+miniaudio>=1.59
 # Optional: for direct AnkiWeb sync without Anki Desktop
 # anki>=24.0.0

@@ -817,6 +817,64 @@ class OcrServerLauncherGui:
             command=self._on_gemini_vision_toggled,
         ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(2, 0))
 
+        ttk.Separator(ocr_body, orient="horizontal").grid(
+            row=3, column=0, columnspan=2, sticky="ew", pady=(12, 8)
+        )
+        cfg_tts = _load_anki_config()
+        self.tts_enabled_var = tk.BooleanVar(value=bool(cfg_tts.get("tts_enabled", True)))
+        ttk.Checkbutton(
+            ocr_body,
+            text="Enable On-Demand TTS (Cloudflare DB -> Gemini fallback)",
+            variable=self.tts_enabled_var,
+            command=self._on_tts_enabled_toggled,
+        ).grid(row=4, column=0, columnspan=2, sticky="w", pady=(0, 8))
+
+        ttk.Label(ocr_body, text="CF Audio URL:", style="SurfaceBold.TLabel").grid(
+            row=5, column=0, sticky="w", pady=(0, 6)
+        )
+        self.tts_cf_url_var = tk.StringVar(value=str(cfg_tts.get("tts_cf_url", "") or ""))
+        tts_url_entry = ttk.Entry(ocr_body, textvariable=self.tts_cf_url_var)
+        tts_url_entry.grid(row=5, column=1, sticky="ew", padx=(10, 0), pady=(0, 6))
+        tts_url_entry.bind("<FocusOut>", self._on_tts_text_saved)
+        tts_url_entry.bind("<Return>", self._on_tts_text_saved)
+
+        ttk.Label(ocr_body, text="CF API Key:", style="SurfaceBold.TLabel").grid(
+            row=6, column=0, sticky="w", pady=(0, 6)
+        )
+        self.tts_cf_key_var = tk.StringVar(value=str(cfg_tts.get("tts_cf_api_key", "") or ""))
+        tts_key_entry = ttk.Entry(ocr_body, textvariable=self.tts_cf_key_var, show="*")
+        tts_key_entry.grid(row=6, column=1, sticky="ew", padx=(10, 0), pady=(0, 6))
+        tts_key_entry.bind("<FocusOut>", self._on_tts_text_saved)
+        tts_key_entry.bind("<Return>", self._on_tts_text_saved)
+
+        ttk.Label(ocr_body, text="TTS Voice:", style="SurfaceBold.TLabel").grid(
+            row=7, column=0, sticky="w", pady=(0, 6)
+        )
+        self.tts_voice_var = tk.StringVar(value=str(cfg_tts.get("tts_gemini_voice", "Kore") or "Kore"))
+        tts_voice_menu = ttk.Combobox(
+            ocr_body,
+            textvariable=self.tts_voice_var,
+            values=["Kore", "Puck", "Aoede", "Charon", "Fenrir", "Leda", "Zephyr"],
+            state="readonly",
+        )
+        tts_voice_menu.grid(row=7, column=1, sticky="ew", padx=(10, 0), pady=(0, 6))
+        tts_voice_menu.bind("<<ComboboxSelected>>", self._on_tts_option_changed)
+
+        ttk.Label(ocr_body, text="TTS Model:", style="SurfaceBold.TLabel").grid(
+            row=8, column=0, sticky="w", pady=(0, 2)
+        )
+        self.tts_model_var = tk.StringVar(
+            value=str(cfg_tts.get("tts_gemini_model", "gemini-3.8-flash-lite-tts") or "gemini-3.8-flash-lite-tts")
+        )
+        tts_model_menu = ttk.Combobox(
+            ocr_body,
+            textvariable=self.tts_model_var,
+            values=["gemini-3.8-flash-lite-tts", "gemini-3.8-flash-tts", "gemini-2.5-flash-preview-tts"],
+            state="readonly",
+        )
+        tts_model_menu.grid(row=8, column=1, sticky="ew", padx=(10, 0), pady=(0, 2))
+        tts_model_menu.bind("<<ComboboxSelected>>", self._on_tts_option_changed)
+
         # --- Left Card 2: Dictionaries & Local Models ---
         dict_card, dict_body = make_card(
             left_col,
@@ -1364,6 +1422,24 @@ class OcrServerLauncherGui:
         self._log_local(
             f"[INFO] Gemini screenshot context {'enabled' if enabled else 'disabled'} (gemini_use_vision={enabled})."
         )
+
+    def _on_tts_enabled_toggled(self) -> None:
+        enabled = bool(self.tts_enabled_var.get())
+        save_anki_config({"tts_enabled": enabled})
+        self._log_local(f"[INFO] On-demand TTS {'enabled' if enabled else 'disabled'} (tts_enabled={enabled}).")
+
+    def _on_tts_text_saved(self, _event=None) -> None:
+        url = self.tts_cf_url_var.get().strip()
+        key = self.tts_cf_key_var.get().strip()
+        save_anki_config({"tts_cf_url": url, "tts_cf_api_key": key})
+        key_note = "set" if key else "empty"
+        self._log_local(f"[INFO] Saved TTS Cloudflare settings (url={url or 'unset'}, api_key={key_note}).")
+
+    def _on_tts_option_changed(self, _event=None) -> None:
+        voice = self.tts_voice_var.get().strip() or "Kore"
+        model = self.tts_model_var.get().strip() or "gemini-3.8-flash-lite-tts"
+        save_anki_config({"tts_gemini_voice": voice, "tts_gemini_model": model})
+        self._log_local(f"[INFO] Saved Gemini TTS settings (voice={voice}, model={model}).")
 
     def _on_ocr_mode_changed(self, _event=None) -> None:
         mode = label_to_ocr_mode(self.ocr_mode_var.get())
