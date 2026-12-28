@@ -35,7 +35,7 @@ DEFAULT_TTS_GEMINI_MODELS: Tuple[str, ...] = (
     "gemini-3.8-flash-tts",
     "gemini-2.5-flash-preview-tts",
 )
-TTS_CACHE_VERSION = "v3"
+TTS_CACHE_VERSION = "v4"
 
 # Standard IMA-ADPCM tables (verified against CTRPluginFramework_Hb/Sounds/snd/*.bcwav)
 _IMA_STEP_TABLE: Tuple[int, ...] = (
@@ -194,9 +194,9 @@ def resample_pcm16(pcm16: np.ndarray, src_rate: int, dst_rate: int = DEFAULT_TTS
 
 def normalize_pcm16_loudness(
     pcm16: np.ndarray,
-    target_rms_db: float = -14.5,
-    max_peak_db: float = -1.0,
-    max_gain_db: float = 18.0,
+    target_rms_db: float = -9.5,
+    max_peak_db: float = -0.3,
+    max_gain_db: float = 24.0,
 ) -> np.ndarray:
     """Normalize mono int16 speech loudness (active RMS) with a smooth soft-knee peak limiter."""
     arr = np.asarray(pcm16, dtype=np.int16).reshape(-1)
@@ -209,7 +209,11 @@ def normalize_pcm16_loudness(
     if peak < 1e-4:
         return arr
 
-    active = x[np.abs(x) >= max(0.005, peak * 0.05)]
+    # Use p99 for the speech gate so a single click/pop doesn't raise the threshold
+    p99 = float(np.percentile(np.abs(x), 99))
+    gate = max(0.005, p99 * 0.12)
+    act_mask = np.abs(x) >= gate
+    active = x[act_mask]
     if active.size > 0:
         rms = float(np.sqrt(np.mean(active * active)))
     else:
@@ -219,21 +223,27 @@ def normalize_pcm16_loudness(
     max_peak = 10.0 ** (float(max_peak_db) / 20.0)
     max_gain = 10.0 ** (float(max_gain_db) / 20.0)
 
-    gain = min(target_rms / max(rms, 1e-6), max_gain)
-    # Allow up to ~4 dB of soft-limiting for quiet clips with sharp plosives
-    gain = min(gain, (max_peak / peak) * 1.6)
-
-    y = x * gain
-    if float(np.max(np.abs(y))) > max_peak:
-        knee = 0.75 * max_peak
+    def _soft_limit(sig: np.ndarray) -> np.ndarray:
+        if float(np.max(np.abs(sig))) <= max_peak:
+            return sig
+        knee = 0.70 * max_peak
         headroom = max_peak - knee
-        abs_y = np.abs(y)
-        mask = abs_y > knee
-        if np.any(mask):
-            mag = np.empty_like(abs_y)
-            mag[~mask] = abs_y[~mask]
-            mag[mask] = knee + headroom * np.tanh((abs_y[mask] - knee) / headroom)
-            y = np.sign(y) * mag
+        abs_s = np.abs(sig)
+        mask = abs_s > knee
+        if not np.any(mask):
+            return sig
+        mag = np.where(mask, knee + headroom * np.tanh((abs_s - knee) / headroom), abs_s)
+        return np.sign(sig) * mag
+
+    gain = min(target_rms / max(rms, 1e-6), max_gain)
+    y = _soft_limit(x * gain)
+
+    # One optional makeup pass if soft-limiting pulled active RMS below target
+    if np.any(act_mask):
+        rms2 = float(np.sqrt(np.mean(y[act_mask] * y[act_mask])))
+        if rms2 < target_rms * 0.90:
+            makeup = min(target_rms / max(rms2, 1e-6), 2.0)
+            y = _soft_limit(y * makeup)
 
     return np.clip(np.rint(y * 32767.0), -32768, 32767).astype(np.int16)
 
