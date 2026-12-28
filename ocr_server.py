@@ -7484,14 +7484,14 @@ class JapaneseOCRDictionaryPipeline:
         if len(lines) <= 1:
             return lines
 
-        kana_only_re = re.compile(r"^[\u3040-\u309F\u30A0-\u30FF\u30FC\u30FD\u30FE\u309D\u309E\s・…]+$")
+        kana_only_re = re.compile(r"^[\u3040-\u309F\u30A0-\u30FF\u30FC\u30FD\u30FE\u309D\u309E\s・…。、.,\-―～~]+$")
         kanji_re = re.compile(r"[\u4E00-\u9FFF\u3005]")
 
         def _line_txt(ln: DetectedLine) -> str:
-            t = (ln.raw_text or ln.text or "").strip()
+            t = (ln.text or ln.raw_text or "").strip()
             if t:
                 return t
-            for src in (ln.engine_raw_texts, ln.engine_texts):
+            for src in (ln.engine_texts, ln.engine_raw_texts):
                 if src:
                     for v in src.values():
                         if v and v.strip():
@@ -7524,7 +7524,7 @@ class JapaneseOCRDictionaryPipeline:
                         gap_y = hy1 - cy2
                         if (
                             c_cy < h_cy
-                            and ch <= hh * 0.72
+                            and ch <= hh * 0.78
                             and ov_x >= max(4.0, cw * 0.55)
                             and -hh * 0.45 <= gap_y <= max(8.0, hh * 0.65)
                         ):
@@ -7536,7 +7536,7 @@ class JapaneseOCRDictionaryPipeline:
                         gap_x = cx1 - hx2
                         if (
                             c_cx > h_cx
-                            and cw <= hw * 0.72
+                            and cw <= hw * 0.78
                             and ov_y >= max(4.0, ch * 0.55)
                             and -hw * 0.45 <= gap_x <= max(8.0, hw * 0.65)
                         ):
