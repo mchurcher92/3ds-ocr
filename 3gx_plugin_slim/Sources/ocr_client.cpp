@@ -7,6 +7,7 @@
 
 #include <3ds/services/ndm.h>
 #include <3ds/services/ac.h>
+#include <3ds/services/csnd.h>
 #include <3ds/services/sslc.h>
 #include <sys/socket.h>
 #include <sys/iosupport.h>
@@ -3873,16 +3874,28 @@ namespace CTRPluginFramework
         bool popupDirty[2] = {false, false};
         int dpadHoldTicks = 0;
         SelBoxState selbox;
-        std::vector<u8> ttsAudioBuf;
-        std::unique_ptr<Sound> ttsSound;
+        bool ttsCsndInited = false;
+        int ttsCsndChn = -1;
+        u8 *ttsLinearBuf = nullptr;
+        u32 ttsLinearSize = 0;
         auto StopAndClearTtsAudio = [&](void) {
-            if (ttsSound) {
-                ttsSound->Stop();
-                ttsSound.reset();
+            if (ttsCsndInited && ttsCsndChn >= 0) {
+                CSND_SetPlayStateR(ttsCsndChn, 0);
+                csndExecCmds(true);
             }
-            if (!ttsAudioBuf.empty()) {
-                ttsAudioBuf.clear();
-                ttsAudioBuf.shrink_to_fit();
+            if (ttsLinearBuf != nullptr) {
+                u32 dummy = 0;
+                svcControlMemoryUnsafe(&dummy, (u32)ttsLinearBuf, ttsLinearSize, MEMOP_FREE, (MemPerm)0);
+                ttsLinearBuf = nullptr;
+                ttsLinearSize = 0;
+            }
+        };
+        auto ShutdownTtsCsnd = [&](void) {
+            StopAndClearTtsAudio();
+            if (ttsCsndInited) {
+                csndExit();
+                ttsCsndInited = false;
+                ttsCsndChn = -1;
             }
         };
 
@@ -4890,65 +4903,104 @@ namespace CTRPluginFramework
                                 }
                             }
                         } else if ((flagByte & POPUP_AUDIO_FLAG)) {
-                            if (payloadSize >= 64 && payloadSize <= 128 * 1024) {
-                                StopAndClearTtsAudio();
-                                ttsAudioBuf.resize(payloadSize);
-                                if (recv_encrypted_frame(sock, &rx_stream, ttsAudioBuf.data(), payloadSize) < 0) {
-                                    StopAndClearTtsAudio();
+                            auto setTtsBanner = [&](uint8_t lvl, const std::string &msg) {
+                                if (cachedPopup.active) {
+                                    cachedPopup.statusLevel = lvl;
+                                    cachedPopup.statusBanner = msg;
+                                    RedrawBundlePopup();
+                                } else if (popupBundle.active) {
+                                    popupBundle.statusLevel = lvl;
+                                    popupBundle.statusBanner = msg;
+                                    RedrawBundlePopup();
+                                }
+                            };
+                            if (payloadSize >= 0xC4 && payloadSize <= 128 * 1024) {
+                                std::vector<u8> rxBuf(payloadSize);
+                                if (recv_encrypted_frame(sock, &rx_stream, rxBuf.data(), payloadSize) < 0) {
                                     MarkDisconnected(false);
                                     continue;
                                 }
-                                ttsSound.reset(new Sound(ttsAudioBuf.data(), 1));
-                                Sound::CWAVStatus lstat = ttsSound->GetLoadStatus();
-                                if (lstat == Sound::CWAVStatus::SUCCESS) {
-                                    ttsSound->SetVolume(1.0f);
-                                    Sound::CWAVStatus pstat = ttsSound->Play();
-                                    if (pstat == Sound::CWAVStatus::SUCCESS) {
-                                        if (cachedPopup.active && cachedPopup.statusBanner == "Loading audio...") {
-                                            cachedPopup.statusLevel = 0;
-                                            cachedPopup.statusBanner.clear();
-                                            RedrawBundlePopup();
-                                        } else if (popupBundle.active && popupBundle.statusBanner == "Loading audio...") {
-                                            popupBundle.statusLevel = 0;
-                                            popupBundle.statusBanner.clear();
-                                            RedrawBundlePopup();
-                                        }
-                                    } else {
-                                        DirectSoundModifiers mods;
-                                        bool okDirect = ttsSound->PlayDirectly(0, 0, 12, 0, mods);
-                                        if (cachedPopup.active) {
-                                            if (okDirect) { cachedPopup.statusLevel = 0; cachedPopup.statusBanner.clear(); }
-                                            else { cachedPopup.statusLevel = 2; cachedPopup.statusBanner = "Audio play err: " + std::to_string((int)pstat); }
-                                            RedrawBundlePopup();
-                                        } else if (popupBundle.active) {
-                                            if (okDirect) { popupBundle.statusLevel = 0; popupBundle.statusBanner.clear(); }
-                                            else { popupBundle.statusLevel = 2; popupBundle.statusBanner = "Audio play err: " + std::to_string((int)pstat); }
-                                            RedrawBundlePopup();
+                                if (memcmp(rxBuf.data(), "CWAV", 4) != 0 ||
+                                    memcmp(rxBuf.data() + 0x40, "INFO", 4) != 0 ||
+                                    memcmp(rxBuf.data() + 0xA0, "DATA", 4) != 0 ||
+                                    rxBuf[0x48] != 3) {
+                                    setTtsBanner(2, "Invalid BCWAV audio");
+                                    continue;
+                                }
+                                u32 sampleRate = 0;
+                                memcpy(&sampleRate, rxBuf.data() + 0x4C, 4);
+                                s16 initSample = 0;
+                                memcpy(&initSample, rxBuf.data() + 0x7C, 2);
+                                u8 initIndex = rxBuf[0x7E];
+                                u32 dataBlockSize = 0;
+                                memcpy(&dataBlockSize, rxBuf.data() + 0xA4, 4);
+                                u32 adpcmSize = std::min<u32>((dataBlockSize > 0x20) ? (dataBlockSize - 0x20) : 0, payloadSize - 0xC0);
+                                if (sampleRate == 0 || adpcmSize == 0) {
+                                    setTtsBanner(2, "Empty audio payload");
+                                    continue;
+                                }
+                                if (!ttsCsndInited) {
+                                    Result r = csndInit();
+                                    if (R_FAILED(r)) {
+                                        char ebuf[40];
+                                        snprintf(ebuf, sizeof(ebuf), "CSND init err: 0x%08lX", (unsigned long)r);
+                                        setTtsBanner(2, ebuf);
+                                        continue;
+                                    }
+                                    int picked = -1;
+                                    for (int c = 8; c < 32; ++c) {
+                                        if (csndChannels & BIT(c)) {
+                                            picked = c;
+                                            break;
                                         }
                                     }
-                                } else {
+                                    if (picked < 0) {
+                                        csndExit();
+                                        setTtsBanner(2, "No CSND channel");
+                                        continue;
+                                    }
+                                    ttsCsndInited = true;
+                                    ttsCsndChn = picked;
+                                }
+                                StopAndClearTtsAudio();
+                                u32 aligned = (adpcmSize + 0xFFFu) & ~0xFFFu;
+                                u32 outAddr = 0;
+                                Result ar = svcControlMemoryUnsafe(&outAddr, 0, aligned,
+                                    (MemOp)(MEMOP_REGION_SYSTEM | MEMOP_ALLOC_LINEAR), (MemPerm)(MEMPERM_READ | MEMPERM_WRITE));
+                                if (R_FAILED(ar) || outAddr == 0) {
+                                    outAddr = 0;
+                                    ar = svcControlMemoryUnsafe(&outAddr, 0, aligned,
+                                        (MemOp)(MEMOP_REGION_APP | MEMOP_ALLOC_LINEAR), (MemPerm)(MEMPERM_READ | MEMPERM_WRITE));
+                                }
+                                if (R_FAILED(ar) || outAddr == 0) {
+                                    setTtsBanner(2, "Audio alloc err");
+                                    continue;
+                                }
+                                ttsLinearBuf = (u8 *)outAddr;
+                                ttsLinearSize = aligned;
+                                memcpy(ttsLinearBuf, rxBuf.data() + 0xC0, adpcmSize);
+                                svcFlushProcessDataCache(CUR_PROCESS_HANDLE, (u32)ttsLinearBuf, adpcmSize);
+                                CSND_FlushDataCache(ttsLinearBuf, adpcmSize);
+                                u32 physAddr = svcConvertVAToPA(ttsLinearBuf, false);
+                                if (physAddr == 0) {
                                     StopAndClearTtsAudio();
-                                    if (cachedPopup.active) {
-                                        cachedPopup.statusLevel = 2;
-                                        cachedPopup.statusBanner = "Audio load err: " + std::to_string((int)lstat);
-                                        RedrawBundlePopup();
-                                    } else if (popupBundle.active) {
-                                        popupBundle.statusLevel = 2;
-                                        popupBundle.statusBanner = "Audio load err: " + std::to_string((int)lstat);
-                                        RedrawBundlePopup();
-                                    }
+                                    setTtsBanner(2, "Audio PA err");
+                                    continue;
+                                }
+                                u32 flags = SOUND_CHANNEL(ttsCsndChn) | SOUND_FORMAT_ADPCM | SOUND_ONE_SHOT | SOUND_LINEAR_INTERP;
+                                CSND_SetChnRegs(flags, physAddr, physAddr, adpcmSize, CSND_VOL(1.0f, 0.0f), 0);
+                                CSND_SetTimer(ttsCsndChn, CSND_TIMER(sampleRate));
+                                CSND_SetAdpcmState(ttsCsndChn, 0, initSample, initIndex);
+                                CSND_SetAdpcmReload(ttsCsndChn, false);
+                                CSND_SetPlayState(ttsCsndChn, 1);
+                                csndExecCmds(true);
+                                if ((cachedPopup.active && cachedPopup.statusBanner == "Loading audio...") ||
+                                    (popupBundle.active && popupBundle.statusBanner == "Loading audio...")) {
+                                    setTtsBanner(0, "");
                                 }
                             } else {
                                 if (!DrainEncryptedPayload(sock, &rx_stream, payloadSize)) MarkDisconnected(false);
-                                else if (cachedPopup.active) {
-                                    cachedPopup.statusLevel = 2;
-                                    cachedPopup.statusBanner = "Audio too large";
-                                    RedrawBundlePopup();
-                                } else if (popupBundle.active) {
-                                    popupBundle.statusLevel = 2;
-                                    popupBundle.statusBanner = "Audio too large";
-                                    RedrawBundlePopup();
-                                }
+                                else setTtsBanner(2, "Audio too large");
                             }
                         } else if ((flagByte & POPUP_KANJI_FLAG) && payloadSize == KANJI_TALL_PAYLOAD_SIZE &&
                                    (targetScreenId == SCREEN_ID_TOP || targetScreenId == SCREEN_ID_BOTTOM)) {
@@ -5039,7 +5091,7 @@ namespace CTRPluginFramework
             }
         }
 
-        StopAndClearTtsAudio();
+        ShutdownTtsCsnd();
         s_activeSessionSock = -1;
         s_activeSessionTx = nullptr;
 

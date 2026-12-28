@@ -1,4 +1,5 @@
 #include <3ds.h>
+#include <3ds/services/csnd.h>
 #include <3ds/services/sslc.h>
 #include <CTRPluginFramework.hpp>
 #include "csvc.h"
@@ -148,6 +149,17 @@ static const void * const kHostKeep[] = {
 
     (const void *)&camInit,
     (const void *)&camExit,
+    (const void *)&csndInit,
+    (const void *)&csndExit,
+    (const void *)&csndChannels,
+    (const void *)&csndExecCmds,
+    (const void *)&CSND_FlushDataCache,
+    (const void *)&CSND_SetChnRegs,
+    (const void *)&CSND_SetTimer,
+    (const void *)&CSND_SetAdpcmState,
+    (const void *)&CSND_SetAdpcmReload,
+    (const void *)&CSND_SetPlayState,
+    (const void *)&CSND_SetPlayStateR,
     (const void *)&CAMU_Activate,
     (const void *)&CAMU_ClearBuffer,
     (const void *)&CAMU_GetMaxBytes,
@@ -192,6 +204,7 @@ static const void * const kHostKeep[] = {
     (const void *)&svcGetSystemTick,
     (const void *)&svcSleepThread,
     (const void *)&svcControlMemoryUnsafe,
+    (const void *)&svcConvertVAToPA,
     (const void *)&svcFlushProcessDataCache,
     (const void *)&svcInvalidateEntireInstructionCache,
     (const void *)&LightLock_Init,
