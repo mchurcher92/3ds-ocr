@@ -7417,9 +7417,15 @@ namespace CTRPluginFramework
                                 if (heapBuf != nullptr) {
                                     u32 basePa = svcConvertVAToPA(heapBuf, false);
                                     bool contiguous = (basePa != 0);
-                                    for (u32 off = 0x1000; contiguous && off < adpcmSize; off += 0x1000) {
-                                        if (svcConvertVAToPA(heapBuf + off, false) != basePa + off) {
-                                            contiguous = false;
+                                    if (contiguous) {
+                                        u32 startVa = (u32)heapBuf;
+                                        u32 endVa = startVa + adpcmSize - 1;
+                                        for (u32 pageVa = (startVa & ~0xFFFu) + 0x1000u; pageVa <= endVa; pageVa += 0x1000u) {
+                                            u32 expectedPa = basePa + (pageVa - startVa);
+                                            if (svcConvertVAToPA((const void *)pageVa, false) != expectedPa) {
+                                                contiguous = false;
+                                                break;
+                                            }
                                         }
                                     }
                                     if (contiguous) {
@@ -7448,8 +7454,16 @@ namespace CTRPluginFramework
                                     physAddr = svcConvertVAToPA(ttsLinearBuf, false);
                                 }
                                 memcpy(ttsLinearBuf, rxBuf.data() + 0xC0, adpcmSize);
-                                svcFlushProcessDataCache(CUR_PROCESS_HANDLE, (u32)ttsLinearBuf, adpcmSize);
-                                CSND_FlushDataCache(ttsLinearBuf, adpcmSize);
+                                if (R_FAILED(svcFlushProcessDataCache(CUR_PROCESS_HANDLE, (u32)ttsLinearBuf, adpcmSize))) {
+                                    u32 startVa = (u32)ttsLinearBuf;
+                                    u32 endVa = startVa + adpcmSize;
+                                    for (u32 cur = startVa; cur < endVa; ) {
+                                        u32 nextPage = (cur & ~0xFFFu) + 0x1000u;
+                                        u32 chunk = (nextPage < endVa) ? (nextPage - cur) : (endVa - cur);
+                                        svcFlushProcessDataCache(CUR_PROCESS_HANDLE, cur, chunk);
+                                        cur += chunk;
+                                    }
+                                }
                                 if (physAddr == 0) {
                                     StopAndClearTtsAudio();
                                     setTtsBanner(2, "Audio PA err");
