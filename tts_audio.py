@@ -35,7 +35,7 @@ DEFAULT_TTS_GEMINI_MODELS: Tuple[str, ...] = (
     "gemini-3.8-flash-tts",
     "gemini-2.5-flash-preview-tts",
 )
-TTS_CACHE_VERSION = "v5"
+TTS_CACHE_VERSION = "v6"
 
 # Standard IMA-ADPCM tables (verified against CTRPluginFramework_Hb/Sounds/snd/*.bcwav)
 _IMA_STEP_TABLE: Tuple[int, ...] = (
@@ -703,17 +703,17 @@ class HybridTTSService:
         ordered = active if active else pairs
 
         poster = self._post_gemini_json or self._default_post_gemini_json
-        tts_prompt = f"標準的な東京弁の自然な日本語で読み上げてください：\n{text}"
         body_dict = {
-            "contents": [{"parts": [{"text": tts_prompt}]}],
+            "contents": [{"parts": [{"text": text}]}],
             "generationConfig": {
                 "responseModalities": ["AUDIO"],
                 "speechConfig": {
+                    "languageCode": "ja-JP",
                     "voiceConfig": {
                         "prebuiltVoiceConfig": {
                             "voiceName": voice,
                         }
-                    }
+                    },
                 },
             },
         }
