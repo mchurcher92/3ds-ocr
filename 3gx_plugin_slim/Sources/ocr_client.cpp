@@ -790,6 +790,8 @@ namespace CTRPluginFramework
         return false;
     }
 
+    static bool g_gameKeyOverrideActive = false;
+
     OcrKeyBindings g_ocrKeys = {
         Key::R | Key::Start | Key::Select, // activation
         Key::Start | Key::Select | Key::L, // slimMenu
@@ -814,13 +816,36 @@ namespace CTRPluginFramework
         return (u32)val;
     }
 
-    void OCR_InitKeyBindings(void)
+    static std::string GetGameKeysSdPath(void)
     {
-        char buf[512];
+        char pbuf[64];
+        snprintf(pbuf, sizeof(pbuf), "%s/%016llX.txt", OCR_KEYS_GAME_DIR, (unsigned long long)Process::GetTitleID());
+        return std::string(pbuf);
+    }
+
+    static void SetDefaultKeyBindings(void)
+    {
+        g_ocrKeys.activation   = Key::R | Key::Start | Key::Select;
+        g_ocrKeys.slimMenu     = Key::Start | Key::Select | Key::L;
+        g_ocrKeys.lookup       = Key::A;
+        g_ocrKeys.modeToggle   = Key::Select;
+        g_ocrKeys.switchScreen = Key::Y;
+        g_ocrKeys.addAnki      = Key::X;
+        g_ocrKeys.prevEntry    = Key::L;
+        g_ocrKeys.nextEntry    = Key::R;
+        g_ocrKeys.exitSession  = Key::B;
+        g_ocrKeys.prevOcr      = Key::ZL;
+        g_ocrKeys.nextOcr      = Key::ZR;
+        g_ocrKeys.playTts      = Key::Y;
+    }
+
+    static bool LoadKeyBindingsFromPath(const std::string &path)
+    {
+        char buf[640];
         memset(buf, 0, sizeof(buf));
         File file;
         bool ok = false;
-        if (File::Open(file, OCR_KEYS_SD_PATH, File::READ) == File::SUCCESS) {
+        if (File::Open(file, path, File::READ) == File::SUCCESS) {
             u64 size = file.GetSize();
             if (size > 0 && size < sizeof(buf)) {
                 if (file.Read(buf, (u32)size) == File::SUCCESS) {
@@ -829,47 +854,47 @@ namespace CTRPluginFramework
             }
             file.Close();
         } else {
-            FILE *fp = fopen(OCR_KEYS_SD_PATH, "r");
+            FILE *fp = fopen(path.c_str(), "r");
             if (fp) {
                 fread(buf, 1, sizeof(buf) - 1, fp);
                 fclose(fp);
                 ok = true;
             }
         }
+        if (!ok) return false;
 
-        if (ok) {
-            std::string content(buf);
-            size_t start = 0;
-            while (start < content.length()) {
-                size_t end = content.find_first_of("\r\n", start);
-                if (end == std::string::npos) end = content.length();
-                std::string line = content.substr(start, end - start);
-                start = end + 1;
+        std::string content(buf);
+        size_t start = 0;
+        while (start < content.length()) {
+            size_t end = content.find_first_of("\r\n", start);
+            if (end == std::string::npos) end = content.length();
+            std::string line = content.substr(start, end - start);
+            start = end + 1;
 
-                auto parseVal = [&](const std::string &prefix, u32 &target) {
-                    if (line.compare(0, prefix.length(), prefix) == 0) {
-                        target = ParseKeyHex(line.substr(prefix.length()), target);
-                    }
-                };
-                parseVal("activation=", g_ocrKeys.activation);
-                parseVal("slimMenu=", g_ocrKeys.slimMenu);
-                parseVal("lookup=", g_ocrKeys.lookup);
-                parseVal("modeToggle=", g_ocrKeys.modeToggle);
-                parseVal("switchScreen=", g_ocrKeys.switchScreen);
-                parseVal("addAnki=", g_ocrKeys.addAnki);
-                parseVal("prevEntry=", g_ocrKeys.prevEntry);
-                parseVal("nextEntry=", g_ocrKeys.nextEntry);
-                parseVal("exitSession=", g_ocrKeys.exitSession);
-                parseVal("prevOcr=", g_ocrKeys.prevOcr);
-                parseVal("nextOcr=", g_ocrKeys.nextOcr);
-                parseVal("playTts=", g_ocrKeys.playTts);
-            }
+            auto parseVal = [&](const std::string &prefix, u32 &target) {
+                if (line.compare(0, prefix.length(), prefix) == 0) {
+                    target = ParseKeyHex(line.substr(prefix.length()), target);
+                }
+            };
+            parseVal("activation=", g_ocrKeys.activation);
+            parseVal("slimMenu=", g_ocrKeys.slimMenu);
+            parseVal("lookup=", g_ocrKeys.lookup);
+            parseVal("modeToggle=", g_ocrKeys.modeToggle);
+            parseVal("switchScreen=", g_ocrKeys.switchScreen);
+            parseVal("addAnki=", g_ocrKeys.addAnki);
+            parseVal("prevEntry=", g_ocrKeys.prevEntry);
+            parseVal("nextEntry=", g_ocrKeys.nextEntry);
+            parseVal("exitSession=", g_ocrKeys.exitSession);
+            parseVal("prevOcr=", g_ocrKeys.prevOcr);
+            parseVal("nextOcr=", g_ocrKeys.nextOcr);
+            parseVal("playTts=", g_ocrKeys.playTts);
         }
+        return true;
     }
 
-    void OCR_SaveKeyBindings(void)
+    static bool SaveKeyBindingsToPath(const std::string &path)
     {
-        char buf[512];
+        char buf[640];
         snprintf(buf, sizeof(buf),
             "activation=0x%08lX\n"
             "slimMenu=0x%08lX\n"
@@ -897,32 +922,61 @@ namespace CTRPluginFramework
             (unsigned long)g_ocrKeys.playTts);
 
         File file;
-        if (File::Open(file, OCR_KEYS_SD_PATH, File::WRITE | File::CREATE | File::TRUNCATE) == File::SUCCESS) {
+        if (File::Open(file, path, File::WRITE | File::CREATE | File::TRUNCATE) == File::SUCCESS) {
             file.Write(buf, strlen(buf));
             file.Close();
-            return;
+            return true;
         }
-        FILE *fp = fopen(OCR_KEYS_SD_PATH, "w");
+        FILE *fp = fopen(path.c_str(), "w");
         if (fp) {
             fputs(buf, fp);
             fclose(fp);
+            return true;
+        }
+        return false;
+    }
+
+    void OCR_InitKeyBindings(void)
+    {
+        SetDefaultKeyBindings();
+        LoadKeyBindingsFromPath(OCR_KEYS_SD_PATH);
+        std::string gamePath = GetGameKeysSdPath();
+        g_gameKeyOverrideActive = LoadKeyBindingsFromPath(gamePath);
+    }
+
+    void OCR_SaveKeyBindings(void)
+    {
+        if (g_gameKeyOverrideActive) {
+            Directory::Create(OCR_KEYS_GAME_DIR);
+            SaveKeyBindingsToPath(GetGameKeysSdPath());
+        } else {
+            SaveKeyBindingsToPath(OCR_KEYS_SD_PATH);
+        }
+    }
+
+    bool OCR_IsGameKeyOverrideActive(void)
+    {
+        return g_gameKeyOverrideActive;
+    }
+
+    bool OCR_SetGameKeyOverrideEnabled(bool enabled)
+    {
+        if (enabled) {
+            g_gameKeyOverrideActive = true;
+            Directory::Create(OCR_KEYS_GAME_DIR);
+            return SaveKeyBindingsToPath(GetGameKeysSdPath());
+        } else {
+            std::string gamePath = GetGameKeysSdPath();
+            File::Remove(gamePath);
+            g_gameKeyOverrideActive = false;
+            OCR_InitKeyBindings();
+            return true;
         }
     }
 
     void OCR_ResetKeyBindings(void)
     {
-        g_ocrKeys.activation   = Key::R | Key::Start | Key::Select;
-        g_ocrKeys.slimMenu     = Key::Start | Key::Select | Key::L;
-        g_ocrKeys.lookup       = Key::A;
-        g_ocrKeys.modeToggle   = Key::Select;
-        g_ocrKeys.switchScreen = Key::Y;
-        g_ocrKeys.addAnki      = Key::X;
-        g_ocrKeys.prevEntry    = Key::L;
-        g_ocrKeys.nextEntry    = Key::R;
-        g_ocrKeys.exitSession  = Key::B;
-        g_ocrKeys.prevOcr      = Key::ZL;
-        g_ocrKeys.nextOcr      = Key::ZR;
-        g_ocrKeys.playTts      = Key::Y;
+        SetDefaultKeyBindings();
         OCR_SaveKeyBindings();
     }
 
@@ -5278,13 +5332,14 @@ namespace CTRPluginFramework
             Sleep(Milliseconds(16));
         }
 
-        enum ItemKind { ITEM_KEY, ITEM_ANKI, ITEM_UPDATE, ITEM_RESET };
+        enum ItemKind { ITEM_PROFILE, ITEM_KEY, ITEM_ANKI, ITEM_UPDATE, ITEM_RESET };
         struct MenuItem {
             const char *label;
             u32 *target;
             ItemKind kind;
         };
-        MenuItem items[15] = {
+        MenuItem items[16] = {
+            { "Profile",           nullptr,                 ITEM_PROFILE },
             { "Activation",        &g_ocrKeys.activation,   ITEM_KEY },
             { "Slim Menu",         &g_ocrKeys.slimMenu,     ITEM_KEY },
             { "Lookup / Point",    &g_ocrKeys.lookup,       ITEM_KEY },
@@ -5361,13 +5416,17 @@ namespace CTRPluginFramework
                 if (kDown & Key::B) {
                     break;
                 } else if (kDown & Key::DPadUp) {
-                    sel = (sel + 14) % 15;
+                    sel = (sel + 15) % 16;
                     needRedraw = 2;
                 } else if (kDown & Key::DPadDown) {
-                    sel = (sel + 1) % 15;
+                    sel = (sel + 1) % 16;
                     needRedraw = 2;
                 } else if (kDown & Key::A) {
-                    if (items[sel].kind == ITEM_RESET) {
+                    if (items[sel].kind == ITEM_PROFILE) {
+                        OCR_SetGameKeyOverrideEnabled(!OCR_IsGameKeyOverrideActive());
+                        statusTimer = 90;
+                        needRedraw = 2;
+                    } else if (items[sel].kind == ITEM_RESET) {
                         OCR_ResetKeyBindings();
                         statusTimer = 90;
                         needRedraw = 2;
@@ -5435,36 +5494,40 @@ namespace CTRPluginFramework
                 bot.DrawRect(0, 0, BOT_WIDTH, 22, Color(34, 42, 64), true);
                 bot.Draw("OCR Settings & Anki Login", 8, 5, Color(255, 230, 115), Color(34, 42, 64));
 
-                for (int i = 0; i < 15; ++i) {
-                    int y = 22 + i * 13;
+                for (int i = 0; i < 16; ++i) {
+                    int y = 22 + i * 12;
                     bool isSel = (i == sel);
                     Color rowBg = isSel ? Color(48, 62, 96) : Color(20, 24, 34);
                     if (isSel) {
-                        bot.DrawRect(4, y - 1, BOT_WIDTH - 8, 13, rowBg, true);
+                        bot.DrawRect(4, y - 1, BOT_WIDTH - 8, 12, rowBg, true);
                     }
                     Color labelCol = isSel ? Color(255, 255, 255) : Color(195, 210, 230);
-                    bot.Draw(items[i].label, 10, y + 1, labelCol, rowBg);
+                    bot.Draw(items[i].label, 10, y, labelCol, rowBg);
 
-                    if (items[i].kind == ITEM_KEY && items[i].target != nullptr) {
+                    if (items[i].kind == ITEM_PROFILE) {
+                        std::string profStr = OCR_IsGameKeyOverrideActive() ? "[Game Override]" : "[Master (All)]";
+                        Color valCol = OCR_IsGameKeyOverrideActive() ? Color(125, 230, 165) : Color(255, 215, 120);
+                        bot.Draw(profStr, 130, y, valCol, rowBg);
+                    } else if (items[i].kind == ITEM_KEY && items[i].target != nullptr) {
                         std::string keyStr = "[" + OCR_KeyToString(*items[i].target) + "]";
                         if (keyStr.size() > 21) keyStr = keyStr.substr(0, 20) + "]";
                         Color valCol = isSel ? Color(125, 230, 165) : Color(145, 195, 245);
-                        bot.Draw(keyStr, 130, y + 1, valCol, rowBg);
+                        bot.Draw(keyStr, 130, y, valCol, rowBg);
                     } else if (items[i].kind == ITEM_ANKI) {
                         std::string ankiStr = "[" + OCR_GetAnkiCredentialsLabel() + "]";
                         if (ankiStr.size() > 21) ankiStr = ankiStr.substr(0, 18) + "...]";
                         Color valCol = isSel ? Color(125, 230, 165) : Color(255, 215, 120);
-                        bot.Draw(ankiStr, 130, y + 1, valCol, rowBg);
+                        bot.Draw(ankiStr, 130, y, valCol, rowBg);
                     } else if (items[i].kind == ITEM_UPDATE) {
-                        bot.Draw("[GitHub]", 130, y + 1, Color(130, 210, 255), rowBg);
+                        bot.Draw("[GitHub]", 130, y, Color(130, 210, 255), rowBg);
                     } else {
-                        bot.Draw("[Restore All]", 130, y + 1, Color(255, 175, 80), rowBg);
+                        bot.Draw("[Restore All]", 130, y, Color(255, 175, 80), rowBg);
                     }
                 }
 
                 bot.DrawRect(0, 220, BOT_WIDTH, 20, Color(28, 34, 50), true);
                 if (statusTimer > 0) {
-                    bot.Draw("Defaults restored!", 8, 224, Color(125, 230, 165), Color(28, 34, 50));
+                    bot.Draw("Profile/keys updated!", 8, 224, Color(125, 230, 165), Color(28, 34, 50));
                 } else {
                     bot.Draw("[D-Pad]Nav  [A]Assign  [B]Save&Exit", 8, 224, Color(150, 175, 210), Color(28, 34, 50));
                 }

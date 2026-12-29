@@ -125,6 +125,9 @@ extern "C" const OcrPayload::PayloadApi *Payload_GetApi(void)
         Payload_GetKeyBindings,
         OCR_SaveKeyBindings,
         OCR_ResetKeyBindings,
+        OCR_IsGameKeyOverrideActive,
+        OCR_SetGameKeyOverrideEnabled,
+        OCR_GetCurrentTitleId,
         OCR_KeyToString,
         Payload_RunDestructors,
         Payload_GetBuildStamp

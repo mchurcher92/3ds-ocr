@@ -11,6 +11,7 @@ namespace CTRPluginFramework
     #define OCR_CONFIG_SD_PATH      "/luma/ocr_config.txt"
     #define OCR_PSK_SD_PATH         "/luma/ocr_psk.txt"
     #define OCR_KEYS_SD_PATH        "/luma/ocr_keys.txt"
+    #define OCR_KEYS_GAME_DIR       "/luma/ocr_keys"
     #define OCR_ANKI_SD_PATH        "/luma/ocr_anki.txt"
     #define OCR_ANKI_MODE_SD_PATH   "/luma/ocr_anki_mode.cfg"
     #define OCR_DEVICE_ID_SD_PATH   "/luma/ocr_device_id.txt"
@@ -93,6 +94,7 @@ namespace CTRPluginFramework
         u32 prevOcr;      // Default: Key::ZL
         u32 nextOcr;      // Default: Key::ZR
         u32 playTts;      // Default: Key::Y
+        u32 pluginMenu;   // Default: 0 (inherit CTRPF Preferences::MenuHotkeys)
     };
 
     extern OcrKeyBindings g_ocrKeys;
@@ -138,6 +140,9 @@ namespace CTRPluginFramework
     void        OCR_InitKeyBindings(void);
     void        OCR_SaveKeyBindings(void);
     void        OCR_ResetKeyBindings(void);
+    bool        OCR_IsGameKeyOverrideActive(void);
+    bool        OCR_SetGameKeyOverrideEnabled(bool enabled);
+    u64         OCR_GetCurrentTitleId(void);
     std::string OCR_KeyToString(u32 keys);
     uint8_t     OCR_KeyToCharCode(u32 k);
     std::string OCR_GetInstructionsText(void);

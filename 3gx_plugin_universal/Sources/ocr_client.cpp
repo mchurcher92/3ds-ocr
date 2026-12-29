@@ -1068,6 +1068,8 @@ namespace CTRPluginFramework
         return false;
     }
 
+    static bool g_gameKeyOverrideActive = false;
+
     OcrKeyBindings g_ocrKeys = {
         Key::R | Key::Start | Key::Select, // activation
         Key::L | Key::Start | Key::Select, // furigana
@@ -1080,7 +1082,8 @@ namespace CTRPluginFramework
         Key::B,                            // exitSession
         Key::ZL,                           // prevOcr
         Key::ZR,                           // nextOcr
-        Key::Y                             // playTts
+        Key::Y,                            // playTts
+        0                                  // pluginMenu (0 = inherit CTRPF Preferences::MenuHotkeys)
     };
 
     static u32 ParseKeyHex(const std::string &str, u32 defaultVal)
@@ -1092,102 +1095,19 @@ namespace CTRPluginFramework
         return (u32)val;
     }
 
-    void OCR_InitKeyBindings(void)
+    u64 OCR_GetCurrentTitleId(void)
     {
-        char buf[512];
-        memset(buf, 0, sizeof(buf));
-        File file;
-        bool ok = false;
-        if (File::Open(file, OCR_KEYS_SD_PATH, File::READ) == File::SUCCESS) {
-            u64 size = file.GetSize();
-            if (size > 0 && size < sizeof(buf)) {
-                if (file.Read(buf, (u32)size) == File::SUCCESS) {
-                    ok = true;
-                }
-            }
-            file.Close();
-        } else {
-            FILE *fp = fopen(OCR_KEYS_SD_PATH, "r");
-            if (fp) {
-                fread(buf, 1, sizeof(buf) - 1, fp);
-                fclose(fp);
-                ok = true;
-            }
-        }
-
-        if (ok) {
-            std::string content(buf);
-            size_t start = 0;
-            while (start < content.length()) {
-                size_t end = content.find_first_of("\r\n", start);
-                if (end == std::string::npos) end = content.length();
-                std::string line = content.substr(start, end - start);
-                start = end + 1;
-
-                auto parseVal = [&](const std::string &prefix, u32 &target) {
-                    if (line.compare(0, prefix.length(), prefix) == 0) {
-                        target = ParseKeyHex(line.substr(prefix.length()), target);
-                    }
-                };
-                parseVal("activation=", g_ocrKeys.activation);
-                parseVal("furigana=", g_ocrKeys.furigana);
-                parseVal("lookup=", g_ocrKeys.lookup);
-                parseVal("modeToggle=", g_ocrKeys.modeToggle);
-                parseVal("switchScreen=", g_ocrKeys.switchScreen);
-                parseVal("addAnki=", g_ocrKeys.addAnki);
-                parseVal("prevEntry=", g_ocrKeys.prevEntry);
-                parseVal("nextEntry=", g_ocrKeys.nextEntry);
-                parseVal("exitSession=", g_ocrKeys.exitSession);
-                parseVal("prevOcr=", g_ocrKeys.prevOcr);
-                parseVal("nextOcr=", g_ocrKeys.nextOcr);
-                parseVal("playTts=", g_ocrKeys.playTts);
-            }
-        }
+        return Process::GetTitleID();
     }
 
-    void OCR_SaveKeyBindings(void)
+    static std::string GetGameKeysSdPath(void)
     {
-        char buf[512];
-        snprintf(buf, sizeof(buf),
-            "activation=0x%08lX\n"
-            "furigana=0x%08lX\n"
-            "lookup=0x%08lX\n"
-            "modeToggle=0x%08lX\n"
-            "switchScreen=0x%08lX\n"
-            "addAnki=0x%08lX\n"
-            "prevEntry=0x%08lX\n"
-            "nextEntry=0x%08lX\n"
-            "exitSession=0x%08lX\n"
-            "prevOcr=0x%08lX\n"
-            "nextOcr=0x%08lX\n"
-            "playTts=0x%08lX\n",
-            (unsigned long)g_ocrKeys.activation,
-            (unsigned long)g_ocrKeys.furigana,
-            (unsigned long)g_ocrKeys.lookup,
-            (unsigned long)g_ocrKeys.modeToggle,
-            (unsigned long)g_ocrKeys.switchScreen,
-            (unsigned long)g_ocrKeys.addAnki,
-            (unsigned long)g_ocrKeys.prevEntry,
-            (unsigned long)g_ocrKeys.nextEntry,
-            (unsigned long)g_ocrKeys.exitSession,
-            (unsigned long)g_ocrKeys.prevOcr,
-            (unsigned long)g_ocrKeys.nextOcr,
-            (unsigned long)g_ocrKeys.playTts);
-
-        File file;
-        if (File::Open(file, OCR_KEYS_SD_PATH, File::WRITE | File::CREATE | File::TRUNCATE) == File::SUCCESS) {
-            file.Write(buf, strlen(buf));
-            file.Close();
-            return;
-        }
-        FILE *fp = fopen(OCR_KEYS_SD_PATH, "w");
-        if (fp) {
-            fputs(buf, fp);
-            fclose(fp);
-        }
+        char pbuf[64];
+        snprintf(pbuf, sizeof(pbuf), "%s/%016llX.txt", OCR_KEYS_GAME_DIR, (unsigned long long)Process::GetTitleID());
+        return std::string(pbuf);
     }
 
-    void OCR_ResetKeyBindings(void)
+    static void SetDefaultKeyBindings(void)
     {
         g_ocrKeys.activation   = Key::R | Key::Start | Key::Select;
         g_ocrKeys.furigana     = Key::L | Key::Start | Key::Select;
@@ -1201,6 +1121,151 @@ namespace CTRPluginFramework
         g_ocrKeys.prevOcr      = Key::ZL;
         g_ocrKeys.nextOcr      = Key::ZR;
         g_ocrKeys.playTts      = Key::Y;
+        g_ocrKeys.pluginMenu   = 0;
+    }
+
+    static bool LoadKeyBindingsFromPath(const std::string &path)
+    {
+        char buf[640];
+        memset(buf, 0, sizeof(buf));
+        File file;
+        bool ok = false;
+        if (File::Open(file, path, File::READ) == File::SUCCESS) {
+            u64 size = file.GetSize();
+            if (size > 0 && size < sizeof(buf)) {
+                if (file.Read(buf, (u32)size) == File::SUCCESS) {
+                    ok = true;
+                }
+            }
+            file.Close();
+        } else {
+            FILE *fp = fopen(path.c_str(), "r");
+            if (fp) {
+                fread(buf, 1, sizeof(buf) - 1, fp);
+                fclose(fp);
+                ok = true;
+            }
+        }
+        if (!ok) return false;
+
+        std::string content(buf);
+        size_t start = 0;
+        while (start < content.length()) {
+            size_t end = content.find_first_of("\r\n", start);
+            if (end == std::string::npos) end = content.length();
+            std::string line = content.substr(start, end - start);
+            start = end + 1;
+
+            auto parseVal = [&](const std::string &prefix, u32 &target) {
+                if (line.compare(0, prefix.length(), prefix) == 0) {
+                    target = ParseKeyHex(line.substr(prefix.length()), target);
+                }
+            };
+            parseVal("activation=", g_ocrKeys.activation);
+            parseVal("furigana=", g_ocrKeys.furigana);
+            parseVal("lookup=", g_ocrKeys.lookup);
+            parseVal("modeToggle=", g_ocrKeys.modeToggle);
+            parseVal("switchScreen=", g_ocrKeys.switchScreen);
+            parseVal("addAnki=", g_ocrKeys.addAnki);
+            parseVal("prevEntry=", g_ocrKeys.prevEntry);
+            parseVal("nextEntry=", g_ocrKeys.nextEntry);
+            parseVal("exitSession=", g_ocrKeys.exitSession);
+            parseVal("prevOcr=", g_ocrKeys.prevOcr);
+            parseVal("nextOcr=", g_ocrKeys.nextOcr);
+            parseVal("playTts=", g_ocrKeys.playTts);
+            parseVal("pluginMenu=", g_ocrKeys.pluginMenu);
+        }
+        return true;
+    }
+
+    static bool SaveKeyBindingsToPath(const std::string &path)
+    {
+        char buf[640];
+        snprintf(buf, sizeof(buf),
+            "activation=0x%08lX\n"
+            "furigana=0x%08lX\n"
+            "lookup=0x%08lX\n"
+            "modeToggle=0x%08lX\n"
+            "switchScreen=0x%08lX\n"
+            "addAnki=0x%08lX\n"
+            "prevEntry=0x%08lX\n"
+            "nextEntry=0x%08lX\n"
+            "exitSession=0x%08lX\n"
+            "prevOcr=0x%08lX\n"
+            "nextOcr=0x%08lX\n"
+            "playTts=0x%08lX\n"
+            "pluginMenu=0x%08lX\n",
+            (unsigned long)g_ocrKeys.activation,
+            (unsigned long)g_ocrKeys.furigana,
+            (unsigned long)g_ocrKeys.lookup,
+            (unsigned long)g_ocrKeys.modeToggle,
+            (unsigned long)g_ocrKeys.switchScreen,
+            (unsigned long)g_ocrKeys.addAnki,
+            (unsigned long)g_ocrKeys.prevEntry,
+            (unsigned long)g_ocrKeys.nextEntry,
+            (unsigned long)g_ocrKeys.exitSession,
+            (unsigned long)g_ocrKeys.prevOcr,
+            (unsigned long)g_ocrKeys.nextOcr,
+            (unsigned long)g_ocrKeys.playTts,
+            (unsigned long)g_ocrKeys.pluginMenu);
+
+        File file;
+        if (File::Open(file, path, File::WRITE | File::CREATE | File::TRUNCATE) == File::SUCCESS) {
+            file.Write(buf, strlen(buf));
+            file.Close();
+            return true;
+        }
+        FILE *fp = fopen(path.c_str(), "w");
+        if (fp) {
+            fputs(buf, fp);
+            fclose(fp);
+            return true;
+        }
+        return false;
+    }
+
+    void OCR_InitKeyBindings(void)
+    {
+        SetDefaultKeyBindings();
+        LoadKeyBindingsFromPath(OCR_KEYS_SD_PATH);
+        std::string gamePath = GetGameKeysSdPath();
+        g_gameKeyOverrideActive = LoadKeyBindingsFromPath(gamePath);
+    }
+
+    void OCR_SaveKeyBindings(void)
+    {
+        if (g_gameKeyOverrideActive) {
+            Directory::Create(OCR_KEYS_GAME_DIR);
+            SaveKeyBindingsToPath(GetGameKeysSdPath());
+        } else {
+            SaveKeyBindingsToPath(OCR_KEYS_SD_PATH);
+        }
+    }
+
+    bool OCR_IsGameKeyOverrideActive(void)
+    {
+        return g_gameKeyOverrideActive;
+    }
+
+    bool OCR_SetGameKeyOverrideEnabled(bool enabled)
+    {
+        if (enabled) {
+            g_gameKeyOverrideActive = true;
+            Directory::Create(OCR_KEYS_GAME_DIR);
+            return SaveKeyBindingsToPath(GetGameKeysSdPath());
+        } else {
+            std::string gamePath = GetGameKeysSdPath();
+            File::Remove(gamePath);
+            g_gameKeyOverrideActive = false;
+            OCR_InitKeyBindings();
+            return true;
+        }
+    }
+
+    void OCR_ResetKeyBindings(void)
+    {
+        SetDefaultKeyBindings();
+        g_ocrKeys.pluginMenu = Key::Select;
         OCR_SaveKeyBindings();
     }
 

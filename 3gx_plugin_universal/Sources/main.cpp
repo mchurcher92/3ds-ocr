@@ -1,6 +1,8 @@
 #include <3ds.h>
 #include <CTRPluginFramework.hpp>
+#include "CTRPluginFrameworkImpl/Preferences.hpp"
 #include <atomic>
+#include <cstdio>
 #include <cstring>
 
 #include "csvc.h"
@@ -36,6 +38,8 @@ namespace CTRPluginFramework
     static MenuEntry *s_entryOfflineMode = nullptr;
     static MenuEntry *s_entryHotReload = nullptr;
     static MenuEntry *s_entryLookupStyle = nullptr;
+    static MenuEntry *s_entryKeyProfile = nullptr;
+    static MenuEntry *s_entryPluginMenuKey = nullptr;
 
     static MenuEntry *s_entryActivation = nullptr;
     static MenuEntry *s_entryFurigana = nullptr;
@@ -86,11 +90,38 @@ namespace CTRPluginFramework
         }
     }
 
+    static void SyncPluginMenuHotkeyFromKeys(void)
+    {
+        if (!s_api) return;
+        OcrKeyBindings *keys = s_api->GetKeyBindings();
+        if (!keys) return;
+        if (keys->pluginMenu != 0) {
+            Preferences::MenuHotkeys = keys->pluginMenu;
+        } else if (Preferences::MenuHotkeys != 0) {
+            keys->pluginMenu = Preferences::MenuHotkeys;
+        }
+    }
+
     static void UpdateSettingsEntryNames(void)
     {
         if (!s_api) return;
         OcrKeyBindings *keys = s_api->GetKeyBindings();
         if (!keys) return;
+        if (s_entryKeyProfile) {
+            bool isGame = s_api->IsGameKeyOverrideActive ? s_api->IsGameKeyOverrideActive() : false;
+            if (isGame) {
+                char tidBuf[32];
+                u64 tid = s_api->GetCurrentTitleId ? s_api->GetCurrentTitleId() : Process::GetTitleID();
+                snprintf(tidBuf, sizeof(tidBuf), "%016llX", (unsigned long long)tid);
+                s_entryKeyProfile->Name() = "Shortcut Profile: [This Game (" + std::string(tidBuf) + ")]";
+            } else {
+                s_entryKeyProfile->Name() = "Shortcut Profile: [Master (All Games)]";
+            }
+        }
+        if (s_entryPluginMenuKey) {
+            u32 menuKey = keys->pluginMenu ? keys->pluginMenu : Preferences::MenuHotkeys;
+            s_entryPluginMenuKey->Name() = "Plugin Menu Hotkey: [" + s_api->KeyToString(menuKey) + "]";
+        }
         if (s_entryLookupStyle) {
             bool snap = s_api->IsLookupSnapToWord ? s_api->IsLookupSnapToWord() : false;
             s_entryLookupStyle->Name() = snap ? "Lookup Anchor: [Word-Start]" : "Lookup Anchor: [Cursor-Forward]";
@@ -133,6 +164,7 @@ namespace CTRPluginFramework
 
     static void RefreshAllMenuLabels(void)
     {
+        SyncPluginMenuHotkeyFromKeys();
         UpdateOfflineModeEntryName();
         UpdateAnkiEntryName();
         UpdateSettingsEntryNames();
@@ -484,6 +516,48 @@ namespace CTRPluginFramework
                 : "Cursor-Forward mode enabled:\nStrictly looks up from the clicked character forward, only falling back if no match starts there.")();
     }
 
+    static void MenuEntry_ToggleKeyProfile(MenuEntry *entry)
+    {
+        if (!EnsurePayloadReady()) return;
+        bool isGame = s_api->IsGameKeyOverrideActive ? s_api->IsGameKeyOverrideActive() : false;
+        if (!isGame) {
+            if (s_api->SetGameKeyOverrideEnabled && s_api->SetGameKeyOverrideEnabled(true)) {
+                SyncPluginMenuHotkeyFromKeys();
+                UpdateSettingsEntryNames();
+                OSD::Notify("Game-specific shortcut override enabled!", Color::Green);
+            } else {
+                OSD::Notify("Failed to save game shortcut override", Color::Red);
+            }
+        } else {
+            if (MessageBox("Revert to Master Shortcuts?",
+                    "Delete this game's shortcut override and use Master shortcuts instead?",
+                    DialogType::DialogYesNo)()) {
+                if (s_api->SetGameKeyOverrideEnabled) {
+                    s_api->SetGameKeyOverrideEnabled(false);
+                }
+                SyncPluginMenuHotkeyFromKeys();
+                UpdateSettingsEntryNames();
+                OSD::Notify("Reverted to Master shortcuts!", Color::Green);
+            }
+        }
+    }
+
+    static void MenuEntry_SetPluginMenuKey(MenuEntry *entry)
+    {
+        if (!EnsurePayloadReady()) return;
+        OcrKeyBindings *keys = s_api->GetKeyBindings();
+        if (!keys) return;
+        if (keys->pluginMenu == 0) keys->pluginMenu = Preferences::MenuHotkeys;
+        EditHotkey(keys->pluginMenu, "Plugin Menu Hotkey", "Plugin menu hotkey updated!");
+        if (keys->pluginMenu != 0) {
+            Preferences::MenuHotkeys = keys->pluginMenu;
+            bool isGame = s_api->IsGameKeyOverrideActive ? s_api->IsGameKeyOverrideActive() : false;
+            if (!isGame) {
+                Preferences::WriteSettings();
+            }
+        }
+    }
+
     static void MenuEntry_SetActivation(MenuEntry *entry)   { if (s_api) EditHotkey(s_api->GetKeyBindings()->activation, "Activation Hotkey", "Activation hotkey updated!"); else EnsurePayloadReady(); }
     static void MenuEntry_SetFurigana(MenuEntry *entry)     { if (s_api) EditHotkey(s_api->GetKeyBindings()->furigana, "Furigana Overlay Hotkey", "Furigana hotkey updated!"); else EnsurePayloadReady(); }
     static void MenuEntry_SetLookup(MenuEntry *entry)       { if (s_api) EditHotkey(s_api->GetKeyBindings()->lookup, "Lookup / Point Key", "Lookup key updated!"); else EnsurePayloadReady(); }
@@ -501,6 +575,7 @@ namespace CTRPluginFramework
     {
         if (!EnsurePayloadReady()) return;
         s_api->ResetKeyBindings();
+        SyncPluginMenuHotkeyFromKeys();
         UpdateSettingsEntryNames();
         OSD::Notify("All OCR keys reset to default!", Color::Green);
     }
@@ -545,6 +620,10 @@ namespace CTRPluginFramework
 
         MenuFolder *settingsFolder = new MenuFolder("OCR Settings", "Customize button combinations and controls.");
 
+        s_entryKeyProfile = new MenuEntry("Shortcut Profile", nullptr, MenuEntry_ToggleKeyProfile,
+            "Toggle between Master shortcuts (shared by all games) and a Game-Specific override for this title.");
+        s_entryPluginMenuKey = new MenuEntry("Plugin Menu Hotkey", nullptr, MenuEntry_SetPluginMenuKey,
+            "Press [A] to change the button/combo that opens this plugin menu (respects Master vs Game-Specific profile).");
         s_entryLookupStyle = new MenuEntry("Lookup Anchor", nullptr, MenuEntry_ToggleLookupStyle,
             "Toggle between Cursor-Forward (strictly from clicked character) and Word-Start (snap to segmented word start).");
         s_entryActivation = new MenuEntry("OCR Activation", nullptr, MenuEntry_SetActivation,
@@ -574,6 +653,8 @@ namespace CTRPluginFramework
         MenuEntry *entryReset = new MenuEntry("Reset All Keys to Default", nullptr, MenuEntry_ResetKeys,
             "Press [A] to restore all OCR keys to their default controls.");
 
+        *settingsFolder += s_entryKeyProfile;
+        *settingsFolder += s_entryPluginMenuKey;
         *settingsFolder += s_entryLookupStyle;
         *settingsFolder += s_entryActivation;
         *settingsFolder += s_entryFurigana;
