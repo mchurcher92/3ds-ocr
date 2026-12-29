@@ -5522,30 +5522,166 @@ namespace CTRPluginFramework
         bool furiganaNeedClean[2][2] = {{false, false}, {false, false}};
         bool furiganaBuilt[2] = {false, false};
         bool furiganaRecv[2] = {false, false};
+        static constexpr u32 kTtsRingHalfSamples = 8192;
+        static constexpr u32 kTtsRingTotalSamples = kTtsRingHalfSamples * 2;
+        static constexpr u32 kTtsRingBytes = kTtsRingTotalSamples * 2;
+        static constexpr u64 kTtsArm11Clock = 268111856ULL;
+        static const int kImaStepTable[89] = {
+            7, 8, 9, 10, 11, 12, 13, 14, 16, 17,
+            19, 21, 23, 25, 28, 31, 34, 37, 41, 45,
+            50, 55, 60, 66, 73, 80, 88, 97, 107, 118,
+            130, 143, 157, 173, 190, 209, 230, 253, 279, 307,
+            337, 371, 408, 449, 494, 544, 598, 658, 724, 796,
+            876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066,
+            2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358,
+            5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899,
+            15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767,
+        };
+        static const int kImaIndexTable[16] = {
+            -1, -1, -1, -1, 2, 4, 6, 8,
+            -1, -1, -1, -1, 2, 4, 6, 8,
+        };
         bool ttsCsndInited = false;
         int ttsCsndChn = -1;
-        u8 *ttsLinearBuf = nullptr;
-        u32 ttsLinearSize = 0;
-        int ttsBufKind = 0; // 0=none, 1=heap (memalign/free), 2=svc (MEMOP_ALLOC_LINEAR)
+        u8 *ttsRingBuf = nullptr;
+        u32 ttsRingPhysAddr = 0;
+        int ttsRingBufKind = 0; // 0=none, 1=heap (memalign/free), 2=svc (MEMOP_ALLOC_LINEAR)
+        std::vector<u8> ttsAdpcmData;
+        u32 ttsTotalNibbles = 0;
+        u32 ttsNibblePos = 0;
+        s32 ttsAdpcmPred = 0;
+        s32 ttsAdpcmIdx = 0;
+        bool ttsFirstSamplePending = false;
+        bool ttsStreaming = false;
+        u32 ttsSampleRate = 24000;
+        u32 ttsTotalSamples = 0;
+        u64 ttsPlayStartTick = 0;
+        u64 ttsFilledHalves = 0;
+        auto FlushTtsRange = [&](u32 startVa, u32 len) {
+            if (len == 0) return;
+            if (R_FAILED(svcFlushProcessDataCache(CUR_PROCESS_HANDLE, startVa, len))) {
+                u32 endVa = startVa + len;
+                for (u32 cur = startVa; cur < endVa; ) {
+                    u32 nextPage = (cur & ~0xFFFu) + 0x1000u;
+                    u32 chunk = (nextPage < endVa) ? (nextPage - cur) : (endVa - cur);
+                    svcFlushProcessDataCache(CUR_PROCESS_HANDLE, cur, chunk);
+                    cur += chunk;
+                }
+            }
+        };
+        auto EnsureTtsRingBuf = [&](void) -> bool {
+            if (ttsRingBuf != nullptr) return true;
+            u8 *heapBuf = (u8 *)memalign(0x1000, kTtsRingBytes);
+            if (heapBuf != nullptr) {
+                u32 basePa = svcConvertVAToPA(heapBuf, false);
+                bool contiguous = (basePa != 0);
+                if (contiguous) {
+                    u32 startVa = (u32)heapBuf;
+                    u32 endVa = startVa + kTtsRingBytes - 1;
+                    for (u32 pageVa = (startVa & ~0xFFFu) + 0x1000u; pageVa <= endVa; pageVa += 0x1000u) {
+                        u32 expectedPa = basePa + (pageVa - startVa);
+                        if (svcConvertVAToPA((const void *)pageVa, false) != expectedPa) {
+                            contiguous = false;
+                            break;
+                        }
+                    }
+                }
+                if (contiguous) {
+                    ttsRingBuf = heapBuf;
+                    ttsRingPhysAddr = basePa;
+                    ttsRingBufKind = 1;
+                    return true;
+                }
+                free(heapBuf);
+            }
+            u32 outAddr = 0;
+            Result ar = svcControlMemoryUnsafe(&outAddr, 0, kTtsRingBytes,
+                (MemOp)(MEMOP_REGION_APP | MEMOP_ALLOC_LINEAR), (MemPerm)(MEMPERM_READ | MEMPERM_WRITE));
+            if (R_FAILED(ar) || outAddr == 0) {
+                return false;
+            }
+            u32 pa = svcConvertVAToPA((const void *)outAddr, false);
+            if (pa == 0) {
+                u32 dummy = 0;
+                svcControlMemoryUnsafe(&dummy, outAddr, kTtsRingBytes, MEMOP_FREE, (MemPerm)0);
+                return false;
+            }
+            ttsRingBuf = (u8 *)outAddr;
+            ttsRingPhysAddr = pa;
+            ttsRingBufKind = 2;
+            return true;
+        };
+        auto DecodeTtsSamples = [&](s16 *dst, u32 count) {
+            u32 i = 0;
+            if (ttsFirstSamplePending && i < count) {
+                dst[i++] = (s16)ttsAdpcmPred;
+                ttsFirstSamplePending = false;
+            }
+            while (i < count) {
+                if (ttsNibblePos >= ttsTotalNibbles) {
+                    dst[i++] = 0;
+                    continue;
+                }
+                u8 byteVal = ttsAdpcmData[ttsNibblePos >> 1];
+                u8 nib = ((ttsNibblePos & 1u) == 0) ? (byteVal & 0x0Fu) : ((byteVal >> 4) & 0x0Fu);
+                ttsNibblePos++;
+                int step = kImaStepTable[ttsAdpcmIdx];
+                int vpdiff = step >> 3;
+                if (nib & 4) vpdiff += step;
+                if (nib & 2) vpdiff += step >> 1;
+                if (nib & 1) vpdiff += step >> 2;
+                if (nib & 8) ttsAdpcmPred -= vpdiff;
+                else ttsAdpcmPred += vpdiff;
+                if (ttsAdpcmPred > 32767) ttsAdpcmPred = 32767;
+                else if (ttsAdpcmPred < -32768) ttsAdpcmPred = -32768;
+                ttsAdpcmIdx += kImaIndexTable[nib];
+                if (ttsAdpcmIdx < 0) ttsAdpcmIdx = 0;
+                else if (ttsAdpcmIdx > 88) ttsAdpcmIdx = 88;
+                dst[i++] = (s16)ttsAdpcmPred;
+            }
+        };
         auto StopAndClearTtsAudio = [&](void) {
             if (ttsCsndInited && ttsCsndChn >= 0) {
                 CSND_SetPlayStateR(ttsCsndChn, 0);
                 csndExecCmds(true);
             }
-            if (ttsLinearBuf != nullptr) {
-                if (ttsBufKind == 1) {
-                    free(ttsLinearBuf);
-                } else if (ttsBufKind == 2) {
-                    u32 dummy = 0;
-                    svcControlMemoryUnsafe(&dummy, (u32)ttsLinearBuf, ttsLinearSize, MEMOP_FREE, (MemPerm)0);
-                }
-                ttsLinearBuf = nullptr;
-                ttsLinearSize = 0;
-                ttsBufKind = 0;
+            ttsStreaming = false;
+            ttsAdpcmData.clear();
+            ttsTotalNibbles = 0;
+            ttsNibblePos = 0;
+            ttsTotalSamples = 0;
+            ttsFilledHalves = 0;
+            ttsFirstSamplePending = false;
+        };
+        auto PumpTtsAudio = [&](void) {
+            if (!ttsStreaming || !ttsCsndInited || ttsRingBuf == nullptr || ttsSampleRate == 0) return;
+            u64 elapsedSamples = ((svcGetSystemTick() - ttsPlayStartTick) * (u64)ttsSampleRate) / kTtsArm11Clock;
+            if (elapsedSamples >= (u64)ttsTotalSamples + 1024ULL) {
+                StopAndClearTtsAudio();
+                return;
+            }
+            u64 playHalfIdx = elapsedSamples / kTtsRingHalfSamples;
+            while (ttsFilledHalves < playHalfIdx + 2) {
+                u32 slot = (u32)(ttsFilledHalves & 1ULL);
+                s16 *dst = (s16 *)(ttsRingBuf + slot * (kTtsRingHalfSamples * 2));
+                DecodeTtsSamples(dst, kTtsRingHalfSamples);
+                FlushTtsRange((u32)dst, kTtsRingHalfSamples * 2);
+                ttsFilledHalves++;
             }
         };
         auto ShutdownTtsCsnd = [&](void) {
             StopAndClearTtsAudio();
+            if (ttsRingBuf != nullptr) {
+                if (ttsRingBufKind == 1) {
+                    free(ttsRingBuf);
+                } else if (ttsRingBufKind == 2) {
+                    u32 dummy = 0;
+                    svcControlMemoryUnsafe(&dummy, (u32)ttsRingBuf, kTtsRingBytes, MEMOP_FREE, (MemPerm)0);
+                }
+                ttsRingBuf = nullptr;
+                ttsRingPhysAddr = 0;
+                ttsRingBufKind = 0;
+            }
             if (ttsCsndInited) {
                 csndExit();
                 ttsCsndInited = false;
@@ -6211,6 +6347,7 @@ namespace CTRPluginFramework
                 if (anyBuilt) SyncBothBuffers();
             }
             Controller::Update();
+            PumpTtsAudio();
             u32 kDown = Controller::GetKeysPressed();
             u32 kHeld = Controller::GetKeysDown(false) | kDown;
 
@@ -7412,70 +7549,28 @@ namespace CTRPluginFramework
                                     ttsCsndChn = picked;
                                 }
                                 StopAndClearTtsAudio();
-                                u32 physAddr = 0;
-                                u8 *heapBuf = (u8 *)memalign(0x80, adpcmSize);
-                                if (heapBuf != nullptr) {
-                                    u32 basePa = svcConvertVAToPA(heapBuf, false);
-                                    bool contiguous = (basePa != 0);
-                                    if (contiguous) {
-                                        u32 startVa = (u32)heapBuf;
-                                        u32 endVa = startVa + adpcmSize - 1;
-                                        for (u32 pageVa = (startVa & ~0xFFFu) + 0x1000u; pageVa <= endVa; pageVa += 0x1000u) {
-                                            u32 expectedPa = basePa + (pageVa - startVa);
-                                            if (svcConvertVAToPA((const void *)pageVa, false) != expectedPa) {
-                                                contiguous = false;
-                                                break;
-                                            }
-                                        }
-                                    }
-                                    if (contiguous) {
-                                        ttsLinearBuf = heapBuf;
-                                        ttsLinearSize = adpcmSize;
-                                        ttsBufKind = 1;
-                                        physAddr = basePa;
-                                    } else {
-                                        free(heapBuf);
-                                    }
-                                }
-                                if (ttsLinearBuf == nullptr) {
-                                    u32 aligned = (adpcmSize + 0xFFFu) & ~0xFFFu;
-                                    u32 outAddr = 0;
-                                    Result ar = svcControlMemoryUnsafe(&outAddr, 0, aligned,
-                                        (MemOp)(MEMOP_REGION_APP | MEMOP_ALLOC_LINEAR), (MemPerm)(MEMPERM_READ | MEMPERM_WRITE));
-                                    if (R_FAILED(ar) || outAddr == 0) {
-                                        char ebuf[40];
-                                        snprintf(ebuf, sizeof(ebuf), "Audio alloc err: 0x%08lX", (unsigned long)ar);
-                                        setTtsBanner(2, ebuf);
-                                        continue;
-                                    }
-                                    ttsLinearBuf = (u8 *)outAddr;
-                                    ttsLinearSize = aligned;
-                                    ttsBufKind = 2;
-                                    physAddr = svcConvertVAToPA(ttsLinearBuf, false);
-                                }
-                                memcpy(ttsLinearBuf, rxBuf.data() + 0xC0, adpcmSize);
-                                if (R_FAILED(svcFlushProcessDataCache(CUR_PROCESS_HANDLE, (u32)ttsLinearBuf, adpcmSize))) {
-                                    u32 startVa = (u32)ttsLinearBuf;
-                                    u32 endVa = startVa + adpcmSize;
-                                    for (u32 cur = startVa; cur < endVa; ) {
-                                        u32 nextPage = (cur & ~0xFFFu) + 0x1000u;
-                                        u32 chunk = (nextPage < endVa) ? (nextPage - cur) : (endVa - cur);
-                                        svcFlushProcessDataCache(CUR_PROCESS_HANDLE, cur, chunk);
-                                        cur += chunk;
-                                    }
-                                }
-                                if (physAddr == 0) {
-                                    StopAndClearTtsAudio();
-                                    setTtsBanner(2, "Audio PA err");
+                                if (!EnsureTtsRingBuf()) {
+                                    setTtsBanner(2, "Audio ring alloc err");
                                     continue;
                                 }
-                                u32 flags = SOUND_CHANNEL(ttsCsndChn) | SOUND_FORMAT_ADPCM | SOUND_ONE_SHOT | SOUND_LINEAR_INTERP;
-                                CSND_SetChnRegs(flags, physAddr, physAddr, adpcmSize, CSND_VOL(1.0f, 0.0f), 0);
+                                ttsAdpcmData.assign(rxBuf.data() + 0xC0, rxBuf.data() + 0xC0 + adpcmSize);
+                                ttsAdpcmPred = (s32)initSample;
+                                ttsAdpcmIdx = std::min<s32>(88, (s32)initIndex);
+                                ttsFirstSamplePending = true;
+                                ttsNibblePos = 0;
+                                ttsTotalNibbles = adpcmSize * 2;
+                                ttsTotalSamples = 1 + ttsTotalNibbles;
+                                ttsSampleRate = sampleRate;
+                                DecodeTtsSamples((s16 *)ttsRingBuf, kTtsRingTotalSamples);
+                                FlushTtsRange((u32)ttsRingBuf, kTtsRingBytes);
+                                u32 flags = SOUND_CHANNEL(ttsCsndChn) | SOUND_FORMAT_16BIT | SOUND_REPEAT | SOUND_LINEAR_INTERP;
+                                CSND_SetChnRegs(flags, ttsRingPhysAddr, ttsRingPhysAddr, kTtsRingBytes, CSND_VOL(1.0f, 0.0f), 0);
                                 CSND_SetTimer(ttsCsndChn, CSND_TIMER(sampleRate));
-                                CSND_SetAdpcmState(ttsCsndChn, 0, initSample, initIndex);
-                                CSND_SetAdpcmReload(ttsCsndChn, false);
                                 CSND_SetPlayState(ttsCsndChn, 1);
                                 csndExecCmds(true);
+                                ttsPlayStartTick = svcGetSystemTick();
+                                ttsFilledHalves = 2;
+                                ttsStreaming = true;
                                 if (popupBundle.active && popupBundle.statusBanner == "Loading audio...") {
                                     setTtsBanner(0, "");
                                 }
