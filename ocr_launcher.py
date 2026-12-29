@@ -864,12 +864,12 @@ class OcrServerLauncherGui:
             row=8, column=0, sticky="w", pady=(0, 2)
         )
         self.tts_model_var = tk.StringVar(
-            value=str(cfg_tts.get("tts_gemini_model", "gemini-3.8-flash-lite-tts") or "gemini-3.8-flash-lite-tts")
+            value=str(cfg_tts.get("tts_gemini_model", "gemini-3.8-flash-tts") or "gemini-3.8-flash-tts")
         )
         tts_model_menu = ttk.Combobox(
             ocr_body,
             textvariable=self.tts_model_var,
-            values=["gemini-3.8-flash-lite-tts", "gemini-3.8-flash-tts", "gemini-2.5-flash-preview-tts"],
+            values=["gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts", "gemini-3.1-flash-tts-preview", "gemini-2.5-flash-preview-tts"],
             state="readonly",
         )
         tts_model_menu.grid(row=8, column=1, sticky="ew", padx=(10, 0), pady=(0, 2))
@@ -1437,7 +1437,7 @@ class OcrServerLauncherGui:
 
     def _on_tts_option_changed(self, _event=None) -> None:
         voice = self.tts_voice_var.get().strip() or "Kore"
-        model = self.tts_model_var.get().strip() or "gemini-3.8-flash-lite-tts"
+        model = self.tts_model_var.get().strip() or "gemini-3.8-flash-tts"
         save_anki_config({"tts_gemini_voice": voice, "tts_gemini_model": model})
         self._log_local(f"[INFO] Saved Gemini TTS settings (voice={voice}, model={model}).")
 

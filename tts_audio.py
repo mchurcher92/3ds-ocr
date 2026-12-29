@@ -31,8 +31,9 @@ DEFAULT_TTS_SAMPLE_RATE = 24000
 DEFAULT_TTS_MAX_BYTES = 256 * 1024  # 256 KiB (~21.8s at 24 kHz, ~32.7s at 16 kHz, ~43.6s at 12 kHz)
 DEFAULT_TTS_GEMINI_VOICE = "Kore"
 DEFAULT_TTS_GEMINI_MODELS: Tuple[str, ...] = (
-    "gemini-3.8-flash-lite-tts",
     "gemini-3.8-flash-tts",
+    "gemini-3.8-flash-lite-tts",
+    "gemini-3.1-flash-tts-preview",
     "gemini-2.5-flash-preview-tts",
 )
 TTS_CACHE_VERSION = "v6"

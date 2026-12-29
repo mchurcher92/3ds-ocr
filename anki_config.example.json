@@ -11,5 +11,5 @@
   "tts_cf_api_key": "",
   "tts_cf_sources": "all",
   "tts_gemini_voice": "Kore",
-  "tts_gemini_model": "gemini-3.8-flash-lite-tts"
+  "tts_gemini_model": "gemini-3.8-flash-tts"
 }
